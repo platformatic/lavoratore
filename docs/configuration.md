@@ -27,7 +27,7 @@ Supported object properties:
 - **`environment`**: The [Wrangler environment](https://developers.cloudflare.com/workers/wrangler/environments/) to use. As in Wrangler, bindings and `vars` are not inherited from the top level configuration.
 - **`main`**: The Worker entrypoint, relative to the application root. Overrides `main` from the Wrangler configuration file. When missing in both, it is [autodetected](overview.md#entrypoint).
 - **`vars`**: Additional variables exposed via the `env` object. They take precedence over `vars` from the Wrangler configuration file and `.dev.vars`.
-- **`services`**: Service bindings, as an object mapping the binding name to the ID of a Watt application. Merged with `services` from the Wrangler configuration file, taking precedence.
+- **`services`**: Service bindings, as an object mapping the binding name to the ID of a Watt application, or to an object with the `service` (the application ID) and `entrypoint` (a named entrypoint for [RPC](overview.md#rpc-between-workers)) properties. Merged with `services` from the Wrangler configuration file, taking precedence.
 - **`crons`**: Cron expressions which invoke the `scheduled` handler. Overrides `triggers.crons` from the Wrangler configuration file.
 
 ## `logger`

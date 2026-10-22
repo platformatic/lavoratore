@@ -1,5 +1,5 @@
 {
-  "$id": "https://schemas.platformatic.dev/@platformatic/lavoratore/3.74.0.json",
+  "$id": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Platformatic Lavoratore Config",
   "type": "object",
@@ -3217,7 +3217,27 @@
           "description": "Service bindings, mapping the binding name to the ID of a Watt application. Merged with the \"services\" property of the Wrangler configuration file.",
           "type": "object",
           "additionalProperties": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "service": {
+                    "type": "string"
+                  },
+                  "entrypoint": {
+                    "description": "The named entrypoint exported by the application, used for RPC calls.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "service"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "crons": {

@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "services": {
+      "CALC": "calc",
+      "ADMIN": { "service": "calc", "entrypoint": "Admin" },
+      "PLAIN": "plain"
+    }
+  }
+}

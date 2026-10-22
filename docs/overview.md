@@ -92,6 +92,64 @@ Wrangler [service bindings](https://developers.cloudflare.com/workers/runtime-ap
 
 The Worker can also call other applications directly with `fetch('http://api.plt.local/path')`.
 
+## RPC between Workers
+
+Service bindings pointing to another Lavoratore application support RPC via [Cap'n Web](https://github.com/cloudflare/capnweb), with the same semantics as [Workers RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/). Expose methods by extending `WorkerEntrypoint`:
+
+```js
+// calc application
+import { RpcTarget, WorkerEntrypoint } from 'cloudflare:workers'
+
+class Counter extends RpcTarget {
+  #value = 0
+
+  increment () {
+    return ++this.#value
+  }
+}
+
+export default class extends WorkerEntrypoint {
+  add (a, b) {
+    return a + b
+  }
+
+  counter () {
+    return new Counter()
+  }
+}
+```
+
+and call them through the binding:
+
+```js
+// front application, with "services": { "CALC": "calc" }
+export default {
+  async fetch (request, env) {
+    const sum = await env.CALC.add(1, 2)
+    const value = await env.CALC.counter().increment()
+    return Response.json({ sum, value })
+  }
+}
+```
+
+Everything Cap'n Web supports works across applications: promise pipelining, passing and returning `RpcTarget` instances (as stubs), callbacks in both directions and errors. `env.CALC.fetch()` keeps sending HTTP requests to the `fetch` handler.
+
+RPC calls do not use HTTP: the first call sends a `MessagePort` to one of the workers of the target application via the Watt messaging system, and the RPC session runs over it in memory. The session sticks to that worker. When the target application is restarted, the session is re-established on the next call.
+
+Each session creates a new instance of the entrypoint class with its own `ctx` and the target `env`. To call a named entrypoint, export it as a class and set `entrypoint` in the binding:
+
+```json
+{
+  "lavoratore": {
+    "services": {
+      "ADMIN": { "service": "calc", "entrypoint": "Admin" }
+    }
+  }
+}
+```
+
+Since bindings are Cap'n Web stubs, methods named like the stub built-in methods (such as `map`) cannot be called.
+
 ## Cron triggers
 
 Cron triggers defined in `triggers.crons` (or `lavoratore.crons`) are registered in the Watt [scheduler](https://docs.platformatic.dev/docs/guides/scheduler.md) and invoke the Worker `scheduled` handler.

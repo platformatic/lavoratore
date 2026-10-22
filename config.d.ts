@@ -939,7 +939,15 @@ export interface PlatformaticLavoratoreConfig {
      * Service bindings, mapping the binding name to the ID of a Watt application. Merged with the "services" property of the Wrangler configuration file.
      */
     services?: {
-      [k: string]: string;
+      [k: string]:
+        | string
+        | {
+            service: string;
+            /**
+             * The named entrypoint exported by the application, used for RPC calls.
+             */
+            entrypoint?: string;
+          };
     };
     /**
      * Cron triggers. Overrides the "triggers.crons" property of the Wrangler configuration file.
