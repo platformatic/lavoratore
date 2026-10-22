@@ -6,9 +6,14 @@ export default {
       case '/env':
         return Response.json({ greeting: await env.CALC.greeting() })
       case '/stub': {
-        using counter = await env.CALC.counter(10)
-        await counter.increment()
-        return Response.json({ value: await counter.increment() })
+        const counter = await env.CALC.counter(10)
+
+        try {
+          await counter.increment()
+          return Response.json({ value: await counter.increment() })
+        } finally {
+          counter[Symbol.dispose]()
+        }
       }
       case '/pipeline':
         return Response.json({ value: await env.CALC.counter(41).increment() })
