@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "workerLoaders": ["LOADER"],
+    "dynamicWorkerIdleTimeout": 200,
+    "services": {
+      "CALC": "calc"
+    }
+  }
+}

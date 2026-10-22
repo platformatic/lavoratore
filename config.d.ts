@@ -950,6 +950,14 @@ export interface PlatformaticLavoratoreConfig {
           };
     };
     /**
+     * Names of the Worker Loader bindings, used to create dynamic Workers. Merged with the "worker_loaders" property of the Wrangler configuration file.
+     */
+    workerLoaders?: string[];
+    /**
+     * Milliseconds after which an idle dynamic Worker is stopped. Set to 0 to never stop them.
+     */
+    dynamicWorkerIdleTimeout?: number;
+    /**
      * Cron triggers. Overrides the "triggers.crons" property of the Wrangler configuration file.
      */
     crons?: string[];

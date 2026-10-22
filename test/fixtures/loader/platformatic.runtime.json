@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/runtime/3.0.0.json",
+  "entrypoint": "host",
+  "applications": [
+    { "id": "host", "path": "./services/host" },
+    { "id": "calc", "path": "./services/calc" }
+  ],
+  "restartOnError": false
+}

@@ -4,6 +4,7 @@ export { RpcTarget }
 
 export interface ExecutionContext {
   props: Record<string, unknown>
+  exports: Record<string, (options?: { props?: Record<string, unknown> }) => RpcTarget>
   waitUntil (promise: Promise<unknown>): void
   passThroughOnException (): void
 }
@@ -11,7 +12,7 @@ export interface ExecutionContext {
 export declare const env: Record<string, unknown>
 export declare function waitUntil (promise: Promise<unknown>): void
 export declare function drainWaitUntil (): Promise<PromiseSettledResult<unknown>[]>
-export declare function createExecutionContext (): ExecutionContext
+export declare function createExecutionContext (options?: { props?: Record<string, unknown>, exports?: ExecutionContext['exports'] }): ExecutionContext
 
 export declare class WorkerEntrypoint<Env = Record<string, unknown>> extends RpcTarget {
   constructor (ctx: ExecutionContext, env: Env)

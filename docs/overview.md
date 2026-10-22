@@ -64,6 +64,7 @@ A [Wrangler configuration file](https://developers.cloudflare.com/workers/wrangl
 - `vars`
 - `triggers.crons`
 - `services`
+- `worker_loaders`
 - `env`, selected via `lavoratore.environment`
 
 Other properties, including the KV, D1, R2, Durable Objects and Queues bindings, are ignored.
@@ -149,6 +150,77 @@ Each session creates a new instance of the entrypoint class with its own `ctx` a
 ```
 
 Since bindings are Cap'n Web stubs, methods named like the stub built-in methods (such as `map`) cannot be called.
+
+## Loopback bindings
+
+As in Workers, `ctx.exports` contains a factory for each class entrypoint exported by the Worker. `ctx.exports.Greeter({ props: { name: 'Alice' } })` creates an instance of `Greeter` whose `this.ctx.props` is `{ name: 'Alice' }`. Loopback bindings can be passed to [dynamic Workers](#dynamic-workers) to give them custom APIs.
+
+## Dynamic Workers
+
+A Worker can create other Workers at runtime from code it provides, using the [Worker Loader API](https://developers.cloudflare.com/dynamic-workers/api-reference/). Declare a Worker Loader binding in the application configuration file:
+
+```json
+{
+  "lavoratore": {
+    "workerLoaders": ["LOADER"]
+  }
+}
+```
+
+or in the Wrangler configuration file:
+
+```json
+{
+  "worker_loaders": [{ "binding": "LOADER" }]
+}
+```
+
+Then load and invoke Workers:
+
+```js
+import { WorkerEntrypoint } from 'cloudflare:workers'
+
+export class Greeter extends WorkerEntrypoint {
+  greet () {
+    return `Hello, ${this.ctx.props.name}!`
+  }
+}
+
+export default {
+  async fetch (request, env, ctx) {
+    const worker = env.LOADER.get('hello-v1', async () => ({
+      compatibilityDate: '2026-10-01',
+      mainModule: 'index.js',
+      modules: {
+        'index.js': `
+          export default {
+            async fetch (request, env) {
+              return new Response(await env.GREETER.greet())
+            }
+          }
+        `
+      },
+      env: { GREETER: ctx.exports.Greeter({ props: { name: 'Alice' } }) },
+      globalOutbound: null
+    }))
+
+    return worker.getEntrypoint().fetch(request)
+  }
+}
+```
+
+- `env.LOADER.load(code)` creates a new Worker on every call. `env.LOADER.get(id, getCode)` reuses the Worker with the same ID while it is running, and only invokes `getCode` when the Worker has to be created. Both return a `WorkerStub` synchronously; calls wait for the Worker to be loaded and throw if loading failed.
+- `worker.getEntrypoint(name, { props })` returns a stub for the default or a named entrypoint. Its `fetch()` method invokes the `fetch` handler, any other method is an [RPC call](#rpc-between-workers). Each call creates a new instance of the entrypoint class.
+- `modules` supports JavaScript modules (strings with a `.js` or `.mjs` extension, or `{ js }`), CommonJS modules (`.cjs` or `{ cjs }`), `{ text }`, `{ data }`, `{ json }` and `{ wasm }`. Modules can import each other with relative paths and can import `cloudflare:workers`.
+- `env` can contain any value supported by Cap'n Web, loopback bindings from `ctx.exports`, `RpcTarget` instances, functions and the service bindings of the parent Worker.
+- `globalOutbound` controls the `fetch()` function of the dynamic Worker. When omitted, requests are performed by the parent Worker, so other Watt applications are reachable via `http://<id>.plt.local`. When `null`, `fetch()` throws. When set to a binding, all requests are sent to it.
+
+Each dynamic Worker runs in its own thread with its own event loop and heap, and is stopped when it has been idle for [`lavoratore.dynamicWorkerIdleTimeout`](configuration.md#lavoratore) milliseconds. The Worker Loader is local to each worker thread of the parent application.
+
+> [!WARNING]
+> Dynamic Workers are not a security sandbox. Unlike on Cloudflare, they can use all Node.js APIs, including the file system and the network modules: `globalOutbound: null` only disables `fetch()`. Do not use them to run untrusted code.
+
+The `compatibilityDate`, `compatibilityFlags`, `allowExperimental`, `tails` and `limits` properties are ignored. Python modules and `getDurableObjectClass()` are not supported.
 
 ## Cron triggers
 

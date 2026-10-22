@@ -26,5 +26,5 @@ test('Lavoratore public types', () => {
   expect(version).type.toBe<string>()
   expect(new LavoratoreCapability('/tmp', config)).type.toBe<LavoratoreCapability>()
   expect(env).type.toBe<Record<string, unknown>>()
-  expect(WorkerEntrypoint).type.toBeConstructableWith({ props: {}, waitUntil () {}, passThroughOnException () {} }, {})
+  expect(WorkerEntrypoint).type.toBeConstructableWith({ props: {}, exports: {}, waitUntil () {}, passThroughOnException () {} }, {})
 })
