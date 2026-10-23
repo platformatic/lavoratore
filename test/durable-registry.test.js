@@ -2,7 +2,7 @@ import { deepStrictEqual, notStrictEqual, ok, strictEqual, throws } from 'node:a
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { resolveDurableObjectsConfig, resolveMigrations } from '../lib/durable/config.js'
@@ -102,7 +102,7 @@ test('the configuration merges Wrangler and the application configuration', () =
     OTHER: { className: 'Room', application: 'app' },
     FAR: { className: 'Thing', application: 'far' }
   })
-  strictEqual(config.storagePath, join('/root', 'data'))
+  strictEqual(config.storagePath, resolve('/root', 'data'))
   strictEqual(config.idleTimeout, 70000)
   strictEqual(config.leaseTtl, 10000)
   ok(config.aliases.has('Room'))
