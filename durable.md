@@ -1,7 +1,9 @@
 # Durable Objects in Lavoratore: Design
 
-Status: proposal
+Status: phases 0 and 1 implemented, phases 2 to 5 proposed
 Scope: `@platformatic/lavoratore`, plus small changes to `@platformatic/runtime` and `@platformatic/coordinator`
+
+Phase 0 shipped in Watt 3.75.0. Phase 1 (single node) is implemented in Lavoratore, and the user documentation is in [`docs/durable-objects.md`](docs/durable-objects.md) (added with the implementation in #3). This document describes the implementation where it exists, and the proposal for the later phases. Notes marked **Phase 1** describe how the implementation differs from the original proposal or narrows it.
 
 ## 1. Goals and non-goals
 
@@ -90,6 +92,8 @@ Every thread of a Lavoratore application that declares Durable Object classes is
 
 The API, storage format and execution model are identical in both modes; only the placement and lease backends change.
 
+**Phase 1:** only `local` is implemented. Running several pods in `local` mode gives each pod its own copy of every object.
+
 ## 4. Configuration
 
 ### Wrangler
@@ -164,6 +168,8 @@ Everything can also be set in the application configuration file, which takes pr
 | `idleTimeout` | `70000` | Milliseconds of inactivity, with no requests in flight and no pending alarm handler, before an instance is evicted. |
 | `secret` | derived | Key used to derive and validate IDs, see [§6](#6-identity). |
 
+**Phase 1:** the schema accepts `bindings`, `migrations`, `storage.path`, `placement.type` (`local` only), `placement.leaseTtl`, `idleTimeout` and `secret`. The other `placement` options belong to phase 2. Bindings to local classes that no migration created fail at startup.
+
 ## 5. API surface
 
 Exposed through `env` and the `cloudflare:workers` module, matching Cloudflare's names and signatures.
@@ -174,22 +180,23 @@ Exposed through `env` and the `cloudflare:workers` module, matching Cloudflare's
 | --- | --- |
 | `newUniqueId(options?)` | Random ID. `options.jurisdiction` is accepted and ignored. |
 | `idFromName(name)` | Deterministic ID, see [§6](#6-identity). |
-| `idFromString(id)` | Validates the MAC and throws `TypeError` for malformed IDs or IDs from another namespace. |
+| `idFromString(id)` | Validates the MAC and throws `TypeError` for malformed IDs or IDs from another application (see [§6](#6-identity)). |
 | `get(id, options?)` | Returns a stub synchronously. `options.locationHint` is ignored. |
 | `getByName(name, options?)` | `get(idFromName(name))`. |
 | `jurisdiction(name)` | Returns the same namespace. |
 
 ### `DurableObjectId`
 
-`toString()`, `equals(other)`, `name` (set for IDs created via `idFromName` in the current process, as on Cloudflare).
+`toString()`, `toJSON()`, `equals(other)`, `name` (set for IDs created via `idFromName` in the current process, as on Cloudflare).
 
 ### `DurableObjectStub`
 
 - `id`, `name`
 - `fetch(input, init)`: invokes the `fetch` handler
-- Any other property: a Cap'n Web RPC call on the instance, with pipelining, `RpcTarget` stubs and callbacks, exactly like service bindings today
+- Any other property: a Cap'n Web RPC call on the instance, with `RpcTarget` stubs and callbacks, exactly like service bindings today. Calling methods on a returned stub is pipelined (`stub.getCounter().increment()`); reading properties of the instance through the stub is not supported.
+- `then` is `undefined`, so a stub can be returned from an `async` function without being awaited as a thenable.
 
-The stub is lazy: nothing is resolved until the first call. Connection reuse, retries on owner changes and reconnection are handled by the stub (see [§8](#8-request-routing-and-transport)).
+The stub is lazy: nothing is resolved until the first call. Connection reuse, retries on owner changes and reconnection are handled by a per-thread router shared by all stubs (see [§8](#8-request-routing-and-transport)).
 
 ### `DurableObject` base class and `DurableObjectState` (`ctx`)
 
@@ -227,12 +234,20 @@ export class ChatRoom extends DurableObject {
 
 ## 6. Identity
 
-- **Namespace key:** `nsKey = HMAC-SHA256(secret, "<application>/<className>")`. `secret` defaults to a value derived from the application ID, which makes IDs stable without configuration but forgeable by anyone who knows the class name. Set `durableObjects.secret` to make them unforgeable. Renaming a class via a migration keeps the original namespace key (see [§12](#12-migrations)).
-- **ID:** 32 bytes (64 hex characters) = `body (16 bytes) || mac (16 bytes)`, with `mac = HMAC-SHA256(nsKey, body)[0:16]`.
-  - `idFromName(name)`: `body = HMAC-SHA256(nsKey, "name:" + name)[0:16]`
+- **Application key:** `appKey = HMAC-SHA256(secret, "durable-objects/<application>")`, where `<application>` is the application hosting the classes. `secret` defaults to `"lavoratore:<application>"`, which makes IDs stable without configuration but forgeable by anyone who knows the application ID. Set `durableObjects.secret` to make them unforgeable.
+- **ID:** 32 bytes (64 hex characters) = `body (16 bytes) || mac (16 bytes)`, with `mac = HMAC-SHA256(appKey, body)[0:16]`.
+  - `idFromName(name)`: `body = HMAC-SHA256(appKey, "name:" + name)[0:16]` with the top bit cleared
   - `newUniqueId()`: `body = 16 random bytes` with the top bit set, so unique IDs and name IDs never collide (Cloudflare also distinguishes the two kinds)
   - `idFromString(s)`: parse, recompute `mac`, compare in constant time
-- **Object key:** the internal routing and storage key is `objectKey = "<application>/<namespaceKeyId>/<id>"`. `namespaceKeyId` is a short hash of `nsKey`, so it survives class renames.
+- **Namespace key ID:** `namespaceKeyId = SHA-256("<application>/<originalClassName>")[0:16 hex]`, where `originalClassName` is the name the class had in the migration which created it. It survives renames ([§12](#12-migrations)).
+- **Object key:** the internal storage and lease key is `objectKey = "<application>/<namespaceKeyId>/<id>"`.
+
+**Phase 1: IDs are scoped to the application, not to the class.** The proposal derived a key per class (`HMAC(secret, "<application>/<className>")`), as Cloudflare does. The implementation uses one key per hosting application instead, for two reasons:
+
+- A class renamed by a migration keeps its IDs without the key having to be pinned to the original name.
+- Another application binding the class (`script_name`) can derive and validate IDs synchronously, without knowing the migrations of the host or which name the class had when it was created.
+
+The consequences, documented for users, are that `idFromName()` returns the same ID for the same name in two namespaces of the same application (they still address two different objects, since the object key includes `namespaceKeyId`), and that `idFromString()` accepts the IDs of the other namespaces of the same application. Thread placement hashes the ID alone, so same-named objects of two namespaces land on the same thread.
 
 ## 7. Placement
 
@@ -278,7 +293,7 @@ The proposed coordinator additions in [§15.2](#152-platformaticcoordinator) (an
 
 ### 7.2 Exclusive ownership: leases and fencing
 
-Before an instance is created, its host thread must hold the object lease. The holder is identified as `ownerId = "<memberId>#<threadIndex>"`.
+Before an instance is created, its host thread must hold the object lease. The holder is identified as `ownerId = "<memberId>#<workerIndex>#<pid>#<threadId>"`. In local mode `memberId` is the hostname. The process and thread IDs make a restarted worker a different owner from its previous incarnation, so it cannot inherit a lease that is still being released.
 
 **Coordinator mode** (Valkey). Keys, in addition to the coordinator's:
 
@@ -294,31 +309,33 @@ Acquire, renew and release are Lua scripts, so each is atomic:
 - **renew:** extend only if `owner` matches.
 - **release:** delete only if `owner` matches.
 
-**Local mode.** The same three operations run against `registry.db`, a SQLite file in `storage.path`, inside `BEGIN IMMEDIATE` transactions. SQLite's unix VFS serializes connections correctly across threads of the same process, and the file survives restarts.
+**Local mode.** The same three operations run against `registry.db`, a SQLite file in `storage.path`, inside `BEGIN IMMEDIATE` transactions. SQLite's unix VFS serializes connections correctly across threads of the same process, and the file survives restarts. Each thread renews all its leases with a single statement, which returns the set of leases it still holds.
 
 **Rules:**
 
 - The host renews every `leaseTtl / 3`. If a renewal fails or finds another owner, the host *immediately* evicts the instance: queued and in-flight calls fail with a retryable `OwnershipLost` error, and nothing else is written.
-- The host stops writing at `leaseExpiry - leaseTtl / 5` by its own clock, even if Valkey is unreachable. Together with the TTL, this bounds the effect of clock drift.
-- **Fencing:** on activation the token is written to the object's database (`_plt_meta.fence`). Every implicit or explicit write transaction runs `SELECT fence FROM _plt_meta` first and aborts if the stored token is greater than its own. A paused old owner that wakes up after losing its lease therefore cannot commit, even on a shared volume. With replicated storage the same token guards the object-storage writes (conditional puts).
+- Each instance tracks `leaseValidUntil = renewedAt + leaseTtl - leaseTtl / 5` by its own clock. A write transaction that starts after that point first renews the lease synchronously, and fails with `OwnershipLost` if the renewal does not succeed. Together with the TTL, this bounds the effect of clock drift and of a blocked event loop that starved the renewal timer.
+- **Fencing:** on activation the token is checked against and written to the object's database (`_plt_meta.fence`) in a `BEGIN IMMEDIATE` transaction. Every implicit or explicit write transaction reads the stored token right after `BEGIN IMMEDIATE` and aborts if it differs from its own. A paused old owner that wakes up after losing its lease therefore cannot commit, even on a shared volume. With replicated storage the same token guards the object-storage writes (conditional puts).
 
 ### 7.3 Level 2: thread placement inside a pod
 
-Inside a pod, the host thread for an object is chosen by **rendezvous (highest random weight) hashing** of `objectKey` over the application's live worker keys (`<application>:<index>`). Rendezvous hashing moves only the objects of a worker that disappears or appears, and every thread computes the same answer without coordination.
+Inside a pod, the host thread for an object is chosen by **rendezvous (highest random weight) hashing** of the object ID over the application's live workers. Rendezvous hashing moves only the objects of a worker that disappears or appears, and every thread computes the same answer without coordination.
 
-This needs one runtime change ([§15.1](#151-platformaticruntime)): Watt messaging must be able to send to the worker chosen by an affinity key, instead of round robin:
+This uses the messaging affinity API added to Watt in phase 0 ([§15.1](#151-platformaticruntime)):
 
 ```js
-messaging.send(application, 'plt:lavoratore:do', payload, { affinity: objectKey, transferList })
+const target = messaging.getWorkerForAffinity(application, id) // { id, application, worker, thread }
+messaging.send(application, 'plt:lavoratore:do', payload, { affinity: id, transferList })
 ```
 
-Messaging already keeps the worker list per application (`RoundRobinMap.getKeys`), so the change is small and generic.
+The caller resolves the owner thread with `getWorkerForAffinity`, then sends the session handshake with the same affinity key, so it reaches that thread. The host checks the same function on every call: a thread that is not the rendezvous winner answers `NotOwner`. While the worker list is not available yet, or does not include the current thread, the host accepts the call and relies on the lease alone.
 
-**Worker-set changes** (restart, scaling the number of workers):
+**Worker-set changes** (restart, scaling the number of workers), observed with `messaging.onWorkersChange`:
 
-- A thread that is no longer the rendezvous winner for some of its active objects (because a worker was added) drains them: it stops accepting new calls for them (answering `NotOwner`), lets in-flight calls finish up to a grace period, evicts them and releases their leases.
-- The new winner receives the next call, tries to acquire the lease, and waits with jittered backoff (bounded by `leaseTtl`) while the old thread drains.
+- A thread that is no longer the rendezvous winner for some of its active objects drains them: it stops accepting new calls for them (answering `NotOwner`), lets in-flight calls finish for up to `leaseTtl`, evicts them and releases their leases.
+- The new winner receives the next call, tries to acquire the lease, and waits with jittered backoff (bounded by `leaseTtl` plus one second) while the old thread drains.
 - If a worker crashes, its leases simply expire after `leaseTtl`; calls arriving earlier wait and retry.
+- A thread that is stopping keeps its sessions open until it exits, so late calls receive a retryable `NotOwner` instead of a broken session.
 
 ## 8. Request routing and transport
 
@@ -338,31 +355,36 @@ sequenceDiagram
     W->>S: stub.post("hi")
     S->>R: resolveDestination(objectKey)
     alt owner pod is this pod
-        S->>L: capnweb session over MessagePort (messaging, affinity = objectKey)
+        S->>L: capnweb session over MessagePort (messaging, affinity = id)
         L-->>S: result
     else owner pod is remote
         S->>P: capnweb session over WebSocket (one per caller thread and remote pod)
-        P->>O: forward over MessagePort (affinity = objectKey)
+        P->>O: forward over MessagePort (affinity = id)
         O-->>P: result
         P-->>S: result
     end
     S-->>W: result
 ```
 
-- **In-pod calls** use the existing RPC machinery: a `MessagePort` session established through messaging, now with affinity routing. One session is kept per object stub and re-established when broken, as service bindings do today.
-- **Calls between pods** use Cap'n Web over **WebSocket**. Each caller thread keeps one session per remote member, multiplexing all objects on that pod. Its remote main object is a `DurableObjectGateway` with one method, `connect(namespaceId, id) → stub`. The thread that accepted the WebSocket forwards the call to the owner thread over a `MessagePort` session; Cap'n Web forwards stubs across sessions, so this costs one extra in-memory hop. WebSocket (rather than HTTP batch) is required because returned `RpcTarget` stubs and callbacks must outlive a single batch. The server side uses the `ws` package.
+- **In-pod calls** use the existing RPC machinery: a Cap'n Web session over a `MessagePort` established through messaging, with affinity routing. **Phase 1:** one session is kept per pair of threads (caller thread, host thread), multiplexing all the objects of the host thread, and re-established when broken. Its remote main object is a `HostGateway` with `invoke(className, id, name, method, ...args)` and `alarm(className, id, scheduledTime, retryCount)`. Calls to objects owned by the calling thread go through a loopback `MessageChannel`, so they are serialized exactly like remote calls.
+- **Calls between pods** use Cap'n Web over **WebSocket**. Each caller thread keeps one session per remote member, multiplexing all objects on that pod. Its remote main object exposes the same gateway interface as the in-pod one. The thread that accepted the WebSocket forwards the call to the owner thread over a `MessagePort` session; Cap'n Web forwards stubs across sessions, so this costs one extra in-memory hop. WebSocket (rather than HTTP batch) is required because returned `RpcTarget` stubs and callbacks must outlive a single batch. The server side uses the `ws` package.
 - **`stub.fetch(request)`** is a regular RPC call. Cap'n Web serializes `Request` and `Response` with streaming bodies.
 
 ### 8.2 Ownership errors and retries
 
-| Error from the owner side | Caller action |
-| --- | --- |
-| `NotOwner { owner }` | Invalidate the cache, retry once on `owner` |
-| `OwnershipLost` (lease lost mid-call) | Retry once after re-resolving; if the call had already started executing, fail with the error instead (it may have had side effects) |
-| Session broken (pod or thread died) | Re-resolve on the next call; the current call fails |
-| `Overloaded` (queue limit) | Propagate, as on Cloudflare |
+| Error from the owner side | Code | Caller action |
+| --- | --- | --- |
+| `NotOwner { owner }` | `PLT_LAVORATORE_DO_NOT_OWNER` | Re-resolve the owner and retry |
+| `OwnershipLost` (lease lost mid-call) | `PLT_LAVORATORE_DO_OWNERSHIP_LOST` | Retry after re-resolving if the call had not started; otherwise fail with the error (it may have had side effects) |
+| Session cannot be established | — | Retry, unless the target application does not host Durable Objects |
+| Session broken (pod or thread died) | — | Re-resolve on the next call; the current call fails |
+| Owner unavailable (phase 2, `orphanPolicy: wait`) | `PLT_LAVORATORE_DO_UNAVAILABLE` | Propagate |
+| Instance aborted | `PLT_LAVORATORE_DO_ABORTED` | Propagate |
+| `Overloaded` (queue limit) | — | Propagate, as on Cloudflare (not implemented in phase 1) |
 
-Retries only happen when the call has provably not started executing on an instance. Owners tag rejections that happen before dispatch, so the caller can tell the difference.
+Retries only happen when the call has provably not started executing on an instance: owners set `notStarted: true` on rejections that happen before dispatch, and only those are retried.
+
+**Phase 1:** instead of retrying once, the router retries with jittered exponential backoff (starting at 10 ms) until a deadline of `2 × leaseTtl`, which covers the time an object needs to drain from its previous owner or for a crashed owner's lease to expire.
 
 ### 8.3 Internal listener security
 
@@ -387,9 +409,9 @@ Reserved tables, following Cloudflare's reserved `_cf_` prefix:
 | Table | Purpose |
 | --- | --- |
 | `_cf_KV(key TEXT PRIMARY KEY, value BLOB)` | Key-value API |
-| `_plt_meta(key TEXT PRIMARY KEY, value)` | Fencing token, alarm time, schema version, migration tag |
+| `_plt_meta(key TEXT PRIMARY KEY, value)` | Fencing token and alarm time |
 
-User SQL may not touch tables starting with `_cf_` or `_plt_`. `exec` rejects such statements with the same error message Cloudflare uses.
+User SQL may not touch tables starting with `_cf_` or `_plt_`: `exec` rejects such statements with `not authorized: SQLITE_AUTH`. Transaction statements (`BEGIN`, `COMMIT`, `SAVEPOINT`, …) are rejected with the same message Cloudflare uses, pointing to the transaction APIs.
 
 ### 9.2 APIs
 
@@ -410,16 +432,19 @@ Values in the key-value API are serialized with `v8.serialize` (structured clone
 
 Cloudflare groups all writes made without an intervening `await` into one atomic, durable unit. Lavoratore does the same:
 
-- The first write in a turn opens an implicit `BEGIN` (after the fencing check of [§7.2](#72-exclusive-ownership-leases-and-fencing)).
-- A microtask scheduled at that point issues `COMMIT`. Writes are atomic per turn, and a turn costs one fsync instead of one per statement.
-- An explicit `transactionSync` inside a turn becomes a `SAVEPOINT`.
+- The first write in a turn opens an implicit `BEGIN IMMEDIATE`, followed by the fencing check of [§7.2](#72-exclusive-ownership-leases-and-fencing).
+- A microtask scheduled at that point issues `COMMIT`, unless an explicit transaction is still open. Writes are atomic per turn, and a turn costs one fsync instead of one per statement.
+- `transactionSync` uses a `SAVEPOINT` inside the implicit transaction, and rolls back to it when its callback throws.
+- If a write or commit fails, the instance is reset: pending writes are discarded, and the next call activates a new instance.
 
 ### 9.4 Input and output gates
 
 Each instance has a context tracked with `AsyncLocalStorage`.
 
-- **Input gate:** the host delivers events (RPC calls, `fetch`, alarms) through a per-instance queue. A new event is not started while a `blockConcurrencyWhile` callback or an explicit `transaction()` is pending, or while an implicit transaction is open. Since storage calls are synchronous, open storage work is limited to the current turn plus explicit transactions, which reproduces Cloudflare's guarantee that storage operations never interleave with other events.
-- **Output gate:** RPC results and `fetch` responses produced by an instance are released only after the implicit transaction of the producing turn has committed. Outgoing `fetch()` calls and stub calls made from inside an instance wait for the same commit. A wrapper installed around `globalThis.fetch` checks the `AsyncLocalStorage` context to do this. With local storage, the commit happens in a microtask, so the gate costs almost nothing. With replicated storage ([§9.5](#95-storage-backends)) it waits for replication.
+- **Input gate:** a new event (RPC call, `fetch`, alarm) is not started while a `blockConcurrencyWhile` callback or an explicit `transaction()` is pending, while an implicit transaction is open, or while an asynchronous storage operation (`ctx.storage.get()` and the like) is in progress. Asynchronous storage operations keep the gate closed until the next `setImmediate`, so the continuation of the `await` runs before any other event. Since storage calls are synchronous underneath, this reproduces Cloudflare's guarantee that storage operations never interleave with other events. Events can still interleave at other `await` points, such as `fetch()`.
+  - **Phase 1:** waiting events re-check the gate synchronously right before starting, rather than being resumed by a single promise, so releasing the gate starts exactly one event and the others go back to waiting.
+- **Output gate:** RPC results and `fetch` responses produced by an instance are released only after the pending writes have committed. Outgoing `fetch()` calls made from inside an instance wait for the same commit: a wrapper installed around `globalThis.fetch` checks the `AsyncLocalStorage` context to do this. With local storage, the commit happens in a microtask, so the gate costs almost nothing. With replicated storage ([§9.5](#95-storage-backends)) it waits for replication.
+  - **Phase 1:** calls made from inside an instance to other Durable Objects or service bindings are not held by the output gate yet.
 
 ### 9.5 Storage backends
 
@@ -434,21 +459,23 @@ The `replicated` backend follows the same approach as Litestream and Cloudflare'
 
 ### 10.1 Activation
 
-1. A call arrives at the thread chosen by rendezvous hashing.
+1. A call arrives at the thread chosen by rendezvous hashing. The thread validates the class name (or one of its previous names) and the ID, and answers `NotOwner` if it is not the rendezvous winner or is shutting down.
 2. In coordinator mode, the thread checks that this pod is the deterministic owner ([§7.1](#71-level-1-pod-placement-with-the-coordinator)); otherwise it answers `NotOwner`.
-3. It acquires the lease. If another owner holds it, it waits and retries (draining case) or answers `NotOwner`.
-4. It opens (or restores) the database, verifies the fencing token, writes the new one, applies pending migrations ([§12](#12-migrations)), and registers the destination binding (`Member.addToDestination`) if it was missing.
+3. It acquires the lease. If another owner holds it, it waits and retries (draining case) for up to `leaseTtl` plus one second, then answers `NotOwner`.
+4. It opens (or restores) the database, verifies the fencing token, writes the new one, and registers the destination binding (`Member.addToDestination`) if it was missing. If the database has an alarm with no entry in the alarm index, the entry is rebuilt.
 5. It runs the constructor with the input gate closed, honoring any `blockConcurrencyWhile`.
-6. It drains the queued events.
+6. It delivers the waiting events.
 
-Concurrent first calls for the same object on the same thread share a single activation promise.
+Concurrent first calls for the same object on the same thread share a single activation. A call for an instance that is being evicted waits for the eviction to finish and activates a new instance.
+
+**Phase 1:** migrations are applied once per application when the hosts start ([§12](#12-migrations)), not per object at activation.
 
 ### 10.2 Eviction and shutdown
 
 - **Idle eviction:** after `idleTimeout` with an empty queue, no in-flight calls, no pending `waitUntil` and no running alarm handler, the host commits, closes the database and releases the lease. The destination binding is **kept**: it records where the object's data lives (with local storage) and keeps routing warm.
 - **Graceful shutdown** (application stop, worker restart, pod termination):
   1. Stop accepting new calls (`NotOwner` with no hint, so callers re-resolve).
-  2. Let in-flight calls finish for up to `gracefulShutdown` seconds.
+  2. Let in-flight calls finish for up to `leaseTtl` milliseconds (the lease is renewed meanwhile).
   3. Evict all instances and release their leases.
   4. Pod leader only: `Member.deregister()`. Destination bindings are kept with local storage, so the objects come back to this pod when it returns.
 - **Crash:** leases expire after `leaseTtl` and the member record after `ttl`. Calls in between fail and are retried by callers.
@@ -468,30 +495,31 @@ With `wait`, no object is ever activated without its data, and the lease and fen
 ## 11. Alarms
 
 - `setAlarm(time)` writes `_plt_meta.alarm` in the object's database, in the same transaction as the turn's other writes, and upserts the alarm index entry after commit. `deleteAlarm()` removes both. `getAlarm()` reads the database.
-- **Index:** a Valkey sorted set (`<prefix>:do:alarms`, member = `objectKey`, score = epoch ms) in coordinator mode, or a table in `registry.db` in local mode.
-- **Scheduler:** every pod leader polls the index (at most every second, or earlier when an alarm is due sooner than that). It claims due entries with a Lua script that moves them to a short *claimed* lease, and delivers each through the normal routing path as an internal `alarm` event. Routing makes sure the alarm runs on the owner, activating the object if needed.
+- **Index:** a Valkey sorted set (`<prefix>:do:alarms`, member = `objectKey`, score = epoch ms) in coordinator mode, or a table in `registry.db` in local mode. **Phase 1:** each local entry stores the scheduled `time`, the time of the next attempt (`due`), the `retry` count and a `claimed_until` timestamp. Keeping `time` and `due` apart lets retries move the next attempt without losing the scheduled time or the retry count. Setting the alarm again resets the retries and the claim.
+- **Scheduler:** every pod leader polls the index (at most every second, or earlier when an alarm is due sooner than that). It claims due entries atomically, moving them to a *claimed* state for `max(3 × leaseTtl, 30 s)`, and delivers each through the normal routing path as an internal `alarm` event. Routing makes sure the alarm runs on the owner, activating the object if needed. If the owner crashes, the claim expires and the alarm is delivered again. **Phase 1:** the pod leader is the worker of the application with the lowest index, as reported by `messaging.getWorkers`.
 - **Execution:** the owner invokes `alarm({ retryCount, isRetry })` with the input gate semantics of a regular event. On success it clears `_plt_meta.alarm` unless the handler set a new one, then removes the index entry. On failure it retries with exponential backoff, starting at 2 s and doubling, up to 6 retries, as on Cloudflare, then gives up and logs.
-- **Guarantees:** at least once. An alarm may run twice if an owner crashes after the handler ran but before the index was updated, which matches Cloudflare. Alarms survive restarts because the index is persistent and can be rebuilt from the object databases if it is lost (a maintenance command to be added in phase 1).
+- **Guarantees:** at least once. An alarm may run twice if an owner crashes after the handler ran but before the index was updated, which matches Cloudflare. Alarms survive restarts because the index is persistent. **Phase 1:** a missing index entry is rebuilt from the object database when the object is activated; a maintenance command to rebuild the entries of objects that are never activated is still to be added.
 
 ## 12. Migrations
 
-Wrangler `migrations` are processed in order and the last applied tag is recorded per namespace in the registry (`registry.db` or `<prefix>:do:migrations`):
+Wrangler `migrations` are replayed in order at startup to compute the hosted classes, their original names and their previous names. The last applied tag is recorded per application in the registry (`registry.db` or `<prefix>:do:migrations`), under the registry's write lock, so each migration is applied once even when several threads start together:
 
 | Directive | Handling |
 | --- | --- |
 | `new_sqlite_classes` | Registers the class. Required for new classes. |
 | `new_classes` (key-value-backed) | Accepted. Backed by the same SQLite implementation; `ctx.storage.sql` throws for these classes, as on Cloudflare. |
-| `renamed_classes` | The namespace key ID is preserved across the rename, so IDs and data are unchanged. Only the class lookup changes. |
-| `deleted_classes` | Deletes the namespace's databases and index entries after a startup confirmation log line. Refuses to run if instances are active on other pods. |
+| `renamed_classes` | The namespace key ID is preserved across the rename, so IDs and data are unchanged. Only the class lookup changes. The previous names stay valid aliases, so bindings in other applications can keep using them. |
+| `deleted_classes` | Deletes the namespace's databases (`<storage.path>/<application>/<namespaceKeyId>`) and alarm index entries, logging a warning. In coordinator mode, refuses to run if instances are active on other pods. |
 | `transferred_classes` | Not supported (throws at startup). |
 
-Startup fails if a binding references a class that no migration created, mirroring Wrangler's validation.
+Startup fails if a binding references a local class that no migration created, if a migration renames or deletes a class that does not exist, or if a class is created twice, mirroring Wrangler's validation. If the last applied tag is no longer in the list, a warning is logged and nothing is applied.
 
 ## 13. Cross-application namespaces
 
 A binding with `script_name` (or `application`) points to a class exported by another Lavoratore application in the same Watt app. The namespace is *hosted* by the target application:
 
-- IDs are derived with the target's application ID, so both sides compute the same IDs.
+- IDs are derived with the target's application key ([§6](#6-identity)), so both sides compute the same IDs. If the target sets a `secret`, the calling application must set the same one.
+- The binding can use the class's current name or any name it had before a rename.
 - Placement uses the target's key prefix, members and workers. In-pod calls go through messaging to the target application with affinity. Calls between pods go to the target's listener on the owner pod.
 - The calling application only needs the binding. It never opens the target's storage.
 
@@ -503,22 +531,26 @@ Metrics, registered in the application's Prometheus registry:
 | --- | --- |
 | `lavoratore_do_active_instances{namespace}` | gauge |
 | `lavoratore_do_activations_total{namespace}` | counter |
-| `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `shutdown`, `lease_lost`, `abort`, `error`) |
+| `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `shutdown`, `rebalance`, `lease_lost`, `abort`, `error`) |
 | `lavoratore_do_calls_total{namespace,result}` | counter |
 | `lavoratore_do_call_duration_seconds{namespace}` | histogram |
 | `lavoratore_do_routing_total{result}` | counter (`local`, `remote`, `not_owner_retry`, `unavailable`) |
 | `lavoratore_do_lease_acquire_wait_seconds` | histogram |
-| `lavoratore_do_storage_bytes{namespace}` | gauge (sampled) |
+| `lavoratore_do_storage_bytes{namespace}` | gauge (computed on scrape) |
 | `lavoratore_do_alarm_lag_seconds` | histogram |
 
-Logs carry `objectKey`, `ownerId` and the fencing token. OpenTelemetry spans wrap stub calls (client) and instance dispatch (server), and the context propagates through Cap'n Web call metadata.
+**Phase 1:** all metrics are implemented except the `remote` routing result, which belongs to phase 2. `active_instances` and `storage_bytes` are computed when the metrics are collected.
+
+Logs carry `objectKey`. OpenTelemetry spans wrapping stub calls (client) and instance dispatch (server), with the context propagated through Cap'n Web call metadata, are not implemented yet.
 
 ## 15. Required changes outside Lavoratore
 
 ### 15.1 `@platformatic/runtime`
 
-- **Messaging affinity:** `messaging.send(app, name, msg, { affinity })` selects the worker by rendezvous hashing of `affinity` over `getKeys(app)` instead of round robin. Small, generic, and useful for any sharded state.
-- **Worker-set notifications:** expose the application's worker-set changes to the application itself (messaging already receives them internally), so threads can drain objects they no longer own ([§7.3](#73-level-2-thread-placement-inside-a-pod)).
+Done in Watt 3.75.0 (phase 0):
+
+- **Messaging affinity:** `messaging.send(app, name, msg, { affinity, transferList })` selects the worker by rendezvous hashing of `affinity` over the application's workers instead of round robin. `messaging.getWorkerForAffinity(app, key)` returns the worker the same key selects, as `{ id, application, worker, thread }`.
+- **Worker-set notifications:** `messaging.getWorkers(app)` lists the workers of an application and `messaging.onWorkersChange(listener)` reports changes, so threads can drain objects they no longer own ([§7.3](#73-level-2-thread-placement-inside-a-pod)).
 
 ### 15.2 `@platformatic/coordinator`
 
@@ -532,12 +564,14 @@ Lavoratore can be built against the current API (`Registry`, `Member`, strategie
 
 | Phase | Content | Exit criteria |
 | --- | --- | --- |
-| **0. Prerequisites** | Messaging affinity and worker-set notifications in `@platformatic/runtime` | Released in a Watt minor |
-| **1. Single node** | Namespaces, IDs, stubs (`fetch` and RPC), `DurableObject`/`ctx`, SQLite storage (SQL plus both key-value APIs), write coalescing, gates, `blockConcurrencyWhile`, local leases and fencing, idle eviction, graceful shutdown, alarms with the local index, migrations, cross-application namespaces, metrics | Conformance tests: uniqueness under concurrency across `workers: 4`, survival across worker restarts, alarm retries, transaction rollback, gate ordering |
+| **0. Prerequisites** (done) | Messaging affinity and worker-set notifications in `@platformatic/runtime` | Released in Watt 3.75.0 |
+| **1. Single node** (done) | Namespaces, IDs, stubs (`fetch` and RPC), `DurableObject`/`ctx`, SQLite storage (SQL plus both key-value APIs), write coalescing, gates, `blockConcurrencyWhile`, local leases and fencing, idle eviction, graceful shutdown, alarms with the local index, migrations, cross-application namespaces, metrics | Conformance tests: uniqueness under concurrency across `workers: 4`, survival across worker restarts, alarm retries, transaction rollback, gate ordering, objects moving when workers are added or removed |
 | **2. Multiple pods** | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
 | **3. Upstream polish** | Exclusive destinations and leases in the coordinator; remove Lavoratore's local workarounds | Same suite on the new primitives |
 | **4. Replicated storage** | WAL shipping to object storage, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication | Pod and volume loss tests with no lost acknowledged writes |
 | **5. WebSockets** | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
+
+Phase 1 also left a few items for later: the output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)), the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below.
 
 ### Testing strategy
 
@@ -563,6 +597,6 @@ Lavoratore can be built against the current API (`Registry`, `Member`, strategie
 
 1. **Default `orphanPolicy`.** `wait` is safe but needs stable pod identities and volumes; is that acceptable as the default for Kubernetes deployments using Deployments rather than StatefulSets?
 2. **Pod leader.** Should Member registration move into the Watt main thread (a runtime-level coordinator member shared by all applications of the pod) instead of thread 0 of each application?
-3. **ID secret.** Should `durableObjects.secret` be mandatory in coordinator mode, so IDs are unforgeable by default in production?
+3. **ID secret.** Should `durableObjects.secret` be mandatory in coordinator mode, so IDs are unforgeable by default in production? With application-scoped keys ([§6](#6-identity)), every application binding a class of another application must share its secret, which a runtime-level secret would make easier.
 4. **Replicated backend target.** S3-compatible object storage only, or also a Postgres-backed WAL log for deployments that already run Postgres?
 5. **Limits.** Should Lavoratore enforce Cloudflare's per-object limits (storage size, value size, request queue length) by default, or only when configured?
