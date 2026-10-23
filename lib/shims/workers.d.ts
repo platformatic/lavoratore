@@ -20,11 +20,102 @@ export declare class WorkerEntrypoint<Env = Record<string, unknown>> extends Rpc
   env: Env
 }
 
-export declare class DurableObject<Env = Record<string, unknown>> extends RpcTarget {
-  constructor (ctx: unknown, env: Env)
-  ctx: unknown
-  env: Env
+export interface DurableObjectId {
+  readonly name?: string
+  toString (): string
+  equals (other: DurableObjectId): boolean
 }
+
+export interface SqlStorageCursor<T extends Record<string, unknown> = Record<string, unknown>> extends IterableIterator<T> {
+  readonly columnNames: string[]
+  readonly rowsRead: number
+  readonly rowsWritten: number
+  toArray (): T[]
+  one (): T
+  raw (): IterableIterator<unknown[]>
+}
+
+export interface SqlStorage {
+  exec<T extends Record<string, unknown> = Record<string, unknown>> (query: string, ...bindings: unknown[]): SqlStorageCursor<T>
+  readonly databaseSize: number
+}
+
+export interface DurableObjectListOptions {
+  start?: string
+  startAfter?: string
+  end?: string
+  prefix?: string
+  reverse?: boolean
+  limit?: number
+}
+
+export interface SyncKvStorage {
+  get<T = unknown> (key: string): T | undefined
+  put<T> (key: string, value: T): void
+  delete (key: string): boolean
+  list<T = unknown> (options?: DurableObjectListOptions): Iterable<[string, T]>
+}
+
+export interface DurableObjectTransaction {
+  get<T = unknown> (key: string): Promise<T | undefined>
+  get<T = unknown> (keys: string[]): Promise<Map<string, T>>
+  put<T> (key: string, value: T): Promise<void>
+  put<T> (entries: Record<string, T>): Promise<void>
+  delete (key: string): Promise<boolean>
+  delete (keys: string[]): Promise<number>
+  deleteAll (): Promise<void>
+  list<T = unknown> (options?: DurableObjectListOptions): Promise<Map<string, T>>
+  getAlarm (): Promise<number | null>
+  setAlarm (scheduledTime: number | Date): Promise<void>
+  deleteAlarm (): Promise<void>
+  rollback (): void
+}
+
+export interface DurableObjectStorage extends Omit<DurableObjectTransaction, 'rollback'> {
+  readonly sql: SqlStorage
+  readonly kv: SyncKvStorage
+  transaction<T> (closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T>
+  transactionSync<T> (fn: () => T): T
+  sync (): Promise<void>
+}
+
+export interface DurableObjectState {
+  readonly id: DurableObjectId
+  readonly storage: DurableObjectStorage
+  readonly exports: ExecutionContext['exports']
+  readonly props: Record<string, never>
+  blockConcurrencyWhile<T> (fn: () => Promise<T>): Promise<T>
+  waitUntil (promise: Promise<unknown>): void
+  abort (reason?: string): never
+}
+
+export interface AlarmInvocationInfo {
+  retryCount: number
+  isRetry: boolean
+}
+
+export declare class DurableObject<Env = Record<string, unknown>> extends RpcTarget {
+  constructor (ctx: DurableObjectState, env: Env)
+  ctx: DurableObjectState
+  env: Env
+  fetch? (request: Request): Response | Promise<Response>
+  alarm? (info: AlarmInvocationInfo): void | Promise<void>
+}
+
+export interface DurableObjectNamespace {
+  newUniqueId (options?: { jurisdiction?: string }): DurableObjectId
+  idFromName (name: string): DurableObjectId
+  idFromString (id: string): DurableObjectId
+  get (id: DurableObjectId, options?: { locationHint?: string }): DurableObjectStub
+  getByName (name: string, options?: { locationHint?: string }): DurableObjectStub
+  jurisdiction (name: string): DurableObjectNamespace
+}
+
+export type DurableObjectStub = {
+  readonly id: DurableObjectId
+  readonly name?: string
+  fetch (input: RequestInfo | URL, init?: RequestInit): Promise<Response>
+} & Record<string, (...args: any[]) => any>
 
 export declare class WorkflowEntrypoint<Env = Record<string, unknown>> extends RpcTarget {
   constructor (ctx: ExecutionContext, env: Env)

@@ -1,0 +1,229 @@
+import { deepStrictEqual, notStrictEqual, ok, strictEqual, throws } from 'node:assert'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { resolveDurableObjectsConfig, resolveMigrations } from '../lib/durable/config.js'
+import { applyMigrations } from '../lib/durable/host.js'
+import { createApplicationKey, defaultSecret, idFromName, isValidId, newUniqueId } from '../lib/durable/ids.js'
+import { LocalRegistry } from '../lib/durable/registry.js'
+
+async function createRegistry (t, dir) {
+  dir ??= await mkdtemp(join(tmpdir(), 'lavoratore-registry-'))
+  const registry = new LocalRegistry(join(dir, 'registry.db'))
+
+  t.after(async () => {
+    registry.close()
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 })
+  })
+
+  return registry
+}
+
+test('IDs are derived from names, random or validated', () => {
+  const key = createApplicationKey(defaultSecret('app'), 'app')
+  const other = createApplicationKey(defaultSecret('other'), 'other')
+
+  const id = idFromName(key, 'room')
+  strictEqual(id, idFromName(key, 'room'))
+  notStrictEqual(id, idFromName(other, 'room'))
+  ok(isValidId(key, id))
+  ok(!isValidId(other, id))
+
+  const unique = newUniqueId(key)
+  notStrictEqual(unique, newUniqueId(key))
+  ok(isValidId(key, unique))
+
+  // The top bit tells unique IDs from name derived IDs
+  ok(parseInt(id.slice(0, 2), 16) < 0x80)
+  ok(parseInt(unique.slice(0, 2), 16) >= 0x80)
+
+  ok(!isValidId(key, 'not an id'))
+  ok(!isValidId(key, id.slice(0, 62) + (id.endsWith('0') ? '1' : '0')))
+
+  // A custom secret changes all IDs
+  notStrictEqual(idFromName(createApplicationKey('secret', 'app'), 'room'), id)
+})
+
+test('migrations are replayed to find the hosted classes', () => {
+  const { classes, steps } = resolveMigrations('app', [
+    { tag: 'v1', new_sqlite_classes: ['Chat', 'Counter'], new_classes: ['Legacy'] },
+    { tag: 'v2', renamed_classes: [{ from: 'Chat', to: 'Room' }] },
+    { tag: 'v3', renamed_classes: [{ from: 'Room', to: 'Lobby' }], deleted_classes: ['Counter'] }
+  ])
+
+  deepStrictEqual([...classes.keys()], ['Legacy', 'Lobby'])
+
+  const lobby = classes.get('Lobby')
+  strictEqual(lobby.originalName, 'Chat')
+  deepStrictEqual(lobby.aliases, ['Chat', 'Room'])
+  strictEqual(lobby.sql, true)
+  strictEqual(classes.get('Legacy').sql, false)
+
+  deepStrictEqual(
+    steps.map(({ tag, deleted }) => ({ tag, deleted: deleted.map(record => record.className) })),
+    [
+      { tag: 'v1', deleted: [] },
+      { tag: 'v2', deleted: [] },
+      { tag: 'v3', deleted: ['Counter'] }
+    ]
+  )
+
+  throws(() => resolveMigrations('app', [{ tag: 'v1', renamed_classes: [{ from: 'A', to: 'B' }] }]), /no migration created it/)
+  throws(() => resolveMigrations('app', [{ tag: 'v1', deleted_classes: ['A'] }]), /no migration created it/)
+  throws(() => resolveMigrations('app', [{ tag: 'v1', new_sqlite_classes: ['A', 'A'] }]), /more than once/)
+  throws(() => resolveMigrations('app', [{ tag: 'v1', transferred_classes: [{ from: 'A' }] }]), /not supported/)
+})
+
+test('the configuration merges Wrangler and the application configuration', () => {
+  const config = resolveDurableObjectsConfig({
+    application: 'app',
+    root: '/root',
+    wrangler: {
+      durable_objects: {
+        bindings: [
+          { name: 'ROOMS', class_name: 'Room' },
+          { name: 'REMOTE', class_name: 'Counter', script_name: 'counters' }
+        ]
+      },
+      migrations: [{ tag: 'v1', new_sqlite_classes: ['Room'] }]
+    },
+    options: {
+      bindings: { OTHER: 'Room', FAR: { className: 'Thing', application: 'far' } },
+      storage: { path: 'data' }
+    }
+  })
+
+  deepStrictEqual(config.bindings, {
+    ROOMS: { className: 'Room', application: 'app' },
+    REMOTE: { className: 'Counter', application: 'counters' },
+    OTHER: { className: 'Room', application: 'app' },
+    FAR: { className: 'Thing', application: 'far' }
+  })
+  strictEqual(config.storagePath, join('/root', 'data'))
+  strictEqual(config.idleTimeout, 70000)
+  strictEqual(config.leaseTtl, 10000)
+  ok(config.aliases.has('Room'))
+  deepStrictEqual(config.getApplicationKey('app'), createApplicationKey(defaultSecret('app'), 'app'))
+
+  // Bindings to local classes require a migration
+  throws(
+    () =>
+      resolveDurableObjectsConfig({ application: 'app', root: '/root', wrangler: {}, options: { bindings: { ROOMS: 'Room' } } }),
+    /which no migration created/
+  )
+})
+
+test('leases are exclusive and fenced', async t => {
+  const registry = await createRegistry(t)
+
+  deepStrictEqual(registry.acquireLease('object', 'a', 1000), { token: 1 })
+
+  // The same owner gets the same token, others are rejected
+  deepStrictEqual(registry.acquireLease('object', 'a', 1000), { token: 1 })
+  const rejected = registry.acquireLease('object', 'b', 1000)
+  strictEqual(rejected.owner, 'a')
+  ok(rejected.expiresAt > Date.now())
+
+  // Released leases get a new token
+  registry.releaseLease('object', 'b')
+  strictEqual(registry.acquireLease('object', 'b', 1000).owner, 'a')
+  registry.releaseLease('object', 'a')
+  deepStrictEqual(registry.acquireLease('object', 'b', 50), { token: 2 })
+
+  // Expired leases can be taken over
+  await sleep(100)
+  deepStrictEqual(registry.acquireLease('object', 'a', 1000), { token: 3 })
+
+  // Renewals report the leases the owner still holds
+  registry.acquireLease('other', 'a', 1000)
+  deepStrictEqual(registry.renewLeases('a', 1000), new Set(['object', 'other']))
+  deepStrictEqual(registry.renewLeases('b', 1000), new Set())
+})
+
+test('alarms are claimed once and retried', async t => {
+  const registry = await createRegistry(t)
+  const now = Date.now()
+  const alarm = { objectKey: 'app/ns/1', application: 'app', namespace: 'Counter', id: '1' }
+
+  registry.setAlarm(alarm, now - 10)
+  registry.setAlarm({ ...alarm, objectKey: 'app/ns/2', id: '2' }, now + 60000)
+  registry.setAlarm({ ...alarm, objectKey: 'other/ns/1', application: 'other' }, now - 10)
+
+  deepStrictEqual(registry.claimDueAlarms('app', 1000), [
+    { objectKey: 'app/ns/1', namespace: 'Counter', id: '1', time: now - 10, retry: 0 }
+  ])
+
+  // Claimed alarms are not delivered again until the claim expires
+  deepStrictEqual(registry.claimDueAlarms('app', 1000), [])
+  ok(registry.nextAlarmTime('app') > now)
+
+  // Retries keep the scheduled time and move the next attempt
+  registry.retryAlarm('app/ns/1', now - 5, 1)
+  deepStrictEqual(registry.claimDueAlarms('app', 1000), [
+    { objectKey: 'app/ns/1', namespace: 'Counter', id: '1', time: now - 10, retry: 1 }
+  ])
+
+  // Setting the alarm again resets retries and claims
+  registry.setAlarm(alarm, now - 1)
+  deepStrictEqual(registry.claimDueAlarms('app', 1000)[0].retry, 0)
+
+  registry.deleteAlarm('app/ns/1')
+  strictEqual(registry.getAlarm('app/ns/1'), undefined)
+
+  registry.deleteNamespaceAlarms('app', 'Counter')
+  strictEqual(registry.nextAlarmTime('app'), null)
+  strictEqual(registry.claimDueAlarms('other', 1000).length, 1)
+})
+
+test('migration tags are tracked per application', async t => {
+  const registry = await createRegistry(t)
+
+  strictEqual(registry.applyMigrations('app', current => (current === null ? 'v1' : 'wrong')), 'v1')
+  strictEqual(registry.applyMigrations('app', current => current), 'v1')
+  strictEqual(registry.applyMigrations('app', current => (current === 'v1' ? 'v2' : 'wrong')), 'v2')
+  strictEqual(registry.applyMigrations('other', current => current ?? 'v9'), 'v9')
+
+  // Errors roll back
+  throws(() => registry.applyMigrations('app', () => {
+    throw new Error('failure')
+  }), /failure/)
+  strictEqual(registry.applyMigrations('app', current => current), 'v2')
+})
+
+test('deleted classes lose their data once', async t => {
+  const storagePath = await mkdtemp(join(tmpdir(), 'lavoratore-migrations-'))
+  const registry = await createRegistry(t, storagePath)
+  const warnings = []
+  const logger = { warn: message => warnings.push(message) }
+
+  const v1 = [{ tag: 'v1', new_sqlite_classes: ['Counter', 'Room'] }]
+  const config = migrations => resolveDurableObjectsConfig({ application: 'app', root: storagePath, wrangler: { migrations }, options: { storage: { path: '.' } } })
+
+  const initial = config(v1)
+  strictEqual(applyMigrations(registry, initial, logger), 'v1')
+
+  const counterData = join(storagePath, 'app', initial.classes.get('Counter').keyId)
+  const roomData = join(storagePath, 'app', initial.classes.get('Room').keyId)
+  await mkdir(counterData, { recursive: true })
+  await mkdir(roomData, { recursive: true })
+  registry.setAlarm({ objectKey: 'app/counter/1', application: 'app', namespace: 'Counter', id: '1' }, Date.now())
+
+  const v2 = config([...v1, { tag: 'v2', deleted_classes: ['Counter'] }])
+  strictEqual(applyMigrations(registry, v2, logger), 'v2')
+  ok(!existsSync(counterData))
+  ok(existsSync(roomData))
+  strictEqual(registry.nextAlarmTime('app'), null)
+  strictEqual(warnings.length, 1)
+
+  // Already applied migrations are not applied again
+  await mkdir(counterData, { recursive: true })
+  strictEqual(applyMigrations(registry, v2, logger), 'v2')
+  ok(existsSync(counterData))
+
+  // An unknown tag is reported and nothing is applied
+  strictEqual(applyMigrations(registry, config([{ tag: 'other', new_sqlite_classes: ['Room'] }]), logger), 'v2')
+  strictEqual(warnings.length, 2)
+})

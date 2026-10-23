@@ -31,6 +31,14 @@ Supported object properties:
 - **`workerLoaders`**: Names of the [Worker Loader](overview.md#dynamic-workers) bindings. Merged with `worker_loaders` from the Wrangler configuration file.
 - **`dynamicWorkerIdleTimeout`**: Milliseconds after which an idle [dynamic Worker](overview.md#dynamic-workers) with no requests in flight is stopped. `0` disables it. Default: `60000`.
 - **`crons`**: Cron expressions which invoke the `scheduled` handler. Overrides `triggers.crons` from the Wrangler configuration file.
+- **`durableObjects`**: Configures [Durable Objects](durable-objects.md). Supported object properties:
+  - **`bindings`**: Namespace bindings, as an object mapping the binding name to a class name exported by this application, or to an object with the `className` and `application` (the ID of the Watt application exporting the class) properties. Merged with `durable_objects.bindings` from the Wrangler configuration file, taking precedence.
+  - **`migrations`**: The migrations creating, renaming and deleting the classes exported by this application, in the [Wrangler format](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/). Overrides `migrations` from the Wrangler configuration file.
+  - **`storage.path`**: The folder storing the object databases and the registry, relative to the application root. Default: `.lavoratore/durable-objects`.
+  - **`placement.type`**: How objects are placed. Only `local` is supported: objects are placed on the workers of the application in the current process.
+  - **`placement.leaseTtl`**: Milliseconds after which the lease of an object expires if its owner thread stops renewing it. Default: `10000`.
+  - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.
+  - **`secret`**: The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID, so they can be forged by anyone who knows it. Applications sharing namespaces must use the same secret.
 
 ## `logger`
 
@@ -44,4 +52,4 @@ Configures the HTTP server. See [runtime server](https://docs.platformatic.dev/d
 
 ## `watch`
 
-Manages watching of the application. See [application watch](https://docs.platformatic.dev/docs/reference/service/configuration#watch). By default the `.wrangler` folder is ignored.
+Manages watching of the application. See [application watch](https://docs.platformatic.dev/docs/reference/service/configuration#watch). By default the `.wrangler` and `.lavoratore` folders are ignored.

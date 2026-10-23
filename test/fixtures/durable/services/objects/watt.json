@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "durableObjects": {
+      "storage": { "path": "{PLT_TESTS_DO_STORAGE}" },
+      "placement": { "leaseTtl": 2000 },
+      "idleTimeout": 500
+    }
+  }
+}

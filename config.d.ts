@@ -122,6 +122,14 @@ export interface PlatformaticLavoratoreConfig {
      * The maximum length of the queue of pending connections
      */
     backlog?: number;
+    /**
+     * The number of milliseconds of inactivity a server needs to wait for additional incoming data, after it has finished writing the last response, before a socket will be destroyed. When running behind a load balancer, set it higher than the load balancer idle timeout.
+     */
+    keepAliveTimeout?: number;
+    /**
+     * The number of milliseconds to wait to receive the complete HTTP headers from the client. It should be greater than keepAliveTimeout.
+     */
+    headersTimeout?: number;
     https?: {
       allowHTTP1?: boolean;
       key:
@@ -332,6 +340,14 @@ export interface PlatformaticLavoratoreConfig {
        * The maximum length of the queue of pending connections
        */
       backlog?: number;
+      /**
+       * The number of milliseconds of inactivity a server needs to wait for additional incoming data, after it has finished writing the last response, before a socket will be destroyed. When running behind a load balancer, set it higher than the load balancer idle timeout.
+       */
+      keepAliveTimeout?: number;
+      /**
+       * The number of milliseconds to wait to receive the complete HTTP headers from the client. It should be greater than keepAliveTimeout.
+       */
+      headersTimeout?: number;
       http2?: boolean;
       https?: {
         allowHTTP1?: boolean;
@@ -961,5 +977,61 @@ export interface PlatformaticLavoratoreConfig {
      * Cron triggers. Overrides the "triggers.crons" property of the Wrangler configuration file.
      */
     crons?: string[];
+    /**
+     * Durable Objects bindings, hosted classes and storage.
+     */
+    durableObjects?: {
+      /**
+       * Durable Object namespace bindings, mapping the binding name to a class name, or to an object with the class name and the ID of the application hosting it. Merged with the "durable_objects.bindings" property of the Wrangler configuration file.
+       */
+      bindings?: {
+        [k: string]:
+          | string
+          | {
+              className: string;
+              /**
+               * The ID of the application which exports the class. Defaults to the current application.
+               */
+              application?: string;
+            };
+      };
+      /**
+       * The migrations which create, rename and delete the classes hosted by this application. Overrides the "migrations" property of the Wrangler configuration file.
+       */
+      migrations?: {
+        tag: string;
+        new_sqlite_classes?: string[];
+        new_classes?: string[];
+        renamed_classes?: {
+          from: string;
+          to: string;
+        }[];
+        deleted_classes?: string[];
+      }[];
+      storage?: {
+        /**
+         * The folder where the objects databases are stored, relative to the application root.
+         */
+        path?: string;
+      };
+      placement?: {
+        /**
+         * How objects are placed. Only "local", which places them on the threads of the current process, is supported.
+         */
+        type?: "local";
+        /**
+         * Milliseconds after which the lease of an object expires if its owner does not renew it.
+         */
+        leaseTtl?: number;
+      };
+      /**
+       * Milliseconds of inactivity after which an object is evicted from memory.
+       */
+      idleTimeout?: number;
+      /**
+       * The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID and can be forged.
+       */
+      secret?: string;
+    };
   };
 }
