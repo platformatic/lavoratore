@@ -23,6 +23,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
+      # Service containers are only available on Linux, where the multi-node tests run
+      - name: Start Valkey
+        if: runner.os == 'Linux'
+        run: docker run -d --name valkey -p 6379:6379 valkey/valkey:8 && echo "PLT_TESTS_VALKEY_URL=redis://127.0.0.1:6379" >> "$GITHUB_ENV"
       - run: npm install
       - run: npm run lint
       - run: npm test

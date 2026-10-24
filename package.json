@@ -41,12 +41,15 @@
   "dependencies": {
     "@iarna/toml": "^2.2.5",
     "@platformatic/basic": "^3.75.0",
+    "@platformatic/coordinator": "^0.4.0",
     "@platformatic/foundation": "^3.75.0",
     "@platformatic/generators": "^3.75.0",
     "@platformatic/globals": "^3.75.0",
     "capnweb": "^0.12.0",
+    "iovalkey": "^0.4.0",
     "json5": "^2.2.3",
-    "light-my-request": "^6.0.0"
+    "light-my-request": "^6.0.0",
+    "ws": "^8.22.0"
   },
   "devDependencies": {
     "@platformatic/globals": "^3.75.0",

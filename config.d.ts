@@ -1016,13 +1016,48 @@ export interface PlatformaticLavoratoreConfig {
       };
       placement?: {
         /**
-         * How objects are placed. Only "local", which places them on the threads of the current process, is supported.
+         * How objects are placed. "local" places them on the threads of the current process. "coordinator" places them across all the Watt instances running the application, using Valkey.
          */
-        type?: "local";
+        type?: "local" | "coordinator";
         /**
          * Milliseconds after which the lease of an object expires if its owner does not renew it.
          */
         leaseTtl?: number;
+        /**
+         * The URL of the Valkey (or Redis) server. Required by the "coordinator" placement.
+         */
+        redis?: string;
+        /**
+         * The prefix of the Valkey keys. The application ID is appended to it.
+         */
+        keyPrefix?: string;
+        /**
+         * The stable identity of this Watt instance. It must not change across restarts when the storage is local, i.e. the name of a StatefulSet pod. Defaults to the hostname.
+         */
+        memberId?: string;
+        /**
+         * The URL other Watt instances use to reach this one, i.e. "ws://pod-0.objects:3043". Defaults to the hostname and the listening port.
+         */
+        address?: string;
+        /**
+         * The internal listener for the traffic between Watt instances. It must not be exposed publicly.
+         */
+        listen?: {
+          host?: string;
+          port?: number | string;
+        };
+        /**
+         * How the Watt instance of a new object is chosen.
+         */
+        strategy?: "least-loaded" | "round-robin" | "random";
+        /**
+         * Seconds after which a Watt instance which stopped refreshing its record is considered dead.
+         */
+        ttl?: number;
+        /**
+         * What happens to the objects of a dead Watt instance. "wait" makes them unavailable until it returns. "reassign" moves them to another instance with empty storage.
+         */
+        orphanPolicy?: "wait" | "reassign";
       };
       /**
        * Milliseconds of inactivity after which an object is evicted from memory.

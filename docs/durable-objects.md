@@ -4,7 +4,7 @@ Lavoratore implements the [Durable Objects](https://developers.cloudflare.com/du
 
 Each object is a single instance running on one worker thread of the application, with private, transactional storage in its own SQLite database. All calls for the same ID reach the same instance, from every thread and every application of the Watt runtime.
 
-Objects are placed on the threads of the current process. Running them across several Watt instances is not supported yet: if you scale out to more pods, each pod hosts its own copy of every object.
+By default, objects are placed on the threads of the current process. To run them across several Watt instances, for example the pods of a Kubernetes StatefulSet, use the `coordinator` placement described in [running on multiple instances](#running-on-multiple-instances).
 
 ## Defining a class
 
@@ -76,6 +76,35 @@ Before activating an object, its thread acquires a lease in a registry database 
 - If a worker crashes, its leases expire after `placement.leaseTtl` and its objects are activated on the new owner.
 
 Calls are sent over one [Cap'n Web](https://github.com/cloudflare/capnweb) session per pair of threads, so arguments and results are serialized in the same way as service binding RPC, including `RpcTarget` stubs and callbacks. Calls to an object owned by the calling thread use an in-memory channel.
+
+## Running on multiple instances
+
+With the `coordinator` placement, the Watt instances running the application (the *members*) share a Valkey server, and each object is owned by one of them:
+
+```json
+{
+  "lavoratore": {
+    "durableObjects": {
+      "storage": { "path": "/data/durable-objects" },
+      "placement": {
+        "type": "coordinator",
+        "redis": "{PLT_VALKEY_URL}",
+        "memberId": "{PLT_POD_NAME}",
+        "address": "ws://{PLT_POD_NAME}.objects:3043"
+      },
+      "secret": "{PLT_DO_SECRET}"
+    }
+  }
+}
+```
+
+- The first call to an object assigns it to a member, chosen with `placement.strategy`. The assignment is stored in Valkey with the data model of [`@platformatic/coordinator`](https://github.com/platformatic/coordinator), and claimed atomically, so racing first calls from different members agree on the same owner.
+- Calls are always delivered to a thread of the hosting application on the calling member. When another member owns the object, that thread forwards the call over a [Cap'n Web](https://github.com/cloudflare/capnweb) session on WebSocket, authenticated with a token derived from `durableObjects.secret`. The owner member then routes it to its owner thread as described above.
+- Leases and fencing tokens are stored in Valkey. An owner which cannot renew its leases stops writing, and evicts its objects, before the leases expire. Writes close to the deadline renew the lease synchronously, so a thread whose event loop was blocked does not lose its objects needlessly.
+- The object databases stay on the volume of their member. When a member dies, its objects are unavailable until it comes back with the same `memberId` and volume. Set `placement.orphanPolicy` to `reassign` to move them to another member instead, with empty storage: only use it for objects whose data can be lost.
+- Alarms are indexed in Valkey and delivered by every member, to the member owning each object.
+
+Every worker of the application listens on `placement.listen` with `SO_REUSEPORT`, which requires Linux. The listener must not be exposed outside the cluster. Set `durableObjects.secret`, since the default one is derived from the application ID.
 
 ## Storage
 
@@ -150,13 +179,14 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `shutdown`, `rebalance`, `lease_lost`, `abort`, `error`) |
 | `lavoratore_do_calls_total{namespace,result}` | counter |
 | `lavoratore_do_call_duration_seconds{namespace}` | histogram |
-| `lavoratore_do_routing_total{result}` | counter (`local`, `not_owner_retry`, `unavailable`) |
+| `lavoratore_do_routing_total{result}` | counter (`local`, `remote`, `not_owner_retry`, `unavailable`) |
 | `lavoratore_do_lease_acquire_wait_seconds` | histogram |
 | `lavoratore_do_alarm_lag_seconds` | histogram |
 
 ## Limitations
 
-- Objects are placed within a single process: there is no placement across multiple Watt instances yet.
+- With the `coordinator` placement, the data of an object is stored only on the volume of its member. Losing the volume loses the data.
+- The `coordinator` placement requires Linux.
 - WebSockets and the WebSocket Hibernation API are not supported.
 - Point in time recovery (`getBookmarkForTime()` and related methods) is not supported.
 - `jurisdiction()` and `locationHint` are accepted and ignored.
