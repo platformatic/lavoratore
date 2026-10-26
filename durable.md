@@ -1,15 +1,15 @@
 # Durable Objects in Lavoratore: Design
 
-Status: phases 0 and 1 implemented, phases 2 to 5 proposed
-Scope: `@platformatic/lavoratore`, plus small changes to `@platformatic/runtime` and `@platformatic/coordinator`
+Status: phases 0 to 2 implemented, phases 3 to 5 proposed
+Scope: `@platformatic/lavoratore`, plus changes to `@platformatic/runtime`, `@platformatic/coordinator` and `@platformatic/sqlite-js-stream`
 
-Phase 0 shipped in Watt 3.75.0. Phase 1 (single node) is implemented in Lavoratore, and the user documentation is in [`docs/durable-objects.md`](docs/durable-objects.md) (added with the implementation in #3). This document describes the implementation where it exists, and the proposal for the later phases. Notes marked **Phase 1** describe how the implementation differs from the original proposal or narrows it.
+Phase 0 shipped in Watt 3.75.0. Phase 1 (single node) is implemented in Lavoratore in #3, and phase 2 (multiple pods) in #4, on top of `@platformatic/coordinator` 0.5. The user documentation is in [`docs/durable-objects.md`](docs/durable-objects.md). This document describes the implementation where it exists, and the proposal for the later phases. Notes marked **Phase 1** or **Phase 2** describe how the implementation differs from the original proposal or narrows it.
 
 ## 1. Goals and non-goals
 
 ### Goals
 
-- Implement the [Durable Objects](https://developers.cloudflare.com/durable-objects/) programming model for Workers running in Lavoratore, compatible with the Cloudflare API surface that real applications use:
+- Implement the [Durable Objects](https://developers.cloudflare.com/durable-objects/) programming model for Workers running in Lavoratore, compatible with the Cloudflare API surface used by applications deployed on Cloudflare:
   - namespaces, IDs and stubs
   - `fetch` and RPC
   - the SQLite storage API, `ctx.storage.sql` and the key-value API
@@ -92,7 +92,7 @@ Every thread of a Lavoratore application that declares Durable Object classes is
 
 The API, storage format and execution model are identical in both modes; only the placement and lease backends change.
 
-**Phase 1:** only `local` is implemented. Running several pods in `local` mode gives each pod its own copy of every object.
+Running several pods in `local` mode gives each pod its own copy of every object.
 
 ## 4. Configuration
 
@@ -130,7 +130,8 @@ Everything can also be set in the application configuration file, which takes pr
         "COUNTERS": { "className": "Counter", "application": "counters" }
       },
       "storage": {
-        "path": "{PLT_DO_STORAGE_PATH}"
+        "path": "{PLT_DO_STORAGE_PATH}",
+        "replica": "{PLT_DO_REPLICA_URL}"
       },
       "placement": {
         "type": "coordinator",
@@ -145,6 +146,7 @@ Everything can also be set in the application configuration file, which takes pr
         "orphanPolicy": "wait"
       },
       "idleTimeout": 70000,
+      "limits": { "maxQueuedEvents": 1000 },
       "secret": "{PLT_DO_SECRET}"
     }
   }
@@ -154,21 +156,25 @@ Everything can also be set in the application configuration file, which takes pr
 | Option | Default | Description |
 | --- | --- | --- |
 | `bindings` | from Wrangler | Binding name → class name, or `{ className, application }`. |
-| `storage.path` | `.lavoratore/durable-objects` | Root folder for object databases and the local registry. Must be on a persistent volume in production. |
+| `storage.path` | `.lavoratore/durable-objects` | Root folder for object databases and the local registry. Must be on a persistent volume in production, unless `storage.replica` is set. |
+| `storage.replica` | — | Replicates every object to Postgres (`postgres://…`) or S3-compatible storage (`s3://bucket/prefix`), see [§9.6](#96-replicated-storage). Phase 4. |
 | `placement.type` | `local` | `local` or `coordinator`. |
 | `placement.redis` | — | Valkey URL (`coordinator` only). |
 | `placement.keyPrefix` | `lavoratore` | Prefix for all Valkey keys. The application ID is appended, see [§7.1](#71-level-1-pod-placement-with-the-coordinator). |
 | `placement.memberId` | hostname | Stable identity of this pod. Must survive restarts when using local storage (for example a StatefulSet pod name). |
-| `placement.address` | — | Base URL other pods use to reach this pod's Durable Object listener. |
+| `placement.address` | `ws://<hostname>:<listen.port>` | Base URL other pods use to reach this pod's Durable Object listener. |
 | `placement.listen` | `{ port: 3043 }` | Internal listener for traffic between pods. Bound by every worker thread with `reusePort`. |
 | `placement.strategy` | `least-loaded` | Coordinator allocation strategy for first touch and failover. |
 | `placement.ttl` | `30` | Member heartbeat TTL in seconds (coordinator `Member`). |
 | `placement.leaseTtl` | `10000` | Object lease TTL in milliseconds, see [§7.2](#72-exclusive-ownership-leases-and-fencing). |
 | `placement.orphanPolicy` | `wait` | What to do with objects whose pod is dead, see [§10.3](#103-local-storage-and-pod-failure). |
 | `idleTimeout` | `70000` | Milliseconds of inactivity, with no requests in flight and no pending alarm handler, before an instance is evicted. |
+| `limits` | Cloudflare's | Per-object limits, see [§9.7](#97-limits). `false` disables all of them. Phase 3. |
 | `secret` | derived | Key used to derive and validate IDs, see [§6](#6-identity). |
 
-**Phase 1:** the schema accepts `bindings`, `migrations`, `storage.path`, `placement.type` (`local` only), `placement.leaseTtl`, `idleTimeout` and `secret`. The other `placement` options belong to phase 2. Bindings to local classes that no migration created fail at startup.
+**Phase 2:** the schema accepts every option above except `storage.replica` and `limits`. Bindings to local classes that no migration created fail at startup.
+
+None of these options requires registering anything by hand: Lavoratore registers the pod with the coordinator from them ([§7.1](#71-level-1-pod-placement-with-the-coordinator)). On Kubernetes, `memberId` and `address` usually come from the pod name, exposed through the Downward API as an environment variable.
 
 ## 5. API surface
 
@@ -253,43 +259,36 @@ The consequences, documented for users, are that `idFromName()` returns the same
 
 ### 7.1 Level 1: pod placement with the coordinator
 
-Each pod running the Lavoratore application registers as a coordinator `Member`:
+Each pod running the Lavoratore application is a coordinator `Member`, registered by Lavoratore from the `placement` options. Users never call the coordinator: the configuration is the whole interface, which is also what an operator or a Helm chart fills in.
 
 ```js
 const member = new Member({
-  redis,
+  redis: client,                    // shared with the lease and alarm scripts
   keyPrefix: `${keyPrefix}:${applicationId}`,
   memberId,                         // stable pod identity
   address,                          // URL of this pod's Durable Object listener
   ttl,
-  getLoad: () => activeInstances    // summed across the app's threads on this pod
+  getLoad: () => activeInstances
 })
 ```
 
-Registration, heartbeat and deregistration are done once per pod by thread 0 of the application. Thread 0 is the *pod leader*, and the load value is collected from the other threads through messaging. If thread 0 restarts, the next lowest thread takes over; heartbeat writes are idempotent, so a brief overlap is harmless.
+**Phase 2:** every thread of the application runs the same `Member` and heartbeats every `ttl / 3`. The writes are idempotent, so the record stays alive as long as any thread is. The load is estimated by each thread as its active instances times the number of workers. The member is never deregistered: the record expires `ttl` seconds after the last thread stops, so with `orphanPolicy: wait` a pod that restarts within that time keeps routing warm. Phase 3 replaces the per-thread members with a single member per pod, see [§7.4](#74-pod-member-in-the-watt-main-thread).
 
-A Durable Object is a coordinator **destination**: `destinationId = objectKey`. Callers resolve it with a `Registry`:
+A Durable Object is a coordinator **destination**: `destinationId = objectKey`. The host thread resolves it with a `Registry` sharing the same Valkey client:
 
 ```js
 const owner = await registry.resolveDestination(objectKey, { claimOnMiss: true, reassignOrphans })
 ```
 
-- **First touch** (empty set): the strategy picks a live pod and `SADD`s it. That pod is now the object's *home*.
-- **Hot path** (live pod in the set): the cached result is returned, using the coordinator's 5-second TTL cache, so most calls do no Valkey round trip.
-- **Failover** (all pods in the set dead): depends on `orphanPolicy` and the storage backend; see [§10.3](#103-local-storage-and-pod-failure).
+- **First touch** (empty set): the strategy picks a live pod, and the coordinator binds it with a Lua script that only succeeds if the set is still empty. Racing first touches from different pods therefore agree on one owner (coordinator 0.5, platformatic/coordinator#51). That pod is now the object's *home*.
+- **Hot path** (live pod in the set): Lavoratore caches the owner for 5 seconds, so most calls do no Valkey round trip. Activation always resolves the owner again, bypassing the cache.
+- **Failover** (all pods in the set dead): depends on `orphanPolicy` and the storage backend; see [§10.3](#103-local-storage-and-pod-failure). Reassignment uses the same atomic script, and reports the dead pods it replaced, which Lavoratore logs.
 
 Each application gets its own key prefix, so members, destinations and load metrics of different applications never mix.
 
-#### Single ownership on top of a multi-owner registry
+Since claims are atomic and Lavoratore never adds a pod to a destination it doesn't own, a destination never has more than one pod. The lease ([§7.2](#72-exclusive-ownership-leases-and-fencing)) still provides safety: routing decides where an object should run, and only the lease holder can activate it.
 
-The coordinator treats a destination served by several pods as a valid steady state. Two callers racing on first touch can each `SADD` a different pod, and pods can fan out on purpose. Durable Objects must not have two homes. Lavoratore therefore:
-
-1. **Never fans out.** Lavoratore never calls `Member.addToDestination` for an object it doesn't own.
-2. **Picks one owner deterministically when a set has several members**: the one holding the object lease ([§7.2](#72-exclusive-ownership-leases-and-fencing)). Without a lease holder, it picks the lowest `memberId` among live members. Every caller computes the same answer from the same set.
-3. **Cleans up:** a pod that receives a call for an object it is not the deterministic owner of answers `NotOwner { owner }` and removes itself from the set (`Member.removeFromDestination`). The caller invalidates its cache entry (`registry.invalidateCache(objectKey)`) and retries once against the reported owner.
-4. **Relies on the lease for safety.** Steps 2 and 3 only make routing converge quickly; correctness comes from the lease. Even if routing is briefly inconsistent, only the lease holder can activate the object.
-
-The proposed coordinator additions in [§15.2](#152-platformaticcoordinator) (an `exclusive` destination mode with an atomic Lua claim, and leases on `Member`) would make steps 2 and 3 unnecessary.
+**Phase 2:** the coordinator runs the allocation strategy also when a destination already has its single live pod, which advanced `round-robin` on every lookup and could keep new objects away from some pods. Lavoratore wraps the strategy to return a single candidate directly, until platformatic/coordinator#55 is released.
 
 ### 7.2 Exclusive ownership: leases and fencing
 
@@ -301,13 +300,15 @@ Before an instance is created, its host thread must hold the object lease. The h
 | --- | --- | --- |
 | `<prefix>:do:lease:<objectKey>` | hash `{ owner, token }`, PX TTL | Current lease |
 | `<prefix>:do:fence:<objectKey>` | integer | Monotonic fencing counter |
-| `<prefix>:do:alarms` | sorted set (score = time) | Alarm index, see [§11](#11-alarms) |
+| `<prefix>:do:alarms` | sorted set (score = next attempt) | Alarm index, see [§11](#11-alarms) |
+| `<prefix>:do:alarm:<objectKey>` | hash `{ namespace, id, time, retry }` | Alarm details |
 
 Acquire, renew and release are Lua scripts, so each is atomic:
 
 - **acquire(objectKey, ownerId, ttl):** if the lease is absent, `token = INCR fence`, `HSET owner token`, `PEXPIRE ttl`, return token. If held by the same owner, extend and return the existing token. Otherwise return the current owner.
 - **renew:** extend only if `owner` matches.
 - **release:** delete only if `owner` matches.
+- **raiseFence:** when an object database holds a token higher than the one just acquired (because the Valkey counters were lost), move the counter past it and retry the activation. **Phase 2.**
 
 **Local mode.** The same three operations run against `registry.db`, a SQLite file in `storage.path`, inside `BEGIN IMMEDIATE` transactions. SQLite's unix VFS serializes connections correctly across threads of the same process, and the file survives restarts. Each thread renews all its leases with a single statement, which returns the set of leases it still holds.
 
@@ -315,6 +316,7 @@ Acquire, renew and release are Lua scripts, so each is atomic:
 
 - The host renews every `leaseTtl / 3`. If a renewal fails or finds another owner, the host *immediately* evicts the instance: queued and in-flight calls fail with a retryable `OwnershipLost` error, and nothing else is written.
 - Each instance tracks `leaseValidUntil = renewedAt + leaseTtl - leaseTtl / 5` by its own clock. A write transaction that starts after that point first renews the lease synchronously, and fails with `OwnershipLost` if the renewal does not succeed. Together with the TTL, this bounds the effect of clock drift and of a blocked event loop that starved the renewal timer.
+- **Phase 2:** in coordinator mode, the synchronous renewal runs on a small helper thread per host thread, which owns its own Valkey connection; the host blocks with `Atomics.wait` for at most the command timeout (`max(leaseTtl / 5, 200 ms)`). Expiry is checked every `leaseTtl / 10`, so an instance whose renewals keep failing is evicted before its lease can expire even when the renewal timer runs late. Under load, event-loop stalls of more than two seconds were observed on worker threads, which is why the write path cannot rely on the asynchronous renewals alone.
 - **Fencing:** on activation the token is checked against and written to the object's database (`_plt_meta.fence`) in a `BEGIN IMMEDIATE` transaction. Every implicit or explicit write transaction reads the stored token right after `BEGIN IMMEDIATE` and aborts if it differs from its own. A paused old owner that wakes up after losing its lease therefore cannot commit, even on a shared volume. With replicated storage the same token guards the object-storage writes (conditional puts).
 
 ### 7.3 Level 2: thread placement inside a pod
@@ -336,6 +338,24 @@ The caller resolves the owner thread with `getWorkerForAffinity`, then sends the
 - The new winner receives the next call, tries to acquire the lease, and waits with jittered backoff (bounded by `leaseTtl` plus one second) while the old thread drains.
 - If a worker crashes, its leases simply expire after `leaseTtl`; calls arriving earlier wait and retry.
 - A thread that is stopping keeps its sessions open until it exits, so late calls receive a retryable `NotOwner` instead of a broken session.
+
+### 7.4 Pod member in the Watt main thread
+
+Proposed for phase 3. Running a `Member` on every thread works, but it has three costs: each thread reports its own load estimate, so the record flips between estimates; a pod with several Lavoratore applications and many workers sends one heartbeat per thread; and the alarm scheduler is elected per application among the workers. Watt already runs pod-wide services in the main thread (the shared context, the shared HTTP cache), and the pod member belongs there too.
+
+`@platformatic/runtime` adds a coordinator service to the main thread, reached over ITC:
+
+| ITC call | Effect |
+| --- | --- |
+| `registerMember({ application, redis, keyPrefix, memberId, address, ttl })` | Creates the `Member` of the application on the first call and ignores identical calls from the other workers. Members of all applications share one Valkey connection per URL. Different options for the same application fail. |
+| `reportLoad({ application, load })` | Records the load of the calling worker. The member reports the sum over the live workers of the application, so `least-loaded` sees the real number of active instances. |
+| `getMember(application)` | Returns `{ memberId, address }`, for logging and for the listener. |
+
+- The main thread heartbeats every `ttl / 3` while at least one worker of the application is running. When the last one stops (or the application is stopped), heartbeats stop and the record expires after `ttl`. It is not deregistered, for the same reason as in phase 2.
+- Load reports from a worker that exits are dropped when the runtime removes the worker, so a crashed thread does not leave stale load behind.
+- Threads keep their own Valkey connection for leases and resolution, which are on the hot path, and keep listening with `reusePort`. Node.js cannot transfer an accepted socket to a worker thread, so a listener in the main thread would have to proxy every call between pods through it.
+- The alarm scheduler moves to the same service: the main thread claims due alarms and dispatches each one through messaging to the rendezvous winner of the object, instead of electing the lowest worker of each application.
+- On a Watt version without the service, Lavoratore falls back to the phase 2 behavior.
 
 ## 8. Request routing and transport
 
@@ -368,6 +388,7 @@ sequenceDiagram
 
 - **In-pod calls** use the existing RPC machinery: a Cap'n Web session over a `MessagePort` established through messaging, with affinity routing. **Phase 1:** one session is kept per pair of threads (caller thread, host thread), multiplexing all the objects of the host thread, and re-established when broken. Its remote main object is a `HostGateway` with `invoke(className, id, name, method, ...args)` and `alarm(className, id, scheduledTime, retryCount)`. Calls to objects owned by the calling thread go through a loopback `MessageChannel`, so they are serialized exactly like remote calls.
 - **Calls between pods** use Cap'n Web over **WebSocket**. Each caller thread keeps one session per remote member, multiplexing all objects on that pod. Its remote main object exposes the same gateway interface as the in-pod one. The thread that accepted the WebSocket forwards the call to the owner thread over a `MessagePort` session; Cap'n Web forwards stubs across sessions, so this costs one extra in-memory hop. WebSocket (rather than HTTP batch) is required because returned `RpcTarget` stubs and callbacks must outlive a single batch. The server side uses the `ws` package.
+- **Phase 2:** the caller thread never resolves the owner pod. It always calls the rendezvous winner in its own pod, which resolves the owner and, if another pod owns the object, forwards the call over its WebSocket session to that pod. The receiving thread forwards it in-pod, marked as *forwarded*. This costs one more in-memory hop for remote calls, and in exchange applications that only call objects of another application need no Valkey settings, and the owner cache lives in one place per pod. Every thread listens on `placement.listen` with `reusePort`, which requires Linux.
 - **`stub.fetch(request)`** is a regular RPC call. Cap'n Web serializes `Request` and `Response` with streaming bodies.
 
 ### 8.2 Ownership errors and retries
@@ -375,12 +396,13 @@ sequenceDiagram
 | Error from the owner side | Code | Caller action |
 | --- | --- | --- |
 | `NotOwner { owner }` | `PLT_LAVORATORE_DO_NOT_OWNER` | Re-resolve the owner and retry |
+| `Misrouted { owner }` (phase 2: a forwarded call reached a pod that does not own the object) | `PLT_LAVORATORE_DO_MISROUTED` | The forwarding pod invalidates its cached owner and retries; the receiving pod never forwards again, so calls cannot bounce between pods |
 | `OwnershipLost` (lease lost mid-call) | `PLT_LAVORATORE_DO_OWNERSHIP_LOST` | Retry after re-resolving if the call had not started; otherwise fail with the error (it may have had side effects) |
 | Session cannot be established | — | Retry, unless the target application does not host Durable Objects |
 | Session broken (pod or thread died) | — | Re-resolve on the next call; the current call fails |
-| Owner unavailable (phase 2, `orphanPolicy: wait`) | `PLT_LAVORATORE_DO_UNAVAILABLE` | Propagate |
+| Owner unavailable (`orphanPolicy: wait`, or Valkey unreachable) | `PLT_LAVORATORE_DO_UNAVAILABLE` | Propagate |
 | Instance aborted | `PLT_LAVORATORE_DO_ABORTED` | Propagate |
-| `Overloaded` (queue limit) | — | Propagate, as on Cloudflare (not implemented in phase 1) |
+| `Overloaded` (queue limit) | — | Propagate, as on Cloudflare (phase 3, see [§9.7](#97-limits)) |
 
 Retries only happen when the call has provably not started executing on an instance: owners set `notStarted: true` on rejections that happen before dispatch, and only those are retried.
 
@@ -389,6 +411,8 @@ Retries only happen when the call has provably not started executing on an insta
 ### 8.3 Internal listener security
 
 The listener between pods must not be exposed publicly. In addition, every WebSocket upgrade must carry `Authorization: Bearer <HMAC(secret, memberId, timestamp)>`, validated with a short clock window. mTLS can be layered on through the standard `server.https` options.
+
+**Phase 2:** the key is derived from `durableObjects.secret` (`HMAC(secret, "cluster/<application>")`), the member ID travels in `x-lavoratore-member`, and tokens are accepted for 60 seconds on either side of the receiver's clock. Sessions send a ping every 5 seconds and are dropped when a pong is missed, so a pod that disappears without closing its connections is detected quickly. Errors that cross a session carry only the message of their cause: Cap'n Web never finishes serializing an error with a cyclic `cause`, which Valkey client errors have.
 
 ## 9. Storage
 
@@ -451,18 +475,104 @@ Each instance has a context tracked with `AsyncLocalStorage`.
 | Backend | Phase | Durability | Survives loss of the pod |
 | --- | --- | --- | --- |
 | `local` | 1 | fsync on the pod's volume | Only if the volume survives (for example a StatefulSet PVC re-attached to the pod with the same `memberId`) |
-| `replicated` | 4 | WAL frames shipped to S3-compatible object storage before the output gate opens; periodic snapshots | Yes. A new owner restores the latest snapshot plus WAL before activating. |
+| `replicated` | 4 | Each turn's changes are uploaded to Postgres (first) or S3-compatible storage before the output gate opens; periodic snapshots | Yes. A new owner restores the object before activating it. |
 
-The `replicated` backend follows the same approach as Litestream and Cloudflare's own storage. A thread-local shipper batches WAL frames per object and uploads them with conditional writes keyed by fencing token and sequence number. Restore is part of activation. It is a later phase because it is the largest piece of work, and the other phases are useful without it.
+The `replicated` backend is enabled by `storage.replica`. It builds on [`@platformatic/sqlite-js-stream`](https://github.com/platformatic/sqlite-js-stream), the Node.js port of Litestream, instead of a shipper written for Lavoratore. It is a later phase because it is the largest piece of work, and the other phases are useful without it.
+
+### 9.6 Replicated storage
+
+sqlite-js-stream reads a database's `-wal` file directly, turns the committed pages since its last position into an immutable, checksummed LTX file tagged with the next transaction ID (TXID), and uploads it through a `ReplicaClient`. Restore replays the latest level-9 snapshot plus the later LTX files. It works next to any SQLite driver, through its own read-only connection, which is what Lavoratore needs: the host keeps writing through its `DatabaseSync` connection, and replication never shares it.
+
+**Layout.** Every object has its own replica, under `<application>/<namespaceKeyId>/<id>/` of the replica URL, so objects never share LTX files (sqlite-js-stream requires one prefix per database). The local file becomes a cache of the replica, so `storage.path` can be an `emptyDir`.
+
+**Write path.** For each committed turn ([§9.3](#93-write-coalescing)):
+
+1. The implicit transaction commits locally (fsync), as with local storage.
+2. The host asks its replication helper thread to `sync()` the object. The helper builds the LTX file from the WAL and uploads it as a fenced write (below).
+3. The output gate opens when the upload is acknowledged. RPC results, `fetch` responses and outgoing `fetch()` calls of that turn are released only then, so every acknowledged write is in the replica. `ctx.storage.sync()` resolves at the same point.
+
+At most one `sync()` per object is in flight. Turns that commit meanwhile wait for the next one, which covers all of them (group commit), so a busy object costs one upload per round trip rather than one per turn. Reads and later turns are not blocked: only the release of outputs waits, as on Cloudflare.
+
+The helper thread is one per host thread. It runs the CPU-heavy work (WAL parsing, LZ4 compression, uploads, compaction and snapshots) off the thread that runs the objects, as sqlite-js-stream recommends.
+
+**Checkpoints.** The host disables `wal_autocheckpoint` and checkpoints itself (`wal_checkpoint(TRUNCATE)`) between turns, only after a `sync()` uploaded everything in the WAL and once the WAL is larger than 4 MiB. sqlite-js-stream then continues incrementally from the restarted WAL. Today a reset WAL makes the next `sync()` upload a full snapshot, so this needs the change listed in [§15.3](#153-platformaticsqlite-js-stream).
+
+**Fencing.** The lease token of [§7.2](#72-exclusive-ownership-leases-and-fencing) is also the replica's *generation*:
+
+- On activation, the new owner first registers its token with the replica, which fails if a higher one is already registered. Only then does it restore, so no older owner can upload anything that the restore would miss.
+- Every LTX upload carries the token, and the replica rejects it if a higher token is registered. A rejected upload fails the turn with `OwnershipLost` and resets the instance; since its outputs were never released, nothing it did was acknowledged.
+- The LTX file of a given TXID can be written only once, which also rejects two uploads racing on the same position.
+
+sqlite-js-stream's own `Leaser` elects a primary with a time-based lease, which is the right model for a standby database but not for this: Lavoratore already has a lease, and needs every write to be fenced. This is the second change listed in [§15.3](#153-platformaticsqlite-js-stream).
+
+**Postgres first.** A Postgres `ReplicaClient` makes fencing a transaction instead of a protocol:
+
+```sql
+CREATE TABLE plt_ltx_generations (prefix TEXT PRIMARY KEY, generation BIGINT NOT NULL);
+
+CREATE TABLE plt_ltx_files (
+  prefix TEXT NOT NULL, level SMALLINT NOT NULL,
+  min_txid BIGINT NOT NULL, max_txid BIGINT NOT NULL,
+  size BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (prefix, level, min_txid, max_txid)
+);
+
+CREATE TABLE plt_ltx_chunks (
+  prefix TEXT NOT NULL, level SMALLINT NOT NULL,
+  min_txid BIGINT NOT NULL, max_txid BIGINT NOT NULL, seq INT NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (prefix, level, min_txid, max_txid, seq)
+);
+```
+
+- Registering a generation is an upsert that only raises it: `INSERT … ON CONFLICT (prefix) DO UPDATE SET generation = EXCLUDED.generation WHERE plt_ltx_generations.generation <= EXCLUDED.generation`, failing when no row is affected.
+- An upload runs in one transaction: `SELECT generation … FOR SHARE`, compare with the writer's token, insert the file row (the primary key rejects a duplicate TXID) and its chunks. A generation registered by a new owner waits for the uploads in flight, and the following ones fail.
+- Files are split into chunks of 1 MiB, so level-9 snapshots of large objects stay within comfortable row sizes and are streamed in both directions.
+- Deployments that already run Postgres need no new service, and the database is often closer to the pods than object storage, which keeps the output gate short. The S3 client follows, using `If-None-Match` on LTX keys and a conditional `If-Match` on a per-object generation object; since S3 cannot check the generation and write the file in one step, a stale owner is rejected by the TXID uniqueness rather than by the generation in a narrow window, which the restore-after-register order above keeps safe.
+
+**Restore.** During activation, after acquiring the lease and registering the generation:
+
+- If the local file's replicated position (recorded next to it) equals the replica's latest TXID, it is used as is. This is the common case for objects that stay on their pod.
+- Otherwise the object is restored to a temporary file and renamed into place before the database is opened. An object with no replica files starts empty.
+- The fencing check of [§7.2](#72-exclusive-ownership-leases-and-fencing) then runs as usual.
+
+**Compaction, snapshots and retention** run in the helper thread for active objects (sqlite-js-stream's compaction levels, a level-9 snapshot every 24 hours or every 1,000 TXIDs, whichever comes first), and once more when an instance is evicted, so idle objects need no background work. Retention keeps the files needed to restore the latest snapshot; point-in-time recovery (`getBookmarkForTime`) can later be built on longer retention.
+
+**Failover.** With a replica, the safe `orphanPolicy` is `restore` ([§10.3](#103-local-storage-and-pod-failure)), which becomes the default: objects of a dead pod are reassigned, and the new owner restores them. `wait` and `reassign` keep their meaning.
+
+**Deleted classes.** `deleted_classes` migrations also delete the replica prefixes of the namespace ([§12](#12-migrations)).
+
+### 9.7 Limits
+
+Proposed for phase 3, enabled by default. Applications tested on Cloudflare must not start failing only in production after deploying to Lavoratore, and the reverse matters as much: an object that grows past what Cloudflare allows should fail in development too. The defaults are the limits of SQLite-backed Durable Objects:
+
+| Limit | Default | Enforcement | Error |
+| --- | --- | --- | --- |
+| `maxStorageBytes` | 10 GB | `PRAGMA max_page_count` | `database or disk is full: SQLITE_FULL`; reads and deletes keep working |
+| `maxValueBytes` (key-value API, key plus value) | 2 MB | Checked before writing | `RangeError`, as today |
+| `maxRowBytes` (row, string or BLOB) | 2 MB | `DatabaseSync.limits.length`, plus a check on bound values | SQLite's `string or blob too big` |
+| `maxStatementLength` | 100 KB | `DatabaseSync.limits.sqlLength` | SQLite's error |
+| `maxBoundParameters` | 100 | `DatabaseSync.limits.variableNumber` | `too many SQL variables` |
+| `maxColumns` | 100 | `DatabaseSync.limits.column` | SQLite's error |
+| `maxFunctionArguments` | 32 | `DatabaseSync.limits.functionArg` | SQLite's error |
+| `maxLikePatternLength` | 50 bytes | `DatabaseSync.limits.likePatternLength` | SQLite's error |
+| `maxQueuedEvents` | 1,000 | Events waiting at the input gate of an instance | `Durable Object is overloaded. Too many requests queued.` |
+| `maxQueueTime` | 30 s | Age of the oldest waiting event | `Durable Object is overloaded. Requests queued for too long.` |
+
+- `node:sqlite` exposes SQLite's run-time limits as `DatabaseSync.limits` from Node.js 24.15, so most limits are SQLite's own, with SQLite's messages, exactly as on Cloudflare. On older versions (Node.js 22), Lavoratore enforces the limits it can check before running a statement (storage, value and bound value sizes, statement length, number of bound parameters) and logs once that the others are not enforced.
+- Overload errors have `overloaded: true` and are never retried by the router, following Cloudflare's guidance that retrying adds load to an overloaded object. The two queue limits are Lavoratore's choice: Cloudflare does not publish its thresholds, only the soft limit of 1,000 requests per second per object.
+- `limits: false` disables all of them, and each one can be changed or set to `null` individually, for example to run objects larger than 10 GB.
+- CPU time per event (30 s on Cloudflare) is not enforced: a worker thread cannot be preempted without terminating it and every other object on it. Lavoratore reports CPU time per event as a histogram instead, so outliers are visible.
+- Limits per account (total storage) and on outgoing connections are not applicable.
 
 ## 10. Lifecycle
 
 ### 10.1 Activation
 
 1. A call arrives at the thread chosen by rendezvous hashing. The thread validates the class name (or one of its previous names) and the ID, and answers `NotOwner` if it is not the rendezvous winner or is shutting down.
-2. In coordinator mode, the thread checks that this pod is the deterministic owner ([§7.1](#71-level-1-pod-placement-with-the-coordinator)); otherwise it answers `NotOwner`.
+2. In coordinator mode, the thread resolves the owner pod again, bypassing the cache ([§7.1](#71-level-1-pod-placement-with-the-coordinator)). If another pod owns the object, it forwards the call there, or answers `Misrouted` if the call was already forwarded.
 3. It acquires the lease. If another owner holds it, it waits and retries (draining case) for up to `leaseTtl` plus one second, then answers `NotOwner`.
-4. It opens (or restores) the database, verifies the fencing token, writes the new one, and registers the destination binding (`Member.addToDestination`) if it was missing. If the database has an alarm with no entry in the alarm index, the entry is rebuilt.
+4. It opens (or restores, [§9.6](#96-replicated-storage)) the database, verifies the fencing token and writes the new one. If the database holds a higher token, it raises the fencing counter past it and retries the activation. If the database has an alarm with no entry in the alarm index, the entry is rebuilt.
 5. It runs the constructor with the input gate closed, honoring any `blockConcurrencyWhile`.
 6. It delivers the waiting events.
 
@@ -477,7 +587,7 @@ Concurrent first calls for the same object on the same thread share a single act
   1. Stop accepting new calls (`NotOwner` with no hint, so callers re-resolve).
   2. Let in-flight calls finish for up to `leaseTtl` milliseconds (the lease is renewed meanwhile).
   3. Evict all instances and release their leases.
-  4. Pod leader only: `Member.deregister()`. Destination bindings are kept with local storage, so the objects come back to this pod when it returns.
+  4. The member record is not deregistered: it expires after `ttl`, and destination bindings are kept, so with local storage the objects come back to this pod when it returns. **Phase 2:** calls between pods follow the same order: the pod stops accepting new sessions, lets the calls it received finish, then closes its own sessions to other pods.
 - **Crash:** leases expire after `leaseTtl` and the member record after `ttl`. Calls in between fail and are retried by callers.
 
 ### 10.3 Local storage and pod failure
@@ -488,15 +598,15 @@ With local storage, an object's data lives on its home pod's volume. Moving it t
 | --- | --- |
 | `wait` (default) | `resolveDestination(…, { reassignOrphans: false })`. Calls fail with `Unavailable` until the home pod comes back with the same `memberId` and volume. This is the right choice for StatefulSets with persistent volumes. |
 | `reassign` | `reassignOrphans: true`. The object restarts on a new pod with **empty** storage. Only for objects used as caches or coordination points. Logged as a warning on every reassignment. |
-| `restore` | Requires the `replicated` backend. Reassigns, and the new owner restores from object storage. |
+| `restore` | Requires the `replicated` backend, where it is the default. Reassigns, and the new owner restores the object from the replica ([§9.6](#96-replicated-storage)). |
 
 With `wait`, no object is ever activated without its data, and the lease and fencing token still prevent two pods from running it.
 
 ## 11. Alarms
 
 - `setAlarm(time)` writes `_plt_meta.alarm` in the object's database, in the same transaction as the turn's other writes, and upserts the alarm index entry after commit. `deleteAlarm()` removes both. `getAlarm()` reads the database.
-- **Index:** a Valkey sorted set (`<prefix>:do:alarms`, member = `objectKey`, score = epoch ms) in coordinator mode, or a table in `registry.db` in local mode. **Phase 1:** each local entry stores the scheduled `time`, the time of the next attempt (`due`), the `retry` count and a `claimed_until` timestamp. Keeping `time` and `due` apart lets retries move the next attempt without losing the scheduled time or the retry count. Setting the alarm again resets the retries and the claim.
-- **Scheduler:** every pod leader polls the index (at most every second, or earlier when an alarm is due sooner than that). It claims due entries atomically, moving them to a *claimed* state for `max(3 × leaseTtl, 30 s)`, and delivers each through the normal routing path as an internal `alarm` event. Routing makes sure the alarm runs on the owner, activating the object if needed. If the owner crashes, the claim expires and the alarm is delivered again. **Phase 1:** the pod leader is the worker of the application with the lowest index, as reported by `messaging.getWorkers`.
+- **Index:** a Valkey sorted set (`<prefix>:do:alarms`, member = `objectKey`, score = time of the next attempt) plus one hash per alarm (`<prefix>:do:alarm:<objectKey>`, with the scheduled time and the retry count) in coordinator mode, or a table in `registry.db` in local mode. **Phase 1:** each local entry stores the scheduled `time`, the time of the next attempt (`due`), the `retry` count and a `claimed_until` timestamp. Keeping `time` and `due` apart lets retries move the next attempt without losing the scheduled time or the retry count. Setting the alarm again resets the retries and the claim.
+- **Scheduler:** every pod leader polls the index (at most every second, or earlier when an alarm is due sooner than that). It claims due entries atomically, moving them to a *claimed* state for `max(3 × leaseTtl, 30 s)`, and delivers each through the normal routing path as an internal `alarm` event. Routing makes sure the alarm runs on the owner, activating the object if needed. If the owner crashes, the claim expires and the alarm is delivered again. **Phase 1 and 2:** the pod leader is the worker of the application with the lowest index, as reported by `messaging.getWorkers`; in coordinator mode every pod runs one, and the atomic claims make them share the work. Phase 3 moves the scheduler to the main thread ([§7.4](#74-pod-member-in-the-watt-main-thread)).
 - **Execution:** the owner invokes `alarm({ retryCount, isRetry })` with the input gate semantics of a regular event. On success it clears `_plt_meta.alarm` unless the handler set a new one, then removes the index entry. On failure it retries with exponential backoff, starting at 2 s and doubling, up to 6 retries, as on Cloudflare, then gives up and logs.
 - **Guarantees:** at least once. An alarm may run twice if an owner crashes after the handler ran but before the index was updated, which matches Cloudflare. Alarms survive restarts because the index is persistent. **Phase 1:** a missing index entry is rebuilt from the object database when the object is activated; a maintenance command to rebuild the entries of objects that are never activated is still to be added.
 
@@ -509,8 +619,10 @@ Wrangler `migrations` are replayed in order at startup to compute the hosted cla
 | `new_sqlite_classes` | Registers the class. Required for new classes. |
 | `new_classes` (key-value-backed) | Accepted. Backed by the same SQLite implementation; `ctx.storage.sql` throws for these classes, as on Cloudflare. |
 | `renamed_classes` | The namespace key ID is preserved across the rename, so IDs and data are unchanged. Only the class lookup changes. The previous names stay valid aliases, so bindings in other applications can keep using them. |
-| `deleted_classes` | Deletes the namespace's databases (`<storage.path>/<application>/<namespaceKeyId>`) and alarm index entries, logging a warning. In coordinator mode, refuses to run if instances are active on other pods. |
+| `deleted_classes` | Deletes the namespace's databases (`<storage.path>/<application>/<namespaceKeyId>`) and alarm index entries, logging a warning. With a replica, also deletes the namespace's replica prefixes. |
 | `transferred_classes` | Not supported (throws at startup). |
+
+**Phase 2:** migrations stay recorded in each pod's `registry.db`, since every pod deletes the data on its own volume; in coordinator mode the alarm entries of deleted namespaces are also removed from Valkey. The proposed refusal while other pods run instances is not needed with local storage: the data of a pod is only reachable through that pod.
 
 Startup fails if a binding references a local class that no migration created, if a migration renames or deletes a class that does not exist, or if a class is created twice, mirroring Wrangler's validation. If the last applied tag is no longer in the list, a warning is logged and nothing is applied.
 
@@ -539,7 +651,7 @@ Metrics, registered in the application's Prometheus registry:
 | `lavoratore_do_storage_bytes{namespace}` | gauge (computed on scrape) |
 | `lavoratore_do_alarm_lag_seconds` | histogram |
 
-**Phase 1:** all metrics are implemented except the `remote` routing result, which belongs to phase 2. `active_instances` and `storage_bytes` are computed when the metrics are collected.
+All metrics are implemented; the `remote` routing result was added in phase 2. `active_instances` and `storage_bytes` are computed when the metrics are collected. Phase 3 adds `lavoratore_do_event_cpu_seconds{namespace}` (histogram, [§9.7](#97-limits)) and `lavoratore_do_overloaded_total{namespace,reason}`; phase 4 adds `lavoratore_do_replication_seconds{namespace}` (histogram of the wait at the output gate) and `lavoratore_do_restores_total{namespace}`.
 
 Logs carry `objectKey`. OpenTelemetry spans wrapping stub calls (client) and instance dispatch (server), with the context propagated through Cap'n Web call metadata, are not implemented yet.
 
@@ -552,13 +664,32 @@ Done in Watt 3.75.0 (phase 0):
 - **Messaging affinity:** `messaging.send(app, name, msg, { affinity, transferList })` selects the worker by rendezvous hashing of `affinity` over the application's workers instead of round robin. `messaging.getWorkerForAffinity(app, key)` returns the worker the same key selects, as `{ id, application, worker, thread }`.
 - **Worker-set notifications:** `messaging.getWorkers(app)` lists the workers of an application and `messaging.onWorkersChange(listener)` reports changes, so threads can drain objects they no longer own ([§7.3](#73-level-2-thread-placement-inside-a-pod)).
 
+Proposed for phase 3:
+
+- **Coordinator service in the main thread:** `registerMember`, `reportLoad` and `getMember` over ITC, one `Member` per application sharing one Valkey connection per URL, and the alarm scheduler ([§7.4](#74-pod-member-in-the-watt-main-thread)). The runtime depends on `@platformatic/coordinator` only when an application registers a member.
+
 ### 15.2 `@platformatic/coordinator`
 
-Lavoratore can be built against the current API (`Registry`, `Member`, strategies) plus its own Lua scripts on the same Valkey. These upstream additions would make single ownership first class and are generally useful to stateful tiers:
+Done in 0.5 (platformatic/coordinator#51), used by phase 2:
 
-- **Exclusive destinations:** `resolveDestination(id, { exclusive: true })` claims with an atomic Lua script (set the owner only if the set is empty or all members are dead), so two racing callers can never produce two pods.
-- **Leases with fencing on `Member`:** `acquireLease(key, ttl) → token`, `renewLease`, `releaseLease`, built on the existing `lock` key namespace.
-- **Sticky-only failover:** an option to never reassign while a dead member is within a grace period, matching `orphanPolicy: 'wait'`.
+- **Existing clients:** `Member` and `Registry` accept an iovalkey client, which they share and do not close, or a URL with `redisOptions`. Lavoratore needs bounded command timeouts for lease renewals and one connection for placement, leases and alarms.
+- **Atomic claims and reassignments:** `resolveDestination` binds a destination with a Lua script that only succeeds while the set is still empty (or entirely dead, when reassigning), so racing callers agree on one pod. Reassignments report the pods they replaced as `previous`.
+- **Heartbeats restore expired records:** a member whose record expired during a Valkey outage becomes live again on its next heartbeat.
+
+In review:
+
+- **Strategies on lookups** (platformatic/coordinator#55): destinations with a single live pod are returned without running the strategy, so lookups do not advance `round-robin`. Lavoratore's wrapper goes away once it is released.
+
+Leases with fencing on `Member` remain an option, but nothing depends on them: Lavoratore's lease scripts share the coordinator's client and key prefix.
+
+### 15.3 `@platformatic/sqlite-js-stream`
+
+Needed for phase 4:
+
+- **Postgres backend:** a `@platformatic/sqlite-js-stream-pg` addon implementing `ReplicaClient` on the tables of [§9.6](#96-replicated-storage) and registering the `postgres://` scheme, like the S3 addon registers `s3://`. sqlite-js-stream has no Postgres support today. Tracked in platformatic/sqlite-js-stream#16.
+- **Fenced writes:** `Replica` accepts a generation; clients register it (failing if a higher one exists) and reject uploads from lower generations. In Postgres this is part of the upload transaction; in S3 it is a conditional write on a generation object plus `If-None-Match` on LTX keys. LTX uploads are not conditional today.
+- **Incremental sync across checkpoints:** when the writer checkpoints after a sync has uploaded the whole WAL, the next `sync()` continues from the restarted WAL instead of uploading a full snapshot, as Litestream does.
+- **Restore into an existing path** with the replicated position recorded next to the database, so activation can tell whether the local file is current without contacting the replica twice.
 
 ## 16. Phased plan
 
@@ -566,9 +697,9 @@ Lavoratore can be built against the current API (`Registry`, `Member`, strategie
 | --- | --- | --- |
 | **0. Prerequisites** (done) | Messaging affinity and worker-set notifications in `@platformatic/runtime` | Released in Watt 3.75.0 |
 | **1. Single node** (done) | Namespaces, IDs, stubs (`fetch` and RPC), `DurableObject`/`ctx`, SQLite storage (SQL plus both key-value APIs), write coalescing, gates, `blockConcurrencyWhile`, local leases and fencing, idle eviction, graceful shutdown, alarms with the local index, migrations, cross-application namespaces, metrics | Conformance tests: uniqueness under concurrency across `workers: 4`, survival across worker restarts, alarm retries, transaction rollback, gate ordering, objects moving when workers are added or removed |
-| **2. Multiple pods** | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
-| **3. Upstream polish** | Exclusive destinations and leases in the coordinator; remove Lavoratore's local workarounds | Same suite on the new primitives |
-| **4. Replicated storage** | WAL shipping to object storage, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication | Pod and volume loss tests with no lost acknowledged writes |
+| **2. Multiple pods** (done) | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
+| **3. Pod member and limits** | Coordinator service in the Watt main thread with summed load and the alarm scheduler ([§7.4](#74-pod-member-in-the-watt-main-thread)), per-object limits on by default ([§9.7](#97-limits)), removal of the round-robin workaround once platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per pod with the load of all workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
+| **4. Replicated storage** | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), replication helper threads, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
 | **5. WebSockets** | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
 Phase 1 also left a few items for later: the output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)), the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below.
@@ -588,15 +719,20 @@ Phase 1 also left a few items for later: the output gate on calls to other objec
 | Owner pod crashes (local storage) | Objects unavailable (`orphanPolicy: wait`) | Pod restarts with the same `memberId` and volume and reclaims its objects |
 | Valkey unreachable | No new activations or resolutions; cached routes keep working | Owners self-evict before lease expiry; service resumes when Valkey returns |
 | Pod cut off from Valkey but alive | Its leases expire; it self-evicts before expiry and stops writing | Others may take over (`reassign` or `restore` policies); fencing rejects stale writes |
-| Racing first touch on two pods | Both pods may be `SADD`ed to the set | The lease admits one owner; the other answers `NotOwner` and leaves the set |
+| Racing first touch on two pods | The atomic claim binds one of them | The other pods route to it |
+| Replica unreachable (phase 4) | Turns commit locally but their outputs stay held at the output gate | Released when the upload succeeds; an instance whose upload fails is reset and its outputs fail |
 | Worker count changes | Some objects move between threads | The old thread drains, the new thread acquires the lease after release |
 | Clock skew between pods | Bounded by the lease safety margin | Fencing token check on every write transaction |
 | Disk full | Writes throw inside the turn; the implicit transaction rolls back | Surfaced to the caller as the storage error |
 
 ## 18. Open questions
 
-1. **Default `orphanPolicy`.** `wait` is safe but needs stable pod identities and volumes; is that acceptable as the default for Kubernetes deployments using Deployments rather than StatefulSets?
-2. **Pod leader.** Should Member registration move into the Watt main thread (a runtime-level coordinator member shared by all applications of the pod) instead of thread 0 of each application?
-3. **ID secret.** Should `durableObjects.secret` be mandatory in coordinator mode, so IDs are unforgeable by default in production? With application-scoped keys ([§6](#6-identity)), every application binding a class of another application must share its secret, which a runtime-level secret would make easier.
-4. **Replicated backend target.** S3-compatible object storage only, or also a Postgres-backed WAL log for deployments that already run Postgres?
-5. **Limits.** Should Lavoratore enforce Cloudflare's per-object limits (storage size, value size, request queue length) by default, or only when configured?
+1. **Default `orphanPolicy`.** `wait` is safe but needs stable pod identities and volumes; is that acceptable as the default for Kubernetes deployments using Deployments rather than StatefulSets? With a replica, the default becomes `restore`, which removes the need for stable volumes.
+2. **ID secret.** Should `durableObjects.secret` be mandatory in coordinator mode, so IDs are unforgeable by default in production? With application-scoped keys ([§6](#6-identity)), every application binding a class of another application must share its secret, which a runtime-level secret would make easier. The secret also authenticates the connections between pods ([§8.3](#83-internal-listener-security)), which is a reason to require it.
+
+### Decided
+
+- **Pod leader:** one coordinator member per pod in the Watt main thread, in phase 3 ([§7.4](#74-pod-member-in-the-watt-main-thread)).
+- **Replicated backend target:** Postgres first, then S3-compatible storage, both through sqlite-js-stream ([§9.6](#96-replicated-storage)).
+- **Limits:** Cloudflare's limits are enforced by default, and can be changed or disabled ([§9.7](#97-limits)).
+- **Registration:** Lavoratore registers pods with the coordinator from the `placement` options; no separate registration step or service is needed ([§7.1](#71-level-1-pod-placement-with-the-coordinator)).
