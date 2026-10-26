@@ -103,9 +103,9 @@ test('Valkey destinations have a single owner', { skip }, async t => {
 
   strictEqual(await a.resolve('object', false), null)
 
-  await a.heartbeat('a', 'ws://a', 5, 1)
-  await b.heartbeat('b', 'ws://b', 0, 60)
-  await c.heartbeat('c', 'ws://c', 0, 60)
+  await a.member({ memberId: 'a', address: 'ws://a', ttl: 1, getLoad: () => 5 }).heartbeat()
+  await b.member({ memberId: 'b', address: 'ws://b', ttl: 60, getLoad: () => 0 }).heartbeat()
+  await c.member({ memberId: 'c', address: 'ws://c', ttl: 60, getLoad: () => 0 }).heartbeat()
 
   deepStrictEqual(
     (await a.listLiveMembers()).sort((x, y) => x.memberId.localeCompare(y.memberId)),
@@ -127,17 +127,17 @@ test('Valkey destinations of dead members are reassigned only on request', { ski
   const [a, b] = [createRegistry(t, { keyPrefix }), createRegistry(t, { keyPrefix })]
 
   // The only live member claims the object
-  await a.heartbeat('a', 'ws://a', 0, 1)
+  await a.member({ memberId: 'a', address: 'ws://a', ttl: 1, getLoad: () => 0 }).heartbeat()
   deepStrictEqual(await b.resolve('object', false), { memberId: 'a', address: 'ws://a', reassigned: false, previous: null })
 
-  await b.heartbeat('b', 'ws://b', 0, 60)
+  await b.member({ memberId: 'b', address: 'ws://b', ttl: 60, getLoad: () => 0 }).heartbeat()
   strictEqual((await b.resolve('object', false)).memberId, 'a')
 
   // Once the record of the member expires, the object is unavailable
   await sleep(1500)
   strictEqual(await b.resolve('object', false), null)
 
-  deepStrictEqual(await b.resolve('object', true), { memberId: 'b', address: 'ws://b', reassigned: true, previous: 'a' })
+  deepStrictEqual(await b.resolve('object', true), { memberId: 'b', address: 'ws://b', reassigned: true, previous: ['a'] })
   deepStrictEqual(await a.resolve('object', false), { memberId: 'b', address: 'ws://b', reassigned: false, previous: null })
 })
 

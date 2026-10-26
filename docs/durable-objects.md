@@ -98,7 +98,7 @@ With the `coordinator` placement, the Watt instances running the application (th
 }
 ```
 
-- The first call to an object assigns it to a member, chosen with `placement.strategy`. The assignment is stored in Valkey with the data model of [`@platformatic/coordinator`](https://github.com/platformatic/coordinator), and claimed atomically, so racing first calls from different members agree on the same owner.
+- The first call to an object assigns it to a member, chosen with `placement.strategy`. The assignment is stored in Valkey by [`@platformatic/coordinator`](https://github.com/platformatic/coordinator), and claimed atomically, so racing first calls from different members agree on the same owner.
 - Calls are always delivered to a thread of the hosting application on the calling member. When another member owns the object, that thread forwards the call over a [Cap'n Web](https://github.com/cloudflare/capnweb) session on WebSocket, authenticated with a token derived from `durableObjects.secret`. The owner member then routes it to its owner thread as described above.
 - Leases and fencing tokens are stored in Valkey. An owner which cannot renew its leases stops writing, and evicts its objects, before the leases expire. Writes close to the deadline renew the lease synchronously, so a thread whose event loop was blocked does not lose its objects needlessly.
 - The object databases stay on the volume of their member. When a member dies, its objects are unavailable until it comes back with the same `memberId` and volume. Set `placement.orphanPolicy` to `reassign` to move them to another member instead, with empty storage: only use it for objects whose data can be lost.
