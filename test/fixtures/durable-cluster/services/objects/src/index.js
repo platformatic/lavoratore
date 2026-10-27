@@ -18,6 +18,21 @@ export class Counter extends DurableObject {
   read () {
     return { value: this.ctx.storage.kv.get('value') ?? 0, member, activation: this.activation }
   }
+
+  // Blocks the thread past the lease validity, before or after writing
+  stall (ms, writeFirst) {
+    if (writeFirst) {
+      this.increment()
+    }
+
+    const end = Date.now() + ms
+
+    while (Date.now() < end) {
+      // Busy wait
+    }
+
+    return writeFirst ? this.read() : this.increment()
+  }
 }
 
 export class Alarmed extends DurableObject {

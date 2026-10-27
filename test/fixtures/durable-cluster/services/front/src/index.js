@@ -10,6 +10,10 @@ export default {
           return Response.json(await env.COUNTER.getByName(name).increment())
         case 'counter/read':
           return Response.json(await env.COUNTER.getByName(name).read())
+        case 'counter/stall-before':
+          return Response.json(await env.COUNTER.getByName(name).stall(6000, false))
+        case 'counter/stall-after':
+          return Response.json(await env.COUNTER.getByName(name).stall(6000, true))
         case 'alarm/schedule':
           return Response.json(await env.ALARM.getByName(name).schedule())
         case 'alarm/status':

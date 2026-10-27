@@ -2,7 +2,6 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { SyncLeaseRenewer } from '../lib/durable/valkey-sync.js'
 import { ValkeyRegistry } from '../lib/durable/valkey.js'
 
 const url = process.env.PLT_TESTS_VALKEY_URL
@@ -139,20 +138,4 @@ test('Valkey destinations of dead members are reassigned only on request', { ski
 
   deepStrictEqual(await b.resolve('object', true), { memberId: 'b', address: 'ws://b', reassigned: true, previous: ['a'] })
   deepStrictEqual(await a.resolve('object', false), { memberId: 'b', address: 'ws://b', reassigned: false, previous: null })
-})
-
-test('Valkey leases can be renewed synchronously', { skip }, async t => {
-  const keyPrefix = `lavoratore-test-${randomUUID()}`
-  const registry = createRegistry(t, { keyPrefix })
-  const renewer = new SyncLeaseRenewer({ url, keyPrefix, application: 'app', timeout: 2000 })
-  t.after(() => renewer.close())
-
-  await registry.acquireLease('object', 'a', 1000)
-  await registry.acquireLease('other', 'b', 1000)
-
-  // The thread is blocked while renewing, so timers do not run
-  deepStrictEqual(renewer.renewLeases('a', 3000, ['object', 'other']), new Set(['object']))
-  await sleep(1500)
-  strictEqual((await registry.acquireLease('object', 'b', 1000)).owner, 'a')
-  deepStrictEqual(renewer.renewLeases('b', 1000, ['object']), new Set())
 })

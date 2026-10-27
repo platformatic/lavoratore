@@ -1,4 +1,4 @@
-import { deepStrictEqual, ok, strictEqual } from 'node:assert'
+import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert'
 import { fork } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -255,6 +255,27 @@ test('Durable Objects wait for their member to restart with the same storage', {
   const result = await getJSON(a, `/counter/${name}/increment`)
 
   deepStrictEqual({ value: result.value, member: result.member }, { value: 3, member: restarted.memberId })
+})
+
+test('Durable Objects are reset rather than writing after their lease might have expired', { skip }, async t => {
+  const cluster = await createCluster(t)
+  const member = await cluster.start()
+  const first = await getJSON(member, '/counter/stalled/increment')
+
+  // The thread is blocked longer than the lease (leaseTtl is 5000 milliseconds): writes started after the deadline fail,
+  // and writes started before it are rolled back instead of being committed
+  for (const action of ['stall-before', 'stall-after']) {
+    const { statusCode, payload } = await call(member, `/counter/stalled/${action}`)
+
+    strictEqual(statusCode, 503, JSON.stringify(payload))
+    strictEqual(payload.code, 'PLT_LAVORATORE_DO_OWNERSHIP_LOST')
+  }
+
+  // The object is activated again, without the writes of the failed calls
+  const result = await getJSON(member, '/counter/stalled/increment')
+
+  strictEqual(result.value, 2)
+  notStrictEqual(result.activation, first.activation)
 })
 
 test('Durable Objects stop before their lease expires when Valkey is unreachable', { skip }, async t => {
