@@ -495,7 +495,7 @@ At most one `sync()` per object is in flight. Turns that commit meanwhile wait f
 
 The helper thread is one per host thread. It runs the CPU-heavy work (WAL parsing, LZ4 compression, uploads, compaction and snapshots) off the thread that runs the objects, as sqlite-js-stream recommends.
 
-**Checkpoints.** The host disables `wal_autocheckpoint` and checkpoints itself (`wal_checkpoint(TRUNCATE)`) between turns, only after a `sync()` uploaded everything in the WAL and once the WAL is larger than 4 MiB. sqlite-js-stream then continues incrementally from the restarted WAL. Today a reset WAL makes the next `sync()` upload a full snapshot, so this needs the change listed in [§15.3](#153-platformaticsqlite-js-stream).
+**Checkpoints.** The host disables `wal_autocheckpoint` and checkpoints itself (`checkpoint('TRUNCATE')`) between turns, only after a `sync()` uploaded everything in the WAL and once the WAL is larger than 4 MiB. sqlite-js-stream then continues incrementally from the restarted WAL. Today a reset WAL makes the next `sync()` upload a full snapshot, so this needs the change listed in [§15.3](#153-platformaticsqlite-js-stream).
 
 **Fencing.** The lease token of [§7.2](#72-exclusive-ownership-leases-and-fencing) is also the replica's *generation*:
 
@@ -687,8 +687,8 @@ Leases with fencing on `Member` remain an option, but nothing depends on them: L
 Needed for phase 4:
 
 - **Postgres backend:** a `@platformatic/sqlite-js-stream-pg` addon implementing `ReplicaClient` on the tables of [§9.6](#96-replicated-storage) and registering the `postgres://` scheme, like the S3 addon registers `s3://`. sqlite-js-stream has no Postgres support today. Tracked in platformatic/sqlite-js-stream#16.
-- **Fenced writes:** `Replica` accepts a generation; clients register it (failing if a higher one exists) and reject uploads from lower generations. In Postgres this is part of the upload transaction; in S3 it is a conditional write on a generation object plus `If-None-Match` on LTX keys. LTX uploads are not conditional today.
-- **Incremental sync across checkpoints:** when the writer checkpoints after a sync has uploaded the whole WAL, the next `sync()` continues from the restarted WAL instead of uploading a full snapshot, as Litestream does.
+- **Fenced writes:** `Replica` accepts a generation; clients register it (failing if a higher one exists) and reject uploads from lower generations. In Postgres this is part of the upload transaction. S3 can't check another object in the same write, so its fencing still needs a design; one option is in the issue. LTX uploads are not conditional today. Tracked in platformatic/sqlite-js-stream#18.
+- **Incremental sync across checkpoints:** a `DB.checkpoint(mode)` that syncs, checkpoints and records the new WAL header, so the next `sync()` continues from the restarted WAL instead of uploading a full snapshot. Any other WAL reset still produces a snapshot. Tracked in platformatic/sqlite-js-stream#19.
 - **Restore into an existing path** with the replicated position recorded next to the database, so activation can tell whether the local file is current without contacting the replica twice.
 
 ## 16. Phased plan
