@@ -20,13 +20,15 @@ jobs:
         node: [22, 24, 26]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@v6.1.0
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
+          cache: pnpm
       # Service containers are only available on Linux, where the multi-node tests run
       - name: Start Valkey
         if: runner.os == 'Linux'
         run: docker run -d --name valkey -p 6379:6379 valkey/valkey:8 && echo "PLT_TESTS_VALKEY_URL=redis://127.0.0.1:6379" >> "$GITHUB_ENV"
-      - run: npm install
-      - run: npm run lint
-      - run: npm test
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm test
