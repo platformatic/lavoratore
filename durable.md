@@ -157,7 +157,8 @@ Everything can also be set in the application configuration file, which takes pr
 | --- | --- | --- |
 | `bindings` | from Wrangler | Binding name → class name, or `{ className, application }`. |
 | `storage.path` | `.lavoratore/durable-objects` | Root folder for object databases and the local registry. Must be on a persistent volume in production, unless `storage.replica` is set. |
-| `storage.replica` | — | Replicates every object to Postgres (`postgres://…`) or S3-compatible storage (`s3://bucket/prefix`), see [§9.6](#96-replicated-storage). Phase 4. |
+| `storage.replica` | — | Replicates every object to Postgres (`postgres://…`), see [§9.6](#96-replicated-storage); S3-compatible storage later. Phase 4. |
+| `storage.replication` | `lavoratore-replication` | ID of the Watt application running `@platformatic/lavoratore-replication`. Phase 4. |
 | `placement.type` | `local` | `local` or `coordinator`. |
 | `placement.redis` | — | Valkey URL (`coordinator` only). |
 | `placement.keyPrefix` | `lavoratore` | Prefix for all Valkey keys. The application ID is appended, see [§7.1](#71-level-1-pod-placement-with-the-coordinator). |
@@ -497,11 +498,13 @@ At most one `sync()` per object is in flight. Turns that commit meanwhile wait f
 
 **Replication thread.** There is one per pod, shared by all the Lavoratore applications of the pod. It runs the CPU-heavy work (WAL parsing, LZ4 compression, compaction and snapshots) off the threads that run the objects, as sqlite-js-stream recommends, and the uploads, which are asynchronous I/O.
 
-- It is started by the Watt main thread on first use ([§15.1](#151-platformaticruntime)), and every host thread gets a `MessagePort` to it. Requests carry the database path, the replica URL with the object prefix, and the lease token.
+- It is a Watt application with one worker and no HTTP server, running `@platformatic/lavoratore-replication`, a separate package of the Lavoratore repository. Users declare it in the runtime configuration, with the ID `lavoratore-replication` or the one set in `storage.replication`. Watt starts it, restarts it and routes to it by name, so no runtime change is needed.
+- Hosts call it through Watt messaging (`activate`, `sync`, `release`). Requests carry the database path, the replica URL with the object prefix, and the lease token.
+- Lavoratore applications with a replica declare it as a dependency, so it starts before them and stops after them, and the last writes of the objects are replicated during shutdown.
 - It keeps one replica client per replica URL, shared by all the objects, and one sqlite-js-stream `DB` per active object, closed when the host reports the eviction. The host and the replication thread open the same file; SQLite's locking keeps them consistent, and sqlite-js-stream only reads the database and the WAL.
 - Syncs come first. Compaction and snapshots run one object at a time, between syncs, so a turn waits for at most one compaction step besides its own upload.
 - A single thread caps the replication CPU of the pod. Group commit keeps the per-turn work small, so this should not matter except on pods with many busy objects; `lavoratore_do_replication_queue_seconds` shows it, and the thread count can become an option later.
-- If the thread exits, the main thread starts a new one. The syncs in flight fail, and so do their turns, with a retryable `Unavailable` error: their uploads might or might not have landed, so the instances are reset and restored from the replica on the next call.
+- If the thread exits, Watt restarts it. The syncs in flight fail, and so do their turns, with an `Unavailable` error: their uploads might or might not have landed, so the instances are reset and restored from the replica on the next call.
 
 **Checkpoints.** The host disables `wal_autocheckpoint` and checkpoints itself (`checkpoint('TRUNCATE')`) between turns, only after a `sync()` uploaded everything in the WAL and once the WAL is larger than 4 MiB. sqlite-js-stream then continues incrementally from the restarted WAL. Today a reset WAL makes the next `sync()` upload a full snapshot, so this needs the change listed in [§15.3](#153-platformaticsqlite-js-stream).
 
@@ -676,9 +679,7 @@ Proposed for phase 3:
 
 - **Coordinator service in the main thread:** `registerMember`, `reportLoad` and `getMember` over ITC, one `Member` per application sharing one Valkey connection per URL, and the alarm scheduler ([§7.4](#74-pod-member-in-the-watt-main-thread)). The runtime depends on `@platformatic/coordinator` only when an application registers a member.
 
-Proposed for phase 4:
-
-- **Shared threads:** `getSharedThread({ name, url })` over ITC starts one worker thread per pod for each name, running the module at `url`, on the first call, and returns a `MessagePort` to it to every caller. The main thread restarts the thread when it exits and notifies the callers, whose ports are closed. Lavoratore uses it for the replication thread ([§9.6](#96-replicated-storage)); the runtime knows nothing about replication.
+Phase 4 needs no runtime change: the replication thread is a regular Watt application ([§9.6](#96-replicated-storage)).
 
 ### 15.2 `@platformatic/coordinator`
 
@@ -696,12 +697,15 @@ Leases with fencing on `Member` remain an option, but nothing depends on them: L
 
 ### 15.3 `@platformatic/sqlite-js-stream`
 
+Done in 0.2.0, used by phase 4:
+
+- **Postgres backend:** `@platformatic/sqlite-js-stream-pg` (platformatic/sqlite-js-stream#20) implements `ReplicaClient` on the tables of [§9.6](#96-replicated-storage), with a configurable table prefix (Lavoratore uses `plt_ltx`), and registers the `postgres://` scheme.
+- **Fenced writes in Postgres:** `registerGeneration()` raises the generation of a prefix, and uploads from lower generations fail with `ERR_GENERATION_SUPERSEDED`. Deletions (retention) are not fenced yet, and S3 fencing still needs a design: platformatic/sqlite-js-stream#18 stays open for both.
+
 Needed for phase 4:
 
-- **Postgres backend:** a `@platformatic/sqlite-js-stream-pg` addon implementing `ReplicaClient` on the tables of [§9.6](#96-replicated-storage) and registering the `postgres://` scheme, like the S3 addon registers `s3://`. sqlite-js-stream has no Postgres support today. Tracked in platformatic/sqlite-js-stream#16.
-- **Fenced writes:** `Replica` accepts a generation; clients register it (failing if a higher one exists) and reject uploads from lower generations. In Postgres this is part of the upload transaction. S3 can't check another object in the same write, so its fencing still needs a design; one option is in the issue. LTX uploads are not conditional today. Tracked in platformatic/sqlite-js-stream#18.
+- **Continue replicating after a restore:** restoring a database into its own path left the local position at zero, so the writes made after the restore were numbered with TXIDs the replica already had and were never uploaded; a restore over an existing database could also replay a leftover WAL. The fix (restore resets the local state and records the restored TXID, and `sync()` fails with `ERR_REPLICA_AHEAD` instead of skipping uploads) is ready and awaiting review.
 - **Incremental sync across checkpoints:** a `DB.checkpoint(mode)` that syncs, checkpoints and records the new WAL header, so the next `sync()` continues from the restarted WAL instead of uploading a full snapshot. Any other WAL reset still produces a snapshot. Tracked in platformatic/sqlite-js-stream#19.
-- **Restore into an existing path** with the replicated position recorded next to the database, so activation can tell whether the local file is current without contacting the replica twice.
 
 ## 16. Phased plan
 
@@ -711,7 +715,7 @@ Needed for phase 4:
 | **1. Single node** (done) | Namespaces, IDs, stubs (`fetch` and RPC), `DurableObject`/`ctx`, SQLite storage (SQL plus both key-value APIs), write coalescing, gates, `blockConcurrencyWhile`, local leases and fencing, idle eviction, graceful shutdown, alarms with the local index, migrations, cross-application namespaces, metrics | Conformance tests: uniqueness under concurrency across `workers: 4`, survival across worker restarts, alarm retries, transaction rollback, gate ordering, objects moving when workers are added or removed |
 | **2. Multiple pods** (done) | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
 | **3. Pod member and limits** | Coordinator service in the Watt main thread with summed load and the alarm scheduler ([§7.4](#74-pod-member-in-the-watt-main-thread)), per-object limits on by default ([§9.7](#97-limits)), removal of the round-robin workaround once platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per pod with the load of all workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
-| **4. Replicated storage** | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), the replication thread of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
+| **4. Replicated storage** (in progress, #6) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
 | **5. WebSockets** | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
 Phase 1 also left a few items for later: the output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)), the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below.
