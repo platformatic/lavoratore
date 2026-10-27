@@ -7,6 +7,8 @@ export const noopMetrics = {
   routed: noop,
   leaseWait: noop,
   alarmLag: noop,
+  replicated: noop,
+  restored: noop,
   setInstancesProvider: noop
 }
 
@@ -87,6 +89,18 @@ export function createMetrics (prometheus) {
     help: 'Delay between the scheduled time of Durable Object alarms and their execution.'
   })
 
+  const replication = metric(client.Histogram, {
+    name: 'lavoratore_do_replication_seconds',
+    help: 'Time spent waiting for the replication of the writes of Durable Objects at the output gate.',
+    labelNames: ['namespace']
+  })
+
+  const restores = metric(client.Counter, {
+    name: 'lavoratore_do_restores_total',
+    help: 'Number of Durable Objects restored from their replica.',
+    labelNames: ['namespace']
+  })
+
   return {
     activated (namespace) {
       activations.inc({ namespace })
@@ -106,6 +120,12 @@ export function createMetrics (prometheus) {
     },
     alarmLag (milliseconds) {
       alarmLag.observe(Math.max(milliseconds, 0) / 1000)
+    },
+    replicated (namespace, start) {
+      replication.observe({ namespace }, Number(process.hrtime.bigint() - start) / 1e9)
+    },
+    restored (namespace) {
+      restores.inc({ namespace })
     },
     setInstancesProvider (provider) {
       getInstances = provider

@@ -35,6 +35,8 @@ Supported object properties:
   - **`bindings`**: Namespace bindings, as an object mapping the binding name to a class name exported by this application, or to an object with the `className` and `application` (the ID of the Watt application exporting the class) properties. Merged with `durable_objects.bindings` from the Wrangler configuration file, taking precedence.
   - **`migrations`**: The migrations creating, renaming and deleting the classes exported by this application, in the [Wrangler format](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/). Overrides `migrations` from the Wrangler configuration file.
   - **`storage.path`**: The folder storing the object databases and the registry, relative to the application root. Default: `.lavoratore/durable-objects`.
+  - **`storage.replica`**: The Postgres URL every object is replicated to (see [replication](durable-objects.md#replication)). The `schema` and `tablePrefix` query parameters set where the tables are created.
+  - **`storage.replication`**: The ID of the application running `@platformatic/lavoratore-replication`. Default: `lavoratore-replication`.
   - **`placement.type`**: How objects are placed. `local` places them on the workers of the application in the current process. `coordinator` places them across all the Watt instances running the application, using Valkey (see [running on multiple instances](durable-objects.md#running-on-multiple-instances)). Default: `local`.
   - **`placement.leaseTtl`**: Milliseconds after which the lease of an object expires if its owner thread stops renewing it. Default: `10000`.
   - **`placement.redis`**: The URL of the Valkey (or Redis) server. Required by the `coordinator` placement.
@@ -44,7 +46,7 @@ Supported object properties:
   - **`placement.listen`**: The `host` and `port` of the internal listener for the traffic between Watt instances, which every worker of the application binds. It must not be exposed publicly. Default: `{ "host": "0.0.0.0", "port": 3043 }`.
   - **`placement.strategy`**: How the Watt instance hosting a new object is chosen: `least-loaded`, `round-robin` or `random`. Default: `least-loaded`.
   - **`placement.ttl`**: Seconds after which a Watt instance which stopped refreshing its record is considered dead. Default: `30`.
-  - **`placement.orphanPolicy`**: What happens to the objects of a dead Watt instance. `wait` makes them unavailable until it comes back. `reassign` moves them to another instance, **with empty storage**. Default: `wait`.
+  - **`placement.orphanPolicy`**: What happens to the objects of a dead Watt instance. `wait` makes them unavailable until it comes back. `reassign` moves them to another instance, **with empty storage**. `restore` moves them to another instance, which restores them from the replica. Default: `restore` with `storage.replica`, `wait` otherwise.
   - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.
   - **`secret`**: The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID, so they can be forged by anyone who knows it. Applications sharing namespaces must use the same secret. With the `coordinator` placement, it also authenticates the connections between Watt instances.
 

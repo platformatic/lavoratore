@@ -8,12 +8,13 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
 import { ClusterNode } from './cluster.js'
-import { misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
+import { kOwnershipLost, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
 import { isValidId, objectKey } from './ids.js'
 import { Instance, instanceStorage } from './instance.js'
 import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
+import { Replication } from './replication.js'
 import { ValkeyRegistry } from './valkey.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
@@ -33,8 +34,15 @@ function wrapFetch () {
   const originalFetch = globalThis.fetch
 
   globalThis.fetch = function fetch (...args) {
+    const instance = instanceStorage.getStore()
+
+    // With replicated storage, the writes must be replicated, which is asynchronous
+    if (instance?.replicated) {
+      return instance.durable().then(() => originalFetch.apply(this, args))
+    }
+
     try {
-      instanceStorage.getStore()?.flush()
+      instance?.flush()
     } catch (err) {
       return Promise.reject(err)
     }
@@ -109,6 +117,8 @@ export class DurableObjectHost {
   #router
   #local
   #registry
+  #replication
+  #releasing
   #cluster
   #memberId
   #owner
@@ -132,6 +142,7 @@ export class DurableObjectHost {
     this.#router = router
     this.#key = config.getApplicationKey(config.application)
     this.#instances = new Map()
+    this.#releasing = new Set()
     this.#closing = false
     this.#renewing = false
     this.#lastRenewal = 0
@@ -154,6 +165,10 @@ export class DurableObjectHost {
 
     const { placement, leaseTtl } = this.#config
     const deleted = []
+
+    if (this.#config.replication) {
+      this.#replication = new Replication(this.#config.replication)
+    }
 
     this.#local = new LocalRegistry(join(this.#config.storagePath, 'registry.db'))
     applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
@@ -290,6 +305,9 @@ export class DurableObjectHost {
     const idle = [...instances.map(instance => instance.idle()), this.#cluster?.idle()]
     await Promise.race([Promise.all(idle), timeout])
     await Promise.all(instances.map(instance => this.#evict(instance, 'shutdown')))
+
+    // The last writes are replicated, and the leases released, before the registry is closed
+    await Promise.race([Promise.allSettled(this.#releasing), sleep(this.#config.leaseTtl, null, { ref: false })])
     this.#cluster?.close()
 
     // Accepted sessions are kept open until the thread exits: until then, late calls are rejected as not started, so
@@ -384,7 +402,8 @@ export class DurableObjectHost {
       },
       onAlarmChange: (instance, time) =>
         this.#background(() => this.#updateAlarmIndex(instance, time), 'Cannot update the alarm index of a Durable Object.', instance.objectKey),
-      renewLease: instance => this.#renewLease(instance)
+      renewLease: instance => this.#renewLease(instance),
+      replicate: this.#replication ? instance => this.#replicate(instance) : null
     })
 
     this.#instances.set(key, instance)
@@ -408,8 +427,12 @@ export class DurableObjectHost {
         }
       }
 
-      const token = await this.#acquireLease(instance)
-      const path = join(this.#config.storagePath, this.#application, record.keyId, id.slice(0, 2), `${id}.sqlite`)
+      let token = await this.#acquireLease(instance)
+      const path = this.#databasePath(record, id)
+
+      if (this.#replication) {
+        token = await this.#activateReplica(instance, path, token)
+      }
 
       try {
         await instance.start(path, token)
@@ -474,10 +497,67 @@ export class DurableObjectHost {
     }
   }
 
+  #databasePath (record, id) {
+    return join(this.#config.storagePath, this.#application, record.keyId, id.slice(0, 2), `${id}.sqlite`)
+  }
+
+  // Registers the lease token with the replica, and restores the database unless the local copy is current. Returns
+  // the token, which is raised past the generation of the replica if the registry lost data.
+  async #activateReplica (instance, path, token) {
+    const { objectKey, record } = instance
+
+    try {
+      const { restored } = await this.#replication.activate({ objectKey, path, token })
+
+      if (restored) {
+        this.#metrics.restored(record.className)
+      }
+
+      return token
+    } catch (err) {
+      const raised = err.generation === undefined ? null : await this.#registry.raiseFence(objectKey, this.#owner, err.generation + 1)
+
+      if (raised === null) {
+        throw err
+      }
+
+      this.#logger.warn({ objectKey }, 'The fencing token of a Durable Object was behind its replica. The registry might have lost data.')
+      instance.token = raised
+      return this.#activateReplica(instance, path, raised)
+    }
+  }
+
+  async #replicate (instance) {
+    const start = process.hrtime.bigint()
+    await this.#replication.sync({ objectKey: instance.objectKey, path: this.#databasePath(instance.record, instance.id.toString()) })
+    this.#metrics.replicated(instance.record.className, start)
+  }
+
+  // Replicates the last writes of an evicted instance, then releases its lease
+  async #release (instance) {
+    const { objectKey, record } = instance
+
+    try {
+      await this.#replication?.release({ objectKey, path: this.#databasePath(record, instance.id.toString()) })
+    } catch (err) {
+      // A former owner cannot replicate anymore, as expected
+      const level = err.code === kOwnershipLost ? 'debug' : 'error'
+      this.#logger[level]({ err: ensureLoggableError(err), objectKey }, 'Cannot replicate the last writes of a Durable Object.')
+    }
+
+    try {
+      await this.#registry.releaseLease(objectKey, this.#owner)
+    } catch (err) {
+      this.#logger.error({ err: ensureLoggableError(err), objectKey }, 'Cannot release the lease of a Durable Object.')
+    }
+  }
+
   #evict (instance, reason) {
     return instance.close(() => {
       if (instance.token !== null) {
-        this.#background(() => this.#registry.releaseLease(instance.objectKey, this.#owner), 'Cannot release the lease of a Durable Object.', instance.objectKey)
+        const releasing = this.#release(instance)
+        this.#releasing.add(releasing)
+        releasing.finally(() => this.#releasing.delete(releasing))
       }
 
       if (this.#instances.get(instance.objectKey) === instance) {

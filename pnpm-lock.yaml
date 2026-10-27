@@ -212,6 +212,9 @@ importers:
         specifier: ^8.22.0
         version: 8.22.0
     devDependencies:
+      '@platformatic/lavoratore-replication':
+        specifier: workspace:*
+        version: link:../lavoratore-replication
       '@platformatic/node':
         specifier: ^3.75.0
         version: 3.75.0(supports-color@7.2.0)
@@ -233,6 +236,31 @@ importers:
       undici:
         specifier: ^7.27.2
         version: 7.30.1
+
+  packages/lavoratore-replication:
+    dependencies:
+      '@platformatic/basic':
+        specifier: ^3.75.0
+        version: 3.75.0(supports-color@7.2.0)
+      '@platformatic/foundation':
+        specifier: ^3.75.0
+        version: 3.75.0(supports-color@7.2.0)
+      '@platformatic/globals':
+        specifier: ^3.75.0
+        version: 3.75.0
+      '@platformatic/sqlite-js-stream':
+        specifier: ^0.2.0
+        version: 0.2.0
+      '@platformatic/sqlite-js-stream-pg':
+        specifier: ^0.2.0
+        version: 0.2.0
+      postgres:
+        specifier: ^3.4.9
+        version: 3.4.9
+    devDependencies:
+      cleaner-spec-reporter:
+        specifier: ^2.0.0
+        version: 2.0.1
 
 packages:
 
@@ -674,6 +702,14 @@ packages:
     resolution: {integrity: sha512-N/qcmd4An6fU0lBXLiu99q3qqybqHfHr106OXSFJkVHgWtKYUVWiW6dxYJk+9G5NDSz7f72d8yZnxj/iddiHhA==}
     engines: {node: '>=22.19.0'}
 
+  '@platformatic/sqlite-js-stream-pg@0.2.0':
+    resolution: {integrity: sha512-zwh6HxR4RRoYgPIVVMbz077XjxOnQktbaKVZZ5Xv/zdBEk09cWkwCwPHF/IQq4sKROQvQmTi6vPhFIM+wEY2Cg==}
+    engines: {node: '>=24'}
+
+  '@platformatic/sqlite-js-stream@0.2.0':
+    resolution: {integrity: sha512-M4MMLmlrcSHOvQw2mWOG7Fu2JuNcdiiQhWtYjhF+skEWIoYkTqPWmtFVCLrHKI82hiJiq+IxK0pVKu5iWt+/qw==}
+    engines: {node: '>=24'}
+
   '@platformatic/telemetry@3.75.0':
     resolution: {integrity: sha512-2A3wOkvk6ZxN+hUt8CFbVsJCQdO5k/SvGMMA7tUC3kL/kNQEObLA2GKzrOt/i1nz0IWt6AESyHiw1w7rYsi1xg==}
     engines: {node: '>=22.19.0'}
@@ -817,6 +853,11 @@ packages:
 
   ajv-formats@3.0.1:
     resolution: {integrity: sha512-8iUql50EUR+uUcdRQ3HDqa6EVyo3docL8g5WJ3FNcWmu62IbkGUue/pEyLBW8VGKKucTPgqeks4fIU1DA4yowQ==}
+    peerDependencies:
+      ajv: ^8.0.0
+    peerDependenciesMeta:
+      ajv:
+        optional: true
 
   ajv@6.15.0:
     resolution: {integrity: sha512-fgFx7Hfoq60ytK2c7DhnF8jIvzYgOMxfugjLOSMHjLIPgenqa7S7oaagATUq99mV6IYvN2tRmC0wnTYX6iPbMw==}
@@ -1357,6 +1398,9 @@ packages:
     resolution: {integrity: sha512-vtEhXh/gNjI9Yg1u4jX/0YVPMvxzHuGgCm6tC5kZyb08yjGWGnqAjGJvcXbqQR2P3MyMEFnRbpcdFS6PBcLqew==}
     engines: {node: '>=12'}
 
+  lz4js@0.2.0:
+    resolution: {integrity: sha512-gY2Ia9Lm7Ep8qMiuGRhvUq0Q7qUereeldZPP1PMEJxPtEWHJLqw9pgX68oHajBH0nzJK4MaZEA/YNV3jT8u8Bg==}
+
   mime-db@1.52.0:
     resolution: {integrity: sha512-sPU4uV7dYlvtWJxwwxHD0PuihVNiE7TyAbQ5SWxDCB9mUYvOgroQOwYQQOKPJ8CIbE+1ETVlOoK1UC2nU3gYvg==}
     engines: {node: '>= 0.6'}
@@ -1482,6 +1526,10 @@ packages:
   pino@9.14.0:
     resolution: {integrity: sha512-8OEwKp5juEvb/MjpIc4hjqfgCNysrS94RIOMXYvpYCdm/jglrKEiAYmiumbmGhCvs+IcInsphYDFwqrjr7398w==}
     hasBin: true
+
+  postgres@3.4.9:
+    resolution: {integrity: sha512-GD3qdB0x1z9xgFI6cdRD6xu2Sp2WCOEoe3mtnyB5Ee0XrrL5Pe+e4CCnJrRMnL1zYtRDZmQQVbvOttLnKDLnaw==}
+    engines: {node: '>=12'}
 
   prelude-ls@1.2.1:
     resolution: {integrity: sha512-vkcDPrRZo1QZLbn5RLGPpg/WmIQ65qoWWhcGKf/b5eplkkarX0m9z8ppCat4mlOqUsWpyNuYgO3VRyrYHSzX5g==}
@@ -1866,7 +1914,7 @@ snapshots:
   '@fastify/ajv-compiler@4.0.7':
     dependencies:
       ajv: 8.20.0
-      ajv-formats: 3.0.1
+      ajv-formats: 3.0.1(ajv@8.20.0)
       fast-uri: 4.2.3
 
   '@fastify/basic-auth@6.3.1':
@@ -2512,6 +2560,15 @@ snapshots:
       - supports-color
       - utf-8-validate
 
+  '@platformatic/sqlite-js-stream-pg@0.2.0':
+    dependencies:
+      '@platformatic/sqlite-js-stream': 0.2.0
+      postgres: 3.4.9
+
+  '@platformatic/sqlite-js-stream@0.2.0':
+    dependencies:
+      lz4js: 0.2.0
+
   '@platformatic/telemetry@3.75.0(supports-color@7.2.0)':
     dependencies:
       '@fastify/swagger': 9.9.2(supports-color@7.2.0)
@@ -2689,8 +2746,8 @@ snapshots:
 
   acorn@8.19.0: {}
 
-  ajv-formats@3.0.1:
-    dependencies:
+  ajv-formats@3.0.1(ajv@8.20.0):
+    optionalDependencies:
       ajv: 8.20.0
 
   ajv@6.15.0:
@@ -2979,7 +3036,7 @@ snapshots:
     dependencies:
       '@fastify/merge-json-schemas': 0.2.2
       ajv: 8.20.0
-      ajv-formats: 3.0.1
+      ajv-formats: 3.0.1(ajv@8.20.0)
       fast-uri: 4.2.3
       json-schema-ref-resolver: 3.0.1
       rfdc: 1.4.1
@@ -3235,6 +3292,8 @@ snapshots:
 
   luxon@3.7.2: {}
 
+  lz4js@0.2.0: {}
+
   mime-db@1.52.0: {}
 
   mime-types@2.1.35:
@@ -3396,6 +3455,8 @@ snapshots:
       safe-stable-stringify: 2.5.0
       sonic-boom: 4.2.1
       thread-stream: 3.2.0
+
+  postgres@3.4.9: {}
 
   prelude-ls@1.2.1: {}
 

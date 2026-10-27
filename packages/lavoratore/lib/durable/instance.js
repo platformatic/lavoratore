@@ -12,6 +12,9 @@ const notSupported = feature => () => {
 
 const reservedMethods = new Set(['constructor', 'alarm', 'webSocketMessage', 'webSocketClose', 'webSocketError'])
 
+// With replicated storage, the WAL is checkpointed once it is larger than this and everything in it was replicated
+const checkpointThreshold = 4 * 1024 * 1024
+
 // Holds new events while storage operations, blockConcurrencyWhile callbacks or explicit transactions are pending
 class InputGate {
   #locks = 0
@@ -45,7 +48,7 @@ class InputGate {
   }
 }
 
-function createStorageApi (storage) {
+function createStorageApi (storage, instance) {
   return {
     get sql () {
       return storage.sql
@@ -63,7 +66,7 @@ function createStorageApi (storage) {
     deleteAlarm: () => storage.deleteAlarm(),
     transaction: closure => storage.transaction(closure),
     transactionSync: fn => storage.transactionSync(fn),
-    sync: () => storage.sync(),
+    sync: () => storage.sync().then(() => instance.durable()),
     getCurrentBookmark: notSupported('Point in time recovery'),
     getBookmarkForTime: notSupported('Point in time recovery'),
     onNextSessionRestoreBookmark: notSupported('Point in time recovery')
@@ -117,6 +120,10 @@ export class Instance {
   #onReset
   #onAlarmChange
   #renewLease
+  #replicate
+  #commits
+  #replicated
+  #replicating
   #gate
   #storage
   #object
@@ -134,7 +141,8 @@ export class Instance {
   draining = false
   alarmRunning = false
 
-  constructor ({ record, objectKey, id, Class, env, exports, idleTimeout, logger, onIdle, onReset, onAlarmChange, renewLease }) {
+  // replicate uploads the writes committed so far, or is null with local storage
+  constructor ({ record, objectKey, id, Class, env, exports, idleTimeout, logger, onIdle, onReset, onAlarmChange, renewLease, replicate = null }) {
     this.#record = record
     this.#objectKey = objectKey
     this.#id = id
@@ -147,6 +155,10 @@ export class Instance {
     this.#onReset = onReset
     this.#onAlarmChange = onAlarmChange
     this.#renewLease = renewLease
+    this.#replicate = replicate
+    this.#commits = 0
+    this.#replicated = 0
+    this.#replicating = null
     this.#gate = new InputGate()
     this.#inflight = 0
     this.#idleWaiters = []
@@ -197,6 +209,7 @@ export class Instance {
       token,
       objectKey: this.#objectKey,
       sql: this.#record.sql,
+      replicated: this.#replicate !== null,
       hooks: {
         lock: () => this.#gate.lock(),
         unlock: () => this.#gate.unlock(),
@@ -206,12 +219,15 @@ export class Instance {
           }
         },
         onFatal: err => this.fail(err),
+        onCommit: () => {
+          this.#commits++
+        },
         onAlarmChange: time => this.#onAlarmChange(this, time),
         hasAlarmHandler: () => typeof this.#object?.alarm === 'function'
       }
     })
 
-    const ctx = new DurableObjectState(this, this.#id, createStorageApi(this.#storage), this.#exports)
+    const ctx = new DurableObjectState(this, this.#id, createStorageApi(this.#storage, this), this.#exports)
 
     this.#gate.lock()
 
@@ -229,6 +245,17 @@ export class Instance {
 
     this.#checkFailure()
     this.#storage.flush()
+    await this.#waitReplicated()
+  }
+
+  get replicated () {
+    return this.#replicate !== null
+  }
+
+  // Resolves when the writes committed so far are durable: committed locally, and replicated with replicated storage
+  async durable () {
+    this.flush()
+    await this.#waitReplicated()
   }
 
   // Runs an event (an RPC call, a fetch or an alarm) through the input and output gates
@@ -261,6 +288,7 @@ export class Instance {
       try {
         this.#checkFailure()
         this.#storage.flush()
+        await this.#waitReplicated()
 
         if (Date.now() > this.leaseValidUntil) {
           this.#renewLease(this)
@@ -413,6 +441,52 @@ export class Instance {
   #checkFailure () {
     if (this.#failure) {
       throw this.#failure
+    }
+  }
+
+  // Waits until the commits made so far are replicated. At most one replication is in progress: commits made meanwhile
+  // wait for the next one, which covers all of them.
+  async #waitReplicated () {
+    if (this.#replicate === null) {
+      return
+    }
+
+    const target = this.#commits
+
+    while (this.#replicated < target) {
+      this.#checkFailure()
+
+      if (this.#replicating === null) {
+        const upTo = this.#commits
+
+        this.#replicating = this.#replicate(this)
+          .then(
+            () => {
+              this.#replicated = Math.max(this.#replicated, upTo)
+
+              if (this.#replicated === this.#commits) {
+                this.#checkpoint()
+              }
+            },
+            err => {
+              // The writes might not be in the replica: the instance is reset, and nothing it did is acknowledged
+              throw this.fail(err)
+            }
+          )
+          .finally(() => {
+            this.#replicating = null
+          })
+      }
+
+      await this.#replicating
+    }
+  }
+
+  #checkpoint () {
+    try {
+      this.#storage.checkpoint(checkpointThreshold)
+    } catch (err) {
+      this.#logger.debug({ err: ensureLoggableError(err), objectKey: this.#objectKey }, 'Cannot checkpoint a Durable Object database.')
     }
   }
 

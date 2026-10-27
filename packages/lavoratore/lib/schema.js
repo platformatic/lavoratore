@@ -66,6 +66,16 @@ export const durableObjects = {
           description: 'The folder where the objects databases are stored, relative to the application root.',
           type: 'string',
           default: '.lavoratore/durable-objects'
+        },
+        replica: {
+          description:
+            'The Postgres URL every object is replicated to, i.e. "postgres://user:password@host/database". The "schema" and "tablePrefix" query parameters set where the tables are created. Requires the replication application.',
+          type: 'string'
+        },
+        replication: {
+          description: 'The ID of the application running @platformatic/lavoratore-replication.',
+          type: 'string',
+          default: 'lavoratore-replication'
         }
       },
       additionalProperties: false
@@ -128,10 +138,9 @@ export const durableObjects = {
         },
         orphanPolicy: {
           description:
-            'What happens to the objects of a dead Watt instance. "wait" makes them unavailable until it returns. "reassign" moves them to another instance with empty storage.',
+            'What happens to the objects of a dead Watt instance. "wait" makes them unavailable until it returns. "reassign" moves them to another instance with empty storage. "restore" moves them to another instance, which restores them from the replica. Defaults to "restore" when "storage.replica" is set, and to "wait" otherwise.',
           type: 'string',
-          enum: ['wait', 'reassign'],
-          default: 'wait'
+          enum: ['wait', 'reassign', 'restore']
         }
       },
       additionalProperties: false
