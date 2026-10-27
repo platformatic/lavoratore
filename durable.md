@@ -315,8 +315,10 @@ Acquire, renew and release are Lua scripts, so each is atomic:
 **Rules:**
 
 - The host renews every `leaseTtl / 3`. If a renewal fails or finds another owner, the host *immediately* evicts the instance: queued and in-flight calls fail with a retryable `OwnershipLost` error, and nothing else is written.
-- Each instance tracks `leaseValidUntil = renewedAt + leaseTtl - leaseTtl / 5` by its own clock. A write transaction that starts after that point first renews the lease synchronously, and fails with `OwnershipLost` if the renewal does not succeed. Together with the TTL, this bounds the effect of clock drift and of a blocked event loop that starved the renewal timer.
-- **Phase 2:** in coordinator mode, the synchronous renewal runs on a small helper thread per host thread, which owns its own Valkey connection; the host blocks with `Atomics.wait` for at most the command timeout (`max(leaseTtl / 5, 200 ms)`). Expiry is checked every `leaseTtl / 10`, so an instance whose renewals keep failing is evicted before its lease can expire even when the renewal timer runs late. Under load, event-loop stalls of more than two seconds were observed on worker threads, which is why the write path cannot rely on the asynchronous renewals alone.
+- Each instance tracks `leaseValidUntil = renewedAt + leaseTtl - leaseTtl / 5` by its own clock, where `renewedAt` is when the renewal was sent. The instance checks it, with no network call, at three points: when a write transaction starts, right before it commits, and before the results of an event are released (the output gate). Past that point, in coordinator mode, the instance is reset: the transaction is rolled back and the event fails with `OwnershipLost`. Together with the TTL, this bounds the effect of clock drift and of a blocked event loop that starved the renewal timer: an owner that might have lost its lease never commits or acknowledges anything.
+- Renewals are always asynchronous in coordinator mode. Expiry is checked every `leaseTtl / 10`, so an instance whose renewals keep failing is evicted before its lease can expire even when the renewal timer runs late. Under load, event-loop stalls of more than two seconds were observed on worker threads; a stall longer than about half of `leaseTtl` (4.7 seconds with the default of 10 seconds, in the worst case) therefore resets the objects of that thread, and their next calls activate them again. This trades a retry after a long stall for not blocking the thread on Valkey.
+- In local mode the registry is a SQLite file on the same thread, so a write past `leaseValidUntil` renews the lease synchronously instead, and fails only if the renewal does.
+- **Phase 2** first renewed synchronously in coordinator mode too, on a helper thread per host thread with its own Valkey connection, blocking the host with `Atomics.wait`. It was removed: it is not needed for safety, given the checks above and the fencing token, and it cost a thread and a Valkey connection per worker.
 - **Fencing:** on activation the token is checked against and written to the object's database (`_plt_meta.fence`) in a `BEGIN IMMEDIATE` transaction. Every implicit or explicit write transaction reads the stored token right after `BEGIN IMMEDIATE` and aborts if it differs from its own. A paused old owner that wakes up after losing its lease therefore cannot commit, even on a shared volume. With replicated storage the same token guards the object-storage writes (conditional puts).
 
 ### 7.3 Level 2: thread placement inside a pod
@@ -488,12 +490,18 @@ sqlite-js-stream reads a database's `-wal` file directly, turns the committed pa
 **Write path.** For each committed turn ([§9.3](#93-write-coalescing)):
 
 1. The implicit transaction commits locally (fsync), as with local storage.
-2. The host asks its replication helper thread to `sync()` the object. The helper builds the LTX file from the WAL and uploads it as a fenced write (below).
+2. The host asks the replication thread of the pod to `sync()` the object. The replication thread builds the LTX file from the WAL and uploads it as a fenced write (below).
 3. The output gate opens when the upload is acknowledged. RPC results, `fetch` responses and outgoing `fetch()` calls of that turn are released only then, so every acknowledged write is in the replica. `ctx.storage.sync()` resolves at the same point.
 
 At most one `sync()` per object is in flight. Turns that commit meanwhile wait for the next one, which covers all of them (group commit), so a busy object costs one upload per round trip rather than one per turn. Reads and later turns are not blocked: only the release of outputs waits, as on Cloudflare.
 
-The helper thread is one per host thread. It runs the CPU-heavy work (WAL parsing, LZ4 compression, uploads, compaction and snapshots) off the thread that runs the objects, as sqlite-js-stream recommends.
+**Replication thread.** There is one per pod, shared by all the Lavoratore applications of the pod. It runs the CPU-heavy work (WAL parsing, LZ4 compression, compaction and snapshots) off the threads that run the objects, as sqlite-js-stream recommends, and the uploads, which are asynchronous I/O.
+
+- It is started by the Watt main thread on first use ([§15.1](#151-platformaticruntime)), and every host thread gets a `MessagePort` to it. Requests carry the database path, the replica URL with the object prefix, and the lease token.
+- It keeps one replica client per replica URL, shared by all the objects, and one sqlite-js-stream `DB` per active object, closed when the host reports the eviction. The host and the replication thread open the same file; SQLite's locking keeps them consistent, and sqlite-js-stream only reads the database and the WAL.
+- Syncs come first. Compaction and snapshots run one object at a time, between syncs, so a turn waits for at most one compaction step besides its own upload.
+- A single thread caps the replication CPU of the pod. Group commit keeps the per-turn work small, so this should not matter except on pods with many busy objects; `lavoratore_do_replication_queue_seconds` shows it, and the thread count can become an option later.
+- If the thread exits, the main thread starts a new one. The syncs in flight fail, and so do their turns, with a retryable `Unavailable` error: their uploads might or might not have landed, so the instances are reset and restored from the replica on the next call.
 
 **Checkpoints.** The host disables `wal_autocheckpoint` and checkpoints itself (`checkpoint('TRUNCATE')`) between turns, only after a `sync()` uploaded everything in the WAL and once the WAL is larger than 4 MiB. sqlite-js-stream then continues incrementally from the restarted WAL. Today a reset WAL makes the next `sync()` upload a full snapshot, so this needs the change listed in [§15.3](#153-platformaticsqlite-js-stream).
 
@@ -536,7 +544,7 @@ CREATE TABLE plt_ltx_chunks (
 - Otherwise the object is restored to a temporary file and renamed into place before the database is opened. An object with no replica files starts empty.
 - The fencing check of [§7.2](#72-exclusive-ownership-leases-and-fencing) then runs as usual.
 
-**Compaction, snapshots and retention** run in the helper thread for active objects (sqlite-js-stream's compaction levels, a level-9 snapshot every 24 hours or every 1,000 TXIDs, whichever comes first), and once more when an instance is evicted, so idle objects need no background work. Retention keeps the files needed to restore the latest snapshot; point-in-time recovery (`getBookmarkForTime`) can later be built on longer retention.
+**Compaction, snapshots and retention** run in the replication thread for active objects (sqlite-js-stream's compaction levels, a level-9 snapshot every 24 hours or every 1,000 TXIDs, whichever comes first), and once more when an instance is evicted, so idle objects need no background work. Retention keeps the files needed to restore the latest snapshot; point-in-time recovery (`getBookmarkForTime`) can later be built on longer retention.
 
 **Failover.** With a replica, the safe `orphanPolicy` is `restore` ([§10.3](#103-local-storage-and-pod-failure)), which becomes the default: objects of a dead pod are reassigned, and the new owner restores them. `wait` and `reassign` keep their meaning.
 
@@ -651,7 +659,7 @@ Metrics, registered in the application's Prometheus registry:
 | `lavoratore_do_storage_bytes{namespace}` | gauge (computed on scrape) |
 | `lavoratore_do_alarm_lag_seconds` | histogram |
 
-All metrics are implemented; the `remote` routing result was added in phase 2. `active_instances` and `storage_bytes` are computed when the metrics are collected. Phase 3 adds `lavoratore_do_event_cpu_seconds{namespace}` (histogram, [§9.7](#97-limits)) and `lavoratore_do_overloaded_total{namespace,reason}`; phase 4 adds `lavoratore_do_replication_seconds{namespace}` (histogram of the wait at the output gate) and `lavoratore_do_restores_total{namespace}`.
+All metrics are implemented; the `remote` routing result was added in phase 2. `active_instances` and `storage_bytes` are computed when the metrics are collected. Phase 3 adds `lavoratore_do_event_cpu_seconds{namespace}` (histogram, [§9.7](#97-limits)) and `lavoratore_do_overloaded_total{namespace,reason}`; phase 4 adds `lavoratore_do_replication_seconds{namespace}` (histogram of the wait at the output gate), `lavoratore_do_replication_queue_seconds` (histogram of the time a sync waits in the replication thread) and `lavoratore_do_restores_total{namespace}`.
 
 Logs carry `objectKey`. OpenTelemetry spans wrapping stub calls (client) and instance dispatch (server), with the context propagated through Cap'n Web call metadata, are not implemented yet.
 
@@ -667,6 +675,10 @@ Done in Watt 3.75.0 (phase 0):
 Proposed for phase 3:
 
 - **Coordinator service in the main thread:** `registerMember`, `reportLoad` and `getMember` over ITC, one `Member` per application sharing one Valkey connection per URL, and the alarm scheduler ([§7.4](#74-pod-member-in-the-watt-main-thread)). The runtime depends on `@platformatic/coordinator` only when an application registers a member.
+
+Proposed for phase 4:
+
+- **Shared threads:** `getSharedThread({ name, url })` over ITC starts one worker thread per pod for each name, running the module at `url`, on the first call, and returns a `MessagePort` to it to every caller. The main thread restarts the thread when it exits and notifies the callers, whose ports are closed. Lavoratore uses it for the replication thread ([§9.6](#96-replicated-storage)); the runtime knows nothing about replication.
 
 ### 15.2 `@platformatic/coordinator`
 
@@ -699,7 +711,7 @@ Needed for phase 4:
 | **1. Single node** (done) | Namespaces, IDs, stubs (`fetch` and RPC), `DurableObject`/`ctx`, SQLite storage (SQL plus both key-value APIs), write coalescing, gates, `blockConcurrencyWhile`, local leases and fencing, idle eviction, graceful shutdown, alarms with the local index, migrations, cross-application namespaces, metrics | Conformance tests: uniqueness under concurrency across `workers: 4`, survival across worker restarts, alarm retries, transaction rollback, gate ordering, objects moving when workers are added or removed |
 | **2. Multiple pods** (done) | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
 | **3. Pod member and limits** | Coordinator service in the Watt main thread with summed load and the alarm scheduler ([§7.4](#74-pod-member-in-the-watt-main-thread)), per-object limits on by default ([§9.7](#97-limits)), removal of the round-robin workaround once platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per pod with the load of all workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
-| **4. Replicated storage** | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), replication helper threads, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
+| **4. Replicated storage** | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), the replication thread of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
 | **5. WebSockets** | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
 Phase 1 also left a few items for later: the output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)), the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below.
