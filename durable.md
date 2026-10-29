@@ -702,9 +702,12 @@ Done in 0.2.0, used by phase 4:
 - **Postgres backend:** `@platformatic/sqlite-js-stream-pg` (platformatic/sqlite-js-stream#20) implements `ReplicaClient` on the tables of [§9.6](#96-replicated-storage), with a configurable table prefix (Lavoratore uses `plt_ltx`), and registers the `postgres://` scheme.
 - **Fenced writes in Postgres:** `registerGeneration()` raises the generation of a prefix, and uploads from lower generations fail with `ERR_GENERATION_SUPERSEDED`. Deletions (retention) are not fenced yet, and S3 fencing still needs a design: platformatic/sqlite-js-stream#18 stays open for both.
 
-Needed for phase 4:
+Done in 0.2.1, required by phase 4:
 
-- **Continue replicating after a restore:** restoring a database into its own path left the local position at zero, so the writes made after the restore were numbered with TXIDs the replica already had and were never uploaded; a restore over an existing database could also replay a leftover WAL. The fix (restore resets the local state and records the restored TXID, and `sync()` fails with `ERR_REPLICA_AHEAD` instead of skipping uploads) is ready and awaiting review.
+- **Continue replicating after a restore:** restoring a database into its own path left the local position at zero, so the writes made after the restore were numbered with TXIDs the replica already had and were never uploaded; a restore over an existing database could also replay a leftover WAL. Restore now resets the local state and records the restored TXID, and `sync()` fails with `ERR_REPLICA_AHEAD` instead of skipping uploads (platformatic/sqlite-js-stream#24, platformatic/sqlite-js-stream#25).
+
+Still needed. Phase 4 works without it, but uploads a full copy of the database after every checkpoint:
+
 - **Incremental sync across checkpoints:** a `DB.checkpoint(mode)` that syncs, checkpoints and records the new WAL header, so the next `sync()` continues from the restarted WAL instead of uploading a full snapshot. Any other WAL reset still produces a snapshot. Tracked in platformatic/sqlite-js-stream#19.
 
 ## 16. Phased plan
