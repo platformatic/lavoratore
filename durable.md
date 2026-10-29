@@ -166,6 +166,7 @@ Everything can also be set in the application configuration file, which takes pr
 | `placement.address` | `ws://<hostname>:<listen.port>` | Base URL other pods use to reach this pod's Durable Object listener. |
 | `placement.listen` | `{ port: 3043 }` | Internal listener for traffic between pods. Bound by every worker thread with `reusePort`. |
 | `placement.strategy` | `least-loaded` | Coordinator allocation strategy for first touch and failover. |
+| `placement.caposquadra` | `caposquadra` | ID of the Watt application running `@platformatic/caposquadra`, see [§7.4](#74-pod-member-caposquadra). Phase 3. |
 | `placement.ttl` | `30` | Member heartbeat TTL in seconds (coordinator `Member`). |
 | `placement.leaseTtl` | `10000` | Object lease TTL in milliseconds, see [§7.2](#72-exclusive-ownership-leases-and-fencing). |
 | `placement.orphanPolicy` | `wait` | What to do with objects whose pod is dead, see [§10.3](#103-local-storage-and-pod-failure). |
@@ -273,7 +274,7 @@ const member = new Member({
 })
 ```
 
-**Phase 2:** every thread of the application runs the same `Member` and heartbeats every `ttl / 3`. The writes are idempotent, so the record stays alive as long as any thread is. The load is estimated by each thread as its active instances times the number of workers. The member is never deregistered: the record expires `ttl` seconds after the last thread stops, so with `orphanPolicy: wait` a pod that restarts within that time keeps routing warm. Phase 3 replaces the per-thread members with a single member per pod, see [§7.4](#74-pod-member-in-the-watt-main-thread).
+**Phase 2:** every thread of the application runs the same `Member` and heartbeats every `ttl / 3`. The writes are idempotent, so the record stays alive as long as any thread is. The load is estimated by each thread as its active instances times the number of workers. The member is never deregistered: the record expires `ttl` seconds after the last thread stops, so with `orphanPolicy: wait` a pod that restarts within that time keeps routing warm. Phase 3 moves the members to caposquadra, which heartbeats once per application for the whole pod, see [§7.4](#74-pod-member-caposquadra).
 
 A Durable Object is a coordinator **destination**: `destinationId = objectKey`. The host thread resolves it with a `Registry` sharing the same Valkey client:
 
@@ -289,7 +290,7 @@ Each application gets its own key prefix, so members, destinations and load metr
 
 Since claims are atomic and Lavoratore never adds a pod to a destination it doesn't own, a destination never has more than one pod. The lease ([§7.2](#72-exclusive-ownership-leases-and-fencing)) still provides safety: routing decides where an object should run, and only the lease holder can activate it.
 
-**Phase 2:** the coordinator runs the allocation strategy also when a destination already has its single live pod, which advanced `round-robin` on every lookup and could keep new objects away from some pods. Lavoratore wraps the strategy to return a single candidate directly, until platformatic/coordinator#55 is released.
+**Phase 2:** the coordinator runs the allocation strategy also when a destination already has its single live pod, which advanced `round-robin` on every lookup and could keep new objects away from some pods. Lavoratore wraps the strategy to return a single candidate directly. platformatic/coordinator#55 fixed it in 0.5.2, and the wrapper goes away in phase 3.
 
 ### 7.2 Exclusive ownership: leases and fencing
 
@@ -342,23 +343,23 @@ The caller resolves the owner thread with `getWorkerForAffinity`, then sends the
 - If a worker crashes, its leases simply expire after `leaseTtl`; calls arriving earlier wait and retry.
 - A thread that is stopping keeps its sessions open until it exits, so late calls receive a retryable `NotOwner` instead of a broken session.
 
-### 7.4 Pod member in the Watt main thread
+### 7.4 Pod member: caposquadra
 
-Proposed for phase 3. Running a `Member` on every thread works, but it has three costs: each thread reports its own load estimate, so the record flips between estimates; a pod with several Lavoratore applications and many workers sends one heartbeat per thread; and the alarm scheduler is elected per application among the workers. Watt already runs pod-wide services in the main thread (the shared context, the shared HTTP cache), and the pod member belongs there too.
+Proposed for phase 3. Running a `Member` on every thread works, but it has three costs: each thread reports its own load estimate, so the record flips between estimates; a pod with several Lavoratore applications and many workers sends one heartbeat per thread; and the alarm scheduler is elected per application among the workers. Phase 3 moves the pod's members and the alarm scheduler to caposquadra, a Watt application of its own.
 
-`@platformatic/runtime` adds a coordinator service to the main thread, reached over ITC:
+- It runs `@platformatic/caposquadra`, a separate package of the Lavoratore repository. Users declare it once per Watt instance, with one worker, no HTTP server and the `management` grant, which gives it a `ManagementClient` over ITC:
 
-| ITC call | Effect |
-| --- | --- |
-| `registerMember({ application, redis, keyPrefix, memberId, address, ttl })` | Creates the `Member` of the application on the first call and ignores identical calls from the other workers. Members of all applications share one Valkey connection per URL. Different options for the same application fail. |
-| `reportLoad({ application, load })` | Records the load of the calling worker. The member reports the sum over the live workers of the application, so `least-loaded` sees the real number of active instances. |
-| `getMember(application)` | Returns `{ memberId, address }`, for logging and for the listener. |
+  ```json
+  { "id": "caposquadra", "path": "./caposquadra", "management": true }
+  ```
 
-- The main thread heartbeats every `ttl / 3` while at least one worker of the application is running. When the last one stops (or the application is stopped), heartbeats stop and the record expires after `ttl`. It is not deregistered, for the same reason as in phase 2.
-- Load reports from a worker that exits are dropped when the runtime removes the worker, so a crashed thread does not leave stale load behind.
-- Threads keep their own Valkey connection for leases and resolution, which are on the hot path, and keep listening with `reusePort`. Node.js cannot transfer an accepted socket to a worker thread, so a listener in the main thread would have to proxy every call between pods through it.
-- The alarm scheduler moves to the same service: the main thread claims due alarms and dispatches each one through messaging to the rendezvous winner of the object, instead of electing the lowest worker of each application.
-- On a Watt version without the service, Lavoratore falls back to the phase 2 behavior.
+  Watt starts it, restarts it and routes to it by name, so, as for the replication application ([§9.6](#96-replicated-storage)), no runtime change is needed. Lavoratore applications in coordinator mode declare it as a dependency, so it starts before them and stops after them.
+- **Discovery.** It finds the Lavoratore applications with `getApplications()` and reads their `placement` options with `getApplicationConfig()`. Workers also send it a `join` message when they start, so applications added or restarted later are picked up. Applications don't pass it any options.
+- **Membership.** It runs one `Member` per Lavoratore application, since each application keeps its own key prefix and strategy ([§7.1](#71-level-1-pod-placement-with-the-coordinator)), and the members share one Valkey connection per URL. The pod sends one heartbeat per application every `ttl / 3`, while at least one worker of the application is running according to `getWorkers()`. When the last one stops, heartbeats stop and the record expires after `ttl`. It is not deregistered, for the same reason as in phase 2.
+- **Load.** The load of an application is the sum of `lavoratore_do_active_instances` over its live workers, read with `getMetrics()`, so `least-loaded` sees the real number of active instances. A worker that exits drops out of `getWorkers()`, so a crashed thread leaves no stale load behind.
+- **Alarm scheduler.** It polls the alarm index of every Lavoratore application of the pod and claims due alarms as described in [§11](#11-alarms). It dispatches each one through messaging, with the object key as the affinity, to the worker that is the rendezvous winner of the object, which delivers it through the normal routing path.
+- Threads keep their own Valkey connection for leases and resolution, which are on the hot path, and keep listening with `reusePort`. Node.js cannot transfer an accepted socket to a worker thread, so a listener in another thread would have to proxy every call between pods through it.
+- Without caposquadra in the Watt instance, Lavoratore keeps the phase 2 behavior and logs a warning, so single-node setups and tests don't need it.
 
 ## 8. Request routing and transport
 
@@ -617,7 +618,7 @@ With `wait`, no object is ever activated without its data, and the lease and fen
 
 - `setAlarm(time)` writes `_plt_meta.alarm` in the object's database, in the same transaction as the turn's other writes, and upserts the alarm index entry after commit. `deleteAlarm()` removes both. `getAlarm()` reads the database.
 - **Index:** a Valkey sorted set (`<prefix>:do:alarms`, member = `objectKey`, score = time of the next attempt) plus one hash per alarm (`<prefix>:do:alarm:<objectKey>`, with the scheduled time and the retry count) in coordinator mode, or a table in `registry.db` in local mode. **Phase 1:** each local entry stores the scheduled `time`, the time of the next attempt (`due`), the `retry` count and a `claimed_until` timestamp. Keeping `time` and `due` apart lets retries move the next attempt without losing the scheduled time or the retry count. Setting the alarm again resets the retries and the claim.
-- **Scheduler:** every pod leader polls the index (at most every second, or earlier when an alarm is due sooner than that). It claims due entries atomically, moving them to a *claimed* state for `max(3 × leaseTtl, 30 s)`, and delivers each through the normal routing path as an internal `alarm` event. Routing makes sure the alarm runs on the owner, activating the object if needed. If the owner crashes, the claim expires and the alarm is delivered again. **Phase 1 and 2:** the pod leader is the worker of the application with the lowest index, as reported by `messaging.getWorkers`; in coordinator mode every pod runs one, and the atomic claims make them share the work. Phase 3 moves the scheduler to the main thread ([§7.4](#74-pod-member-in-the-watt-main-thread)).
+- **Scheduler:** every pod leader polls the index (at most every second, or earlier when an alarm is due sooner than that). It claims due entries atomically, moving them to a *claimed* state for `max(3 × leaseTtl, 30 s)`, and delivers each through the normal routing path as an internal `alarm` event. Routing makes sure the alarm runs on the owner, activating the object if needed. If the owner crashes, the claim expires and the alarm is delivered again. **Phase 1 and 2:** the pod leader is the worker of the application with the lowest index, as reported by `messaging.getWorkers`; in coordinator mode every pod runs one, and the atomic claims make them share the work. Phase 3 moves the scheduler to caposquadra, one per pod for all the applications ([§7.4](#74-pod-member-caposquadra)).
 - **Execution:** the owner invokes `alarm({ retryCount, isRetry })` with the input gate semantics of a regular event. On success it clears `_plt_meta.alarm` unless the handler set a new one, then removes the index entry. On failure it retries with exponential backoff, starting at 2 s and doubling, up to 6 retries, as on Cloudflare, then gives up and logs.
 - **Guarantees:** at least once. An alarm may run twice if an owner crashes after the handler ran but before the index was updated, which matches Cloudflare. Alarms survive restarts because the index is persistent. **Phase 1:** a missing index entry is rebuilt from the object database when the object is activated; a maintenance command to rebuild the entries of objects that are never activated is still to be added.
 
@@ -675,11 +676,7 @@ Done in Watt 3.75.0 (phase 0):
 - **Messaging affinity:** `messaging.send(app, name, msg, { affinity, transferList })` selects the worker by rendezvous hashing of `affinity` over the application's workers instead of round robin. `messaging.getWorkerForAffinity(app, key)` returns the worker the same key selects, as `{ id, application, worker, thread }`.
 - **Worker-set notifications:** `messaging.getWorkers(app)` lists the workers of an application and `messaging.onWorkersChange(listener)` reports changes, so threads can drain objects they no longer own ([§7.3](#73-level-2-thread-placement-inside-a-pod)).
 
-Proposed for phase 3:
-
-- **Coordinator service in the main thread:** `registerMember`, `reportLoad` and `getMember` over ITC, one `Member` per application sharing one Valkey connection per URL, and the alarm scheduler ([§7.4](#74-pod-member-in-the-watt-main-thread)). The runtime depends on `@platformatic/coordinator` only when an application registers a member.
-
-Phase 4 needs no runtime change: the replication thread is a regular Watt application ([§9.6](#96-replicated-storage)).
+Phases 3 and 4 need no runtime change: caposquadra uses the `management` grant ([§7.4](#74-pod-member-caposquadra)), and the replication thread is a regular Watt application ([§9.6](#96-replicated-storage)).
 
 ### 15.2 `@platformatic/coordinator`
 
@@ -689,9 +686,9 @@ Done in 0.5 (platformatic/coordinator#51), used by phase 2:
 - **Atomic claims and reassignments:** `resolveDestination` binds a destination with a Lua script that only succeeds while the set is still empty (or entirely dead, when reassigning), so racing callers agree on one pod. Reassignments report the pods they replaced as `previous`.
 - **Heartbeats restore expired records:** a member whose record expired during a Valkey outage becomes live again on its next heartbeat.
 
-In review:
+Done in 0.5.2:
 
-- **Strategies on lookups** (platformatic/coordinator#55): destinations with a single live pod are returned without running the strategy, so lookups do not advance `round-robin`. Lavoratore's wrapper goes away once it is released.
+- **Strategies on lookups** (platformatic/coordinator#55): destinations with a single live pod are returned without running the strategy, so lookups do not advance `round-robin`. Lavoratore's wrapper goes away in phase 3.
 
 Leases with fencing on `Member` remain an option, but nothing depends on them: Lavoratore's lease scripts share the coordinator's client and key prefix.
 
@@ -717,7 +714,7 @@ Still needed. Phase 4 works without it, but uploads a full copy of the database 
 | **0. Prerequisites** (done) | Messaging affinity and worker-set notifications in `@platformatic/runtime` | Released in Watt 3.75.0 |
 | **1. Single node** (done) | Namespaces, IDs, stubs (`fetch` and RPC), `DurableObject`/`ctx`, SQLite storage (SQL plus both key-value APIs), write coalescing, gates, `blockConcurrencyWhile`, local leases and fencing, idle eviction, graceful shutdown, alarms with the local index, migrations, cross-application namespaces, metrics | Conformance tests: uniqueness under concurrency across `workers: 4`, survival across worker restarts, alarm retries, transaction rollback, gate ordering, objects moving when workers are added or removed |
 | **2. Multiple pods** (done) | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
-| **3. Pod member and limits** | Coordinator service in the Watt main thread with summed load and the alarm scheduler ([§7.4](#74-pod-member-in-the-watt-main-thread)), per-object limits on by default ([§9.7](#97-limits)), removal of the round-robin workaround once platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per pod with the load of all workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
+| **3. Pod member and limits** | caposquadra, the pod's coordinator members with summed load and the alarm scheduler ([§7.4](#74-pod-member-caposquadra)), per-object limits on by default ([§9.7](#97-limits)), removal of the round-robin workaround now that platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per application per pod with the load of all its workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
 | **4. Replicated storage** (in progress, #6) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
 | **5. WebSockets** | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
@@ -751,7 +748,7 @@ Phase 1 also left a few items for later: the output gate on calls to other objec
 
 ### Decided
 
-- **Pod leader:** one coordinator member per pod in the Watt main thread, in phase 3 ([§7.4](#74-pod-member-in-the-watt-main-thread)).
+- **Pod leader:** caposquadra, a Watt application with the `management` grant, runs the coordinator members and the alarm scheduler of the pod, in phase 3 ([§7.4](#74-pod-member-caposquadra)).
 - **Replicated backend target:** Postgres first, then S3-compatible storage, both through sqlite-js-stream ([§9.6](#96-replicated-storage)).
 - **Limits:** Cloudflare's limits are enforced by default, and can be changed or disabled ([§9.7](#97-limits)).
-- **Registration:** Lavoratore registers pods with the coordinator from the `placement` options; no separate registration step or service is needed ([§7.1](#71-level-1-pod-placement-with-the-coordinator)).
+- **Registration:** Lavoratore registers pods with the coordinator from the `placement` options, which caposquadra reads itself from phase 3; no separate registration step is needed ([§7.1](#71-level-1-pod-placement-with-the-coordinator)).
