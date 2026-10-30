@@ -16,7 +16,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
-import { resolveDurableObjectsConfig } from './durable/config.js'
+import { resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
 import { toRequest, writeResponse } from './http.js'
 import { WorkerRunner } from './runner.js'
 import { version } from './schema.js'
@@ -51,14 +51,20 @@ export class LavoratoreCapability extends BaseCapability {
   constructor (root, config, context) {
     super('lavoratore', version, root, config, context)
 
+    const { storage, placement } = config.lavoratore?.durableObjects ?? {}
+
     // The replication application starts before this one and stops after it, so that the last writes are replicated
-    const storage = config.lavoratore?.durableObjects?.storage
-
     if (storage?.replica) {
-      const replication = storage.replication ?? 'lavoratore-replication'
+      this.#addDependency(storage.replication ?? 'lavoratore-replication')
+    }
 
-      if (!this.dependencies.includes(replication)) {
-        this.dependencies = [...this.dependencies, replication]
+    // lavoratore-caposquadra must be running to register the member of the Watt instance, and keeps refreshing it until
+    // this application stops
+    if (placement?.type === 'coordinator') {
+      const caposquadra = resolveCaposquadra(placement.caposquadra, this.#applications())
+
+      if (caposquadra) {
+        this.#addDependency(caposquadra)
       }
     }
 
@@ -135,10 +141,18 @@ export class LavoratoreCapability extends BaseCapability {
     if (wrangler.durable_objects || wrangler.migrations || options.durableObjects) {
       durableObjects = resolveDurableObjectsConfig({
         application: this.applicationId,
+        applications: this.#applications(),
         root: this.root,
         wrangler,
         options: options.durableObjects
       })
+    }
+
+    // Logged once for the application, by its first worker
+    if (durableObjects?.placement.type === 'coordinator' && !durableObjects.placement.caposquadra && !this.workerId) {
+      this.logger.warn(
+        'The Watt instance has no lavoratore-caposquadra application, so every thread of this application refreshes the record of the Watt instance and delivers alarms. Add @platformatic/lavoratore-caposquadra to the applications of the Watt instance.'
+      )
     }
 
     const runner = new WorkerRunner({
@@ -273,6 +287,16 @@ export class LavoratoreCapability extends BaseCapability {
 
     this.url = getServerUrl(this.#server)
     return this.url
+  }
+
+  #addDependency (id) {
+    if (!this.dependencies.includes(id)) {
+      this.dependencies = [...this.dependencies, id]
+    }
+  }
+
+  #applications () {
+    return this.runtimeConfig.applications?.map(application => application.id)
   }
 
   async #handle (req, res) {

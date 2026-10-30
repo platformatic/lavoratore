@@ -45,7 +45,8 @@ class MemberGateway extends RpcTarget {
 
 // Places objects across the members (Watt instances) of the application, using a ValkeyRegistry, and connects the
 // members with Cap'n Web sessions over WebSocket. Every thread of the application runs one, and listens on the same
-// port with SO_REUSEPORT.
+// port with SO_REUSEPORT. The record of the member is refreshed by lavoratore-caposquadra when join is given, and by
+// every thread otherwise.
 export class ClusterNode {
   #application
   #placement
@@ -55,6 +56,7 @@ export class ClusterNode {
   #metrics
   #key
   #getLoad
+  #join
   #cache
   #server
   #wss
@@ -66,7 +68,7 @@ export class ClusterNode {
   #idleWaiters
   #closing
 
-  constructor ({ application, placement, registry, router, logger, metrics, key, getLoad }) {
+  constructor ({ application, placement, registry, router, logger, metrics, key, getLoad, join }) {
     this.#application = application
     this.#placement = placement
     this.#registry = registry
@@ -75,6 +77,7 @@ export class ClusterNode {
     this.#metrics = metrics
     this.#key = key
     this.#getLoad = getLoad
+    this.#join = join
     this.#cache = new TTLCache({ ttl: 5000 })
     this.#sessions = new Map()
     this.#accepted = new Set()
@@ -112,6 +115,17 @@ export class ClusterNode {
     // All the threads of the application listen on the same port, and the kernel balances the connections
     this.#server.listen({ host, port, reusePort: true })
     await once(this.#server, 'listening')
+
+    if (this.#join) {
+      try {
+        await this.#join()
+      } catch (err) {
+        this.#server.close()
+        throw new Error(`Cannot register this Watt instance with the application "${this.#placement.caposquadra}": ${err.message}`, { cause: err })
+      }
+
+      return
+    }
 
     const { memberId, address, ttl } = this.#placement
     this.#member = this.#registry.member({ memberId, address, ttl, getLoad: this.#getLoad })

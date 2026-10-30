@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "durableObjects": {
+      "bindings": {
+        "COUNTER": { "className": "Counter", "application": "objects" },
+        "ALARM": { "className": "Alarmed", "application": "objects" },
+        "OTHER_ALARM": { "className": "Alarmed", "application": "others" }
+      }
+    }
+  }
+}

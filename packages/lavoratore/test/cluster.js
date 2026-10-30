@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { strictEqual } from 'node:assert'
 import { request } from 'undici'
@@ -72,7 +72,8 @@ export async function createCluster (t, fixture = 'durable-cluster') {
       folders.push(storage)
     }
 
-    const child = fork(join(fixturesDir, fixture, 'start.js'), {
+    // The fixture can be an absolute path, for the tests of the other packages
+    const child = fork(resolve(fixturesDir, fixture, 'start.js'), {
       env: {
         ...process.env,
         PLT_TESTS_VALKEY_URL: redis,
@@ -127,5 +128,5 @@ export async function createCluster (t, fixture = 'durable-cluster') {
     return member
   }
 
-  return { start }
+  return { start, keyPrefix }
 }

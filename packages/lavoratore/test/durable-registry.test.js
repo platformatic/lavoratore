@@ -116,6 +116,27 @@ test('the configuration merges Wrangler and the application configuration', () =
   )
 })
 
+test('the coordinator placement uses lavoratore-caposquadra when the Watt instance has it', () => {
+  const placement = (applications, caposquadra) =>
+    resolveDurableObjectsConfig({
+      application: 'app',
+      applications,
+      root: '/root',
+      wrangler: {},
+      options: { placement: { type: 'coordinator', redis: 'redis://localhost', caposquadra } }
+    }).placement.caposquadra
+
+  strictEqual(placement(['app', 'lavoratore-caposquadra']), 'lavoratore-caposquadra')
+  strictEqual(placement(['app', 'squad'], 'squad'), 'squad')
+
+  // Without it, the threads of the application refresh the record and deliver the alarms, as in phase 2
+  strictEqual(placement(['app']), null)
+  strictEqual(placement(undefined), null)
+
+  // An application set explicitly must exist
+  throws(() => placement(['app'], 'squad'), /has no such application/)
+})
+
 test('leases are exclusive and fenced', async t => {
   const registry = await createRegistry(t)
 

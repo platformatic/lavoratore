@@ -1,5 +1,5 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { createStrategy, Member, Registry } from '@platformatic/coordinator'
+import { Member, Registry } from '@platformatic/coordinator'
 import { Redis } from 'iovalkey'
 
 // Every script runs atomically, so leases, fencing tokens, claims and destinations never race
@@ -92,48 +92,19 @@ const claimDueAlarmsScript = `
   return claimed
 `
 
-// The coordinator also runs the strategy when looking up a destination which already has its (single) live member.
-// Stateful strategies like round-robin would then advance on every lookup, and the picks for new objects could cycle
-// without ever landing on some members, so a single candidate is returned without consulting the strategy.
-function placementStrategy (name) {
-  const strategy = createStrategy(name)
-
-  return {
-    pick (candidates, context) {
-      return candidates.length === 1 ? candidates[0] : strategy.pick(candidates, context)
-    }
-  }
-}
-
 // The registry used for multi-node placement. Members and destinations are managed by @platformatic/coordinator, under
 // the "<keyPrefix>:<application>" prefix, so coordinator registries can read them. Leases, fencing counters and the
-// alarm index are stored next to them, using the same connection.
+// alarm index are stored next to them, using the same connection, which can be shared with other registries.
 export class ValkeyRegistry {
   #redis
+  #ownsRedis
   #prefix
   #coordinator
-  #logger
-  #lastError
 
-  constructor ({ url, keyPrefix, application, strategy, commandTimeout, logger }) {
+  constructor ({ url, redis, keyPrefix, application, strategy, commandTimeout, logger }) {
     this.#prefix = `${keyPrefix}:${application}`
-    this.#logger = logger
-    this.#lastError = 0
-
-    // Commands must fail quickly when Valkey is unreachable: lease renewals cannot wait longer than the lease
-    this.#redis = new Redis(url, {
-      commandTimeout,
-      maxRetriesPerRequest: 1,
-      retryStrategy: times => Math.min(times * 100, 1000)
-    })
-
-    this.#redis.on('error', err => {
-      // Reconnection errors are reported at most every 10 seconds
-      if (Date.now() - this.#lastError > 10000) {
-        this.#lastError = Date.now()
-        this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot connect to Valkey.')
-      }
-    })
+    this.#ownsRedis = !redis
+    this.#redis = redis ?? ValkeyRegistry.connect(url, commandTimeout, logger)
 
     this.#redis.defineCommand('doAcquireLease', { numberOfKeys: 2, lua: acquireLeaseScript })
     this.#redis.defineCommand('doRenewLeases', { lua: renewLeasesScript })
@@ -143,7 +114,28 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doClaimDueAlarms', { numberOfKeys: 1, lua: claimDueAlarmsScript })
 
     // ClusterNode caches the owners, and only logs reassignments once
-    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy: placementStrategy(strategy), cache: false })
+    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy, cache: false })
+  }
+
+  // Commands must fail quickly when Valkey is unreachable: lease renewals cannot wait longer than the lease
+  static connect (url, commandTimeout, logger) {
+    const redis = new Redis(url, {
+      commandTimeout,
+      maxRetriesPerRequest: 1,
+      retryStrategy: times => Math.min(times * 100, 1000)
+    })
+
+    let lastError = 0
+
+    redis.on('error', err => {
+      // Reconnection errors are reported at most every 10 seconds
+      if (Date.now() - lastError > 10000) {
+        lastError = Date.now()
+        logger.warn({ err: ensureLoggableError(err) }, 'Cannot connect to Valkey.')
+      }
+    })
+
+    return redis
   }
 
   // Returns a coordinator Member sharing this connection, whose heartbeats keep its record alive
@@ -246,6 +238,10 @@ export class ValkeyRegistry {
   }
 
   async close () {
+    if (!this.#ownsRedis) {
+      return
+    }
+
     try {
       await this.#redis.quit()
     } catch {
