@@ -163,9 +163,9 @@ export const durableObjects = {
             maxRowBytes: { description: 'Bytes of a row, string or BLOB in SQL. Default: 2 MiB.', type: ['integer', 'null'], minimum: 1 },
             maxStatementLength: { description: 'Bytes of an SQL statement. Default: 100 KiB.', type: ['integer', 'null'], minimum: 1 },
             maxBoundParameters: { description: 'Bound parameters of an SQL statement. Default: 100.', type: ['integer', 'null'], minimum: 1 },
-            maxColumns: { description: 'Columns of an SQL table, index, view or result. Requires Node.js 24.15. Default: 100.', type: ['integer', 'null'], minimum: 1 },
-            maxFunctionArguments: { description: 'Arguments of an SQL function. Requires Node.js 24.15. Default: 32.', type: ['integer', 'null'], minimum: 1 },
-            maxLikePatternLength: { description: 'Bytes of an SQL LIKE or GLOB pattern. Requires Node.js 24.15. Default: 50.', type: ['integer', 'null'], minimum: 1 },
+            maxColumns: { description: 'Columns of an SQL table, index, view or result. Default: 100.', type: ['integer', 'null'], minimum: 1 },
+            maxFunctionArguments: { description: 'Arguments of an SQL function. Default: 32.', type: ['integer', 'null'], minimum: 1 },
+            maxLikePatternLength: { description: 'Bytes of an SQL LIKE or GLOB pattern. Default: 50.', type: ['integer', 'null'], minimum: 1 },
             maxQueuedEvents: { description: 'Events waiting at the input gate of an object. Further events fail as overloaded. Default: 1000.', type: ['integer', 'null'], minimum: 1 },
             maxQueueTime: { description: 'Milliseconds after which an object whose oldest waiting event has waited longer rejects new events as overloaded. Default: 30000.', type: ['integer', 'null'], minimum: 1 }
           },

@@ -163,7 +163,6 @@ Objects have the limits of SQLite-backed Durable Objects on Cloudflare, so an ap
 
 - When a write fills the database, SQLite discards the writes committed together with it, so the instance is reset.
 - Overload errors have `overloaded: true` and the code `PLT_LAVORATORE_DO_OVERLOADED`, and are never retried, since retrying adds load to the object. Cloudflare does not publish its queue limits, so these two are Lavoratore's.
-- `maxColumns`, `maxFunctionArguments` and `maxLikePatternLength` require Node.js 24.15 or later. On older versions, they are not enforced and a warning is logged at startup.
 - Set `durableObjects.limits` to `false` to disable all of them, or set one to `null` to disable it, for example to store more than 10 GiB:
 
 ```json

@@ -6,9 +6,8 @@ import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { resolveLimits } from '../lib/durable/config.js'
 import { Instance } from '../lib/durable/instance.js'
-import { nativeLimits, ObjectStorage } from '../lib/durable/storage.js'
+import { ObjectStorage } from '../lib/durable/storage.js'
 
-const nativeOnly = nativeLimits ? false : 'Requires Node.js 24.15'
 const sqliteError = message => ({ code: 'ERR_SQLITE_ERROR', message })
 
 // Databases are closed before their folder is removed, which Windows requires
@@ -70,7 +69,7 @@ test('SQL statements fail with the errors of SQLite past the limits of Cloudflar
   deepStrictEqual(fatal, [])
 })
 
-test('SQL limits which require native support', { skip: nativeOnly }, async t => {
+test('SQL limits on columns, function arguments and LIKE patterns', async t => {
   const { storage } = await createStorage(t, resolveLimits())
   const { sql } = storage
 

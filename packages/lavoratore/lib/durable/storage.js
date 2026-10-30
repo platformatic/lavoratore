@@ -18,17 +18,7 @@ import {
 const maxKeySize = 2048
 const maxCachedStatements = 100
 
-// node:sqlite exposes the run-time limits of SQLite from Node.js 24.15. Before, the limits which can be checked before
-// running a statement are enforced by Lavoratore, with the same errors.
-export const nativeLimits = (() => {
-  // limits is an own property of each connection
-  const db = new DatabaseSync(':memory:')
-  const supported = typeof db.limits === 'object'
-  db.close()
-  return supported
-})()
-export const nativeOnlyLimits = ['maxColumns', 'maxFunctionArguments', 'maxLikePatternLength']
-
+// The run-time limits of SQLite, exposed by node:sqlite since Node.js 24.15
 const sqliteLimits = {
   maxRowBytes: 'length',
   maxStatementLength: 'sqlLength',
@@ -36,25 +26,6 @@ const sqliteLimits = {
   maxColumns: 'column',
   maxFunctionArguments: 'functionArg',
   maxLikePatternLength: 'likePatternLength'
-}
-
-// The errors of node:sqlite
-function sqliteError (message, errcode, errstr = message) {
-  const error = new Error(message)
-  error.code = 'ERR_SQLITE_ERROR'
-  error.errcode = errcode
-  error.errstr = errstr
-  return error
-}
-
-const tooBig = () => sqliteError('string or blob too big', 18)
-
-function bindingSize (value) {
-  if (typeof value === 'string') {
-    return Buffer.byteLength(value)
-  }
-
-  return value instanceof Uint8Array ? value.byteLength : 0
 }
 
 const noop = () => {}
@@ -443,33 +414,10 @@ export class ObjectStorage {
       this.#exec(`PRAGMA max_page_count = ${Math.max(Math.floor(maxStorageBytes / size), 1)}`)
     }
 
-    if (nativeLimits) {
-      for (const [name, limit] of Object.entries(sqliteLimits)) {
-        if (this.#limits[name] !== null) {
-          this.#db.limits[limit] = this.#limits[name]
-        }
+    for (const [name, limit] of Object.entries(sqliteLimits)) {
+      if (this.#limits[name] !== null) {
+        this.#db.limits[limit] = this.#limits[name]
       }
-    }
-  }
-
-  // Without native limits, the limits SQLite would check while preparing or binding a statement
-  #checkStatement (text, bindings) {
-    if (nativeLimits) {
-      return
-    }
-
-    const { maxStatementLength, maxBoundParameters, maxRowBytes } = this.#limits
-
-    if (maxStatementLength !== null && Buffer.byteLength(text) > maxStatementLength) {
-      throw tooBig()
-    }
-
-    if (maxBoundParameters !== null && bindings.length > maxBoundParameters) {
-      throw sqliteError('too many SQL variables', 1, 'SQL logic error')
-    }
-
-    if (maxRowBytes !== null && bindings.some(value => bindingSize(value) > maxRowBytes)) {
-      throw tooBig()
     }
   }
 
@@ -730,10 +678,6 @@ export class ObjectStorage {
     }
 
     bindings = bindings.map(toBinding)
-
-    for (let i = 0; i < statements.length; i++) {
-      this.#checkStatement(statements[i].text, i === statements.length - 1 ? bindings : [])
-    }
 
     if (statements.some(statement => !isReadOnly(statement))) {
       this.#ensureTransaction()

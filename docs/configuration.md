@@ -54,9 +54,9 @@ Supported object properties:
     - **`maxRowBytes`**: Bytes of a row, string or BLOB in SQL. Default: 2 MiB.
     - **`maxStatementLength`**: Bytes of an SQL statement. Default: 100 KiB.
     - **`maxBoundParameters`**: Bound parameters of an SQL statement. Default: `100`.
-    - **`maxColumns`**: Columns of an SQL table, index, view or result. Requires Node.js 24.15. Default: `100`.
-    - **`maxFunctionArguments`**: Arguments of an SQL function. Requires Node.js 24.15. Default: `32`.
-    - **`maxLikePatternLength`**: Bytes of an SQL `LIKE` or `GLOB` pattern. Requires Node.js 24.15. Default: `50`.
+    - **`maxColumns`**: Columns of an SQL table, index, view or result. Default: `100`.
+    - **`maxFunctionArguments`**: Arguments of an SQL function. Default: `32`.
+    - **`maxLikePatternLength`**: Bytes of an SQL `LIKE` or `GLOB` pattern. Default: `50`.
     - **`maxQueuedEvents`**: Events waiting at the input gate of an object, after which new events fail as overloaded. Default: `1000`.
     - **`maxQueueTime`**: Milliseconds after which an object whose oldest waiting event has waited longer rejects new events as overloaded. Default: `30000`.
   - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.

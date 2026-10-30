@@ -1098,15 +1098,15 @@ export interface PlatformaticLavoratoreConfig {
              */
             maxBoundParameters?: number | null;
             /**
-             * Columns of an SQL table, index, view or result. Requires Node.js 24.15. Default: 100.
+             * Columns of an SQL table, index, view or result. Default: 100.
              */
             maxColumns?: number | null;
             /**
-             * Arguments of an SQL function. Requires Node.js 24.15. Default: 32.
+             * Arguments of an SQL function. Default: 32.
              */
             maxFunctionArguments?: number | null;
             /**
-             * Bytes of an SQL LIKE or GLOB pattern. Requires Node.js 24.15. Default: 50.
+             * Bytes of an SQL LIKE or GLOB pattern. Default: 50.
              */
             maxLikePatternLength?: number | null;
             /**

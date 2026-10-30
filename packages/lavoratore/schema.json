@@ -3524,7 +3524,7 @@
                       "minimum": 1
                     },
                     "maxColumns": {
-                      "description": "Columns of an SQL table, index, view or result. Requires Node.js 24.15. Default: 100.",
+                      "description": "Columns of an SQL table, index, view or result. Default: 100.",
                       "type": [
                         "integer",
                         "null"
@@ -3532,7 +3532,7 @@
                       "minimum": 1
                     },
                     "maxFunctionArguments": {
-                      "description": "Arguments of an SQL function. Requires Node.js 24.15. Default: 32.",
+                      "description": "Arguments of an SQL function. Default: 32.",
                       "type": [
                         "integer",
                         "null"
@@ -3540,7 +3540,7 @@
                       "minimum": 1
                     },
                     "maxLikePatternLength": {
-                      "description": "Bytes of an SQL LIKE or GLOB pattern. Requires Node.js 24.15. Default: 50.",
+                      "description": "Bytes of an SQL LIKE or GLOB pattern. Default: 50.",
                       "type": [
                         "integer",
                         "null"
