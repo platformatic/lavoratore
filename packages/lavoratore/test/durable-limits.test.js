@@ -11,27 +11,42 @@ import { nativeLimits, ObjectStorage } from '../lib/durable/storage.js'
 const nativeOnly = nativeLimits ? false : 'Requires Node.js 24.15'
 const sqliteError = message => ({ code: 'ERR_SQLITE_ERROR', message })
 
+// Databases are closed before their folder is removed, which Windows requires
 async function createFolder (t) {
   const dir = await mkdtemp(join(tmpdir(), 'lavoratore-limits-'))
-  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10 }))
-  return dir
+  const closers = []
+
+  t.after(async () => {
+    for (const close of closers.reverse()) {
+      try {
+        await close()
+      } catch {}
+    }
+
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 })
+  })
+
+  return { dir, onClose: close => closers.push(close) }
 }
 
 async function createStorage (t, limits) {
-  const dir = await createFolder(t)
+  const { dir, onClose } = await createFolder(t)
   const fatal = []
 
-  const open = () =>
-    new ObjectStorage({ path: join(dir, 'object.sqlite'), token: 1, objectKey: 'app/ns/id', limits, hooks: { onFatal: err => fatal.push(err) } })
+  const open = () => {
+    const storage = new ObjectStorage({
+      path: join(dir, 'object.sqlite'),
+      token: 1,
+      objectKey: 'app/ns/id',
+      limits,
+      hooks: { onFatal: err => fatal.push(err) }
+    })
 
-  const storage = open()
-  t.after(() => {
-    try {
-      storage.close()
-    } catch {}
-  })
+    onClose(() => storage.close())
+    return storage
+  }
 
-  return { storage, fatal, open }
+  return { storage: open(), fatal, open }
 }
 
 test('SQL statements fail with the errors of SQLite past the limits of Cloudflare', async t => {
@@ -102,7 +117,6 @@ test('objects cannot grow past their storage limit, and can still be read and de
 
   // The next activation reads what was committed and frees space
   const reopened = open()
-  t.after(() => reopened.close())
 
   const committed = written - (written % 5)
   strictEqual(reopened.kv.get('kept'), 1)
@@ -148,7 +162,7 @@ class Blocked {
 }
 
 async function createInstance (t, limits) {
-  const dir = await createFolder(t)
+  const { dir, onClose } = await createFolder(t)
   const resets = []
 
   const instance = new Instance({
@@ -171,7 +185,7 @@ async function createInstance (t, limits) {
   instance.ready = instance.start(join(dir, 'object.sqlite'), 1)
   await instance.ready
 
-  t.after(() => instance.close(() => {}))
+  onClose(() => instance.close(() => {}))
   return { instance, resets }
 }
 
