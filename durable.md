@@ -556,7 +556,7 @@ CREATE TABLE plt_ltx_chunks (
 
 ### 9.7 Limits
 
-Proposed for phase 3, enabled by default. Applications tested on Cloudflare must not start failing only in production after deploying to Lavoratore, and the reverse matters as much: an object that grows past what Cloudflare allows should fail in development too. The defaults are the limits of SQLite-backed Durable Objects:
+Phase 3 (#8), enabled by default. Applications tested on Cloudflare must not start failing only in production after deploying to Lavoratore, and the reverse matters as much: an object that grows past what Cloudflare allows should fail in development too. The defaults are the limits of SQLite-backed Durable Objects:
 
 | Limit | Default | Enforcement | Error |
 | --- | --- | --- | --- |
@@ -574,7 +574,7 @@ Proposed for phase 3, enabled by default. Applications tested on Cloudflare must
 - `node:sqlite` exposes SQLite's run-time limits as `DatabaseSync.limits` from Node.js 24.15, so most limits are SQLite's own, with SQLite's messages, exactly as on Cloudflare. On older versions (Node.js 22), Lavoratore enforces the limits it can check before running a statement (storage, value and bound value sizes, statement length, number of bound parameters) and logs once that the others are not enforced.
 - Overload errors have `overloaded: true` and are never retried by the router, following Cloudflare's guidance that retrying adds load to an overloaded object. The two queue limits are Lavoratore's choice: Cloudflare does not publish its thresholds, only the soft limit of 1,000 requests per second per object.
 - `limits: false` disables all of them, and each one can be changed or set to `null` individually, for example to run objects larger than 10 GB.
-- CPU time per event (30 s on Cloudflare) is not enforced: a worker thread cannot be preempted without terminating it and every other object on it. Lavoratore reports CPU time per event as a histogram instead, so outliers are visible.
+- CPU time per event (30 s on Cloudflare) is not enforced: a worker thread cannot be preempted without terminating it and every other object on it. Lavoratore will report CPU time per event as a histogram instead, so outliers are visible; this is not implemented yet.
 - Limits per account (total storage) and on outgoing connections are not applicable.
 
 ## 10. Lifecycle
@@ -714,7 +714,7 @@ Still needed. Phase 4 works without it, but uploads a full copy of the database 
 | **0. Prerequisites** (done) | Messaging affinity and worker-set notifications in `@platformatic/runtime` | Released in Watt 3.75.0 |
 | **1. Single node** (done) | Namespaces, IDs, stubs (`fetch` and RPC), `DurableObject`/`ctx`, SQLite storage (SQL plus both key-value APIs), write coalescing, gates, `blockConcurrencyWhile`, local leases and fencing, idle eviction, graceful shutdown, alarms with the local index, migrations, cross-application namespaces, metrics | Conformance tests: uniqueness under concurrency across `workers: 4`, survival across worker restarts, alarm retries, transaction rollback, gate ordering, objects moving when workers are added or removed |
 | **2. Multiple pods** (done) | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
-| **3. Pod member and limits** (in progress, #7) | lavoratore-caposquadra, the pod's coordinator members with summed load and the alarm scheduler ([§7.4](#74-pod-member-lavoratore-caposquadra)), per-object limits on by default ([§9.7](#97-limits)), removal of the round-robin workaround now that platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per application per pod with the load of all its workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
+| **3. Pod member and limits** (in progress, #7, #8) | lavoratore-caposquadra, the pod's coordinator members with summed load and the alarm scheduler ([§7.4](#74-pod-member-lavoratore-caposquadra)), per-object limits on by default ([§9.7](#97-limits)), removal of the round-robin workaround now that platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per application per pod with the load of all its workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
 | **4. Replicated storage** (in progress, #6) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
 | **5. WebSockets** | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
