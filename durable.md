@@ -571,7 +571,7 @@ Phase 3 (#8), enabled by default. Applications tested on Cloudflare must not sta
 | `maxQueuedEvents` | 1,000 | Events waiting at the input gate of an instance | `Durable Object is overloaded. Too many requests queued.` |
 | `maxQueueTime` | 30 s | Age of the oldest waiting event | `Durable Object is overloaded. Requests queued for too long.` |
 
-- `node:sqlite` exposes SQLite's run-time limits as `DatabaseSync.limits` from Node.js 24.15, so most limits are SQLite's own, with SQLite's messages, exactly as on Cloudflare. On older versions (Node.js 22), Lavoratore enforces the limits it can check before running a statement (storage, value and bound value sizes, statement length, number of bound parameters) and logs once that the others are not enforced.
+- `node:sqlite` exposes SQLite's run-time limits as `DatabaseSync.limits` from Node.js 24.15, so most limits are SQLite's own, with SQLite's messages, exactly as on Cloudflare. Lavoratore requires Node.js 24.15 or later for this reason.
 - Overload errors have `overloaded: true` and are never retried by the router, following Cloudflare's guidance that retrying adds load to an overloaded object. The two queue limits are Lavoratore's choice: Cloudflare does not publish its thresholds, only the soft limit of 1,000 requests per second per object.
 - `limits: false` disables all of them, and each one can be changed or set to `null` individually, for example to run objects larger than 10 GB.
 - CPU time per event (30 s on Cloudflare) is not enforced: a worker thread cannot be preempted without terminating it and every other object on it. Lavoratore will report CPU time per event as a histogram instead, so outliers are visible; this is not implemented yet.
