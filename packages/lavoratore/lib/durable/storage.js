@@ -2,6 +2,7 @@ import { mkdirSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { deserialize, serialize } from 'node:v8'
+import { defaultLimits } from './config.js'
 import { ownershipLost } from './errors.js'
 import {
   containsTrigger,
@@ -13,10 +14,48 @@ import {
   validateStatement
 } from './sql.js'
 
-// Same limits as SQLite-backed Durable Objects
+// Same limit as SQLite-backed Durable Objects. The other limits are configurable, see defaultLimits.
 const maxKeySize = 2048
-const maxValueSize = 2 * 1024 * 1024
 const maxCachedStatements = 100
+
+// node:sqlite exposes the run-time limits of SQLite from Node.js 24.15. Before, the limits which can be checked before
+// running a statement are enforced by Lavoratore, with the same errors.
+export const nativeLimits = (() => {
+  // limits is an own property of each connection
+  const db = new DatabaseSync(':memory:')
+  const supported = typeof db.limits === 'object'
+  db.close()
+  return supported
+})()
+export const nativeOnlyLimits = ['maxColumns', 'maxFunctionArguments', 'maxLikePatternLength']
+
+const sqliteLimits = {
+  maxRowBytes: 'length',
+  maxStatementLength: 'sqlLength',
+  maxBoundParameters: 'variableNumber',
+  maxColumns: 'column',
+  maxFunctionArguments: 'functionArg',
+  maxLikePatternLength: 'likePatternLength'
+}
+
+// The errors of node:sqlite
+function sqliteError (message, errcode, errstr = message) {
+  const error = new Error(message)
+  error.code = 'ERR_SQLITE_ERROR'
+  error.errcode = errcode
+  error.errstr = errstr
+  return error
+}
+
+const tooBig = () => sqliteError('string or blob too big', 18)
+
+function bindingSize (value) {
+  if (typeof value === 'string') {
+    return Buffer.byteLength(value)
+  }
+
+  return value instanceof Uint8Array ? value.byteLength : 0
+}
 
 const noop = () => {}
 
@@ -30,11 +69,11 @@ function validateKey (key) {
   }
 }
 
-function serializeValue (value) {
+function serializeValue (key, value, maxValueBytes) {
   const serialized = serialize(value)
 
-  if (serialized.length > maxValueSize) {
-    throw new RangeError(`Values cannot be larger than ${maxValueSize} bytes.`)
+  if (maxValueBytes !== null && Buffer.byteLength(key) + serialized.length > maxValueBytes) {
+    throw new RangeError(`Values cannot be larger than ${maxValueBytes} bytes, including their key.`)
   }
 
   return serialized
@@ -60,6 +99,7 @@ export class ObjectStorage {
   #token
   #objectKey
   #sqlEnabled
+  #limits
   #hooks
   #statements
   #open
@@ -75,13 +115,14 @@ export class ObjectStorage {
   // and hasAlarmHandler.
   //
   // With replicated storage, the WAL is checkpointed only by checkpoint(), once its content was replicated.
-  constructor ({ path, token, objectKey, sql = true, replicated = false, hooks = {} }) {
+  constructor ({ path, token, objectKey, sql = true, replicated = false, limits = defaultLimits, hooks = {} }) {
     mkdirSync(dirname(path), { recursive: true })
 
     this.#path = path
     this.#token = token
     this.#objectKey = objectKey
     this.#sqlEnabled = sql
+    this.#limits = limits
     this.#hooks = {
       lock: noop,
       unlock: noop,
@@ -110,6 +151,7 @@ export class ObjectStorage {
         this.#db.exec('PRAGMA wal_autocheckpoint = 0')
       }
 
+      this.#applyLimits()
       this.#initialize()
     } catch (err) {
       this.#db.close()
@@ -199,17 +241,7 @@ export class ObjectStorage {
   deleteAll () {
     return this.#gated(() => {
       this.#ensureTransaction()
-      this.#exec('PRAGMA defer_foreign_keys = ON')
-
-      const objects = this.#prepare(
-        "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name NOT LIKE '\\_plt\\_%' ESCAPE '\\'"
-      ).all()
-
-      for (const { type, name } of objects) {
-        this.#exec(`DROP ${type === 'view' ? 'VIEW' : 'TABLE'} IF EXISTS "${name.replaceAll('"', '""')}"`)
-      }
-
-      this.#prepare('DELETE FROM _cf_KV').run()
+      this.#guard(() => this.#deleteAll())
     })
   }
 
@@ -229,7 +261,9 @@ export class ObjectStorage {
       }
 
       this.#ensureTransaction()
-      this.#prepare("INSERT INTO _plt_meta (key, value) VALUES ('alarm', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(time)
+      this.#guard(() =>
+        this.#prepare("INSERT INTO _plt_meta (key, value) VALUES ('alarm', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(time)
+      )
       this.#alarmDirty = true
     })
   }
@@ -237,7 +271,7 @@ export class ObjectStorage {
   deleteAlarm () {
     return this.#gated(() => {
       this.#ensureTransaction()
-      this.#prepare("DELETE FROM _plt_meta WHERE key = 'alarm'").run()
+      this.#guard(() => this.#prepare("DELETE FROM _plt_meta WHERE key = 'alarm'").run())
       this.#alarmDirty = true
     })
   }
@@ -400,6 +434,61 @@ export class ObjectStorage {
     }
   }
 
+  // The limits apply to the connection, so they are set every time the database is opened
+  #applyLimits () {
+    const { maxStorageBytes } = this.#limits
+
+    if (maxStorageBytes !== null) {
+      const { page_size: size } = this.#prepare('PRAGMA page_size').get()
+      this.#exec(`PRAGMA max_page_count = ${Math.max(Math.floor(maxStorageBytes / size), 1)}`)
+    }
+
+    if (nativeLimits) {
+      for (const [name, limit] of Object.entries(sqliteLimits)) {
+        if (this.#limits[name] !== null) {
+          this.#db.limits[limit] = this.#limits[name]
+        }
+      }
+    }
+  }
+
+  // Without native limits, the limits SQLite would check while preparing or binding a statement
+  #checkStatement (text, bindings) {
+    if (nativeLimits) {
+      return
+    }
+
+    const { maxStatementLength, maxBoundParameters, maxRowBytes } = this.#limits
+
+    if (maxStatementLength !== null && Buffer.byteLength(text) > maxStatementLength) {
+      throw tooBig()
+    }
+
+    if (maxBoundParameters !== null && bindings.length > maxBoundParameters) {
+      throw sqliteError('too many SQL variables', 1, 'SQL logic error')
+    }
+
+    if (maxRowBytes !== null && bindings.some(value => bindingSize(value) > maxRowBytes)) {
+      throw tooBig()
+    }
+  }
+
+  // SQLite rolls back the whole transaction on some errors, i.e. when the database is full, so the writes coalesced
+  // with the failed one are lost too: the instance is reset, as when a commit fails
+  #guard (fn) {
+    try {
+      return fn()
+    } catch (err) {
+      if (this.#open && !this.#db.isTransaction) {
+        this.#open = false
+        this.#hooks.unlock()
+        this.#fail(err)
+      }
+
+      throw err
+    }
+  }
+
   #initialize () {
     this.#exec('BEGIN IMMEDIATE')
 
@@ -539,6 +628,20 @@ export class ObjectStorage {
     }
   }
 
+  #deleteAll () {
+    this.#exec('PRAGMA defer_foreign_keys = ON')
+
+    const objects = this.#prepare(
+      "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name NOT LIKE '\\_plt\\_%' ESCAPE '\\'"
+    ).all()
+
+    for (const { type, name } of objects) {
+      this.#exec(`DROP ${type === 'view' ? 'VIEW' : 'TABLE'} IF EXISTS "${name.replaceAll('"', '""')}"`)
+    }
+
+    this.#prepare('DELETE FROM _cf_KV').run()
+  }
+
   #getValue (key) {
     this.#checkFailure()
     validateKey(key)
@@ -548,19 +651,21 @@ export class ObjectStorage {
 
   #putValue (key, value) {
     validateKey(key)
-    const serialized = serializeValue(value)
+    const serialized = serializeValue(key, value, this.#limits.maxValueBytes)
 
     this.#ensureTransaction()
-    this.#prepare('INSERT INTO _cf_KV (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(
-      key,
-      serialized
+    this.#guard(() =>
+      this.#prepare('INSERT INTO _cf_KV (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(
+        key,
+        serialized
+      )
     )
   }
 
   #deleteValue (key) {
     validateKey(key)
     this.#ensureTransaction()
-    return this.#prepare('DELETE FROM _cf_KV WHERE key = ?').run(key).changes > 0
+    return this.#guard(() => this.#prepare('DELETE FROM _cf_KV WHERE key = ?').run(key).changes > 0)
   }
 
   #listValues ({ start, startAfter, end, prefix, reverse, limit } = {}) {
@@ -624,12 +729,20 @@ export class ObjectStorage {
       return new SqlStorageCursor([], [], 0)
     }
 
+    bindings = bindings.map(toBinding)
+
+    for (let i = 0; i < statements.length; i++) {
+      this.#checkStatement(statements[i].text, i === statements.length - 1 ? bindings : [])
+    }
+
     if (statements.some(statement => !isReadOnly(statement))) {
       this.#ensureTransaction()
     }
 
-    bindings = bindings.map(toBinding)
+    return this.#guard(() => this.#runSql(query, statements, bindings))
+  }
 
+  #runSql (query, statements, bindings) {
     if (statements.length > 1 && containsTrigger(statements)) {
       if (bindings.length > 0) {
         throw new TypeError('Bindings are not supported in SQL scripts which create triggers.')

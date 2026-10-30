@@ -1,6 +1,7 @@
 import { ensureLoggableError } from '@platformatic/foundation'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { aborted, kOwnershipLost } from './errors.js'
+import { defaultLimits } from './config.js'
+import { aborted, kOwnershipLost, overloaded } from './errors.js'
 import { ObjectStorage } from './storage.js'
 
 // The Durable Object instance running the current code, used by the output gate
@@ -125,6 +126,8 @@ export class Instance {
   #replicated
   #replicating
   #gate
+  #waiting
+  #limits
   #storage
   #object
   #inflight
@@ -142,7 +145,22 @@ export class Instance {
   alarmRunning = false
 
   // replicate uploads the writes committed so far, or is null with local storage
-  constructor ({ record, objectKey, id, Class, env, exports, idleTimeout, logger, onIdle, onReset, onAlarmChange, renewLease, replicate = null }) {
+  constructor ({
+    record,
+    objectKey,
+    id,
+    Class,
+    env,
+    exports,
+    idleTimeout,
+    logger,
+    onIdle,
+    onReset,
+    onAlarmChange,
+    renewLease,
+    replicate = null,
+    limits = defaultLimits
+  }) {
     this.#record = record
     this.#objectKey = objectKey
     this.#id = id
@@ -160,6 +178,8 @@ export class Instance {
     this.#replicated = 0
     this.#replicating = null
     this.#gate = new InputGate()
+    this.#waiting = new Set()
+    this.#limits = limits
     this.#inflight = 0
     this.#idleWaiters = []
     this.#waitUntil = new Set()
@@ -210,6 +230,7 @@ export class Instance {
       objectKey: this.#objectKey,
       sql: this.#record.sql,
       replicated: this.#replicate !== null,
+      limits: this.#limits,
       hooks: {
         lock: () => this.#gate.lock(),
         unlock: () => this.#gate.unlock(),
@@ -264,10 +285,16 @@ export class Instance {
     clearTimeout(this.#idleTimer)
 
     try {
-      await this.ready
+      const waiting = this.#enqueue()
 
-      while (this.#gate.locked) {
-        await this.#gate.wait()
+      try {
+        await this.ready
+
+        while (this.#gate.locked) {
+          await this.#gate.wait()
+        }
+      } finally {
+        this.#waiting.delete(waiting)
       }
 
       this.#checkFailure()
@@ -306,6 +333,27 @@ export class Instance {
       this.#inflight--
       this.#checkIdle()
     }
+  }
+
+  // Events wait for the activation and for the input gate. New events are rejected once too many are waiting, or once
+  // the oldest one has waited too long.
+  #enqueue () {
+    const { maxQueuedEvents, maxQueueTime } = this.#limits
+
+    if (maxQueuedEvents !== null && this.#waiting.size >= maxQueuedEvents) {
+      throw overloaded('Too many requests queued.')
+    }
+
+    // Sets keep the insertion order, so the first entry is the oldest
+    const oldest = this.#waiting.values().next().value
+
+    if (maxQueueTime !== null && oldest && Date.now() - oldest.since > maxQueueTime) {
+      throw overloaded('Requests queued for too long.')
+    }
+
+    const waiting = { since: Date.now() }
+    this.#waiting.add(waiting)
+    return waiting
   }
 
   call (method, args) {

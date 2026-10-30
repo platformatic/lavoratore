@@ -16,6 +16,7 @@ import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
+import { nativeLimits, nativeOnlyLimits } from './storage.js'
 import { ValkeyRegistry } from './valkey.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
@@ -164,8 +165,18 @@ export class DurableObjectHost {
       }
     }
 
-    const { placement, leaseTtl } = this.#config
+    const { placement, leaseTtl, limits } = this.#config
     const deleted = []
+
+    // Logged once for the application, by its first worker
+    const unenforced = nativeOnlyLimits.filter(name => limits[name] !== null)
+
+    if (!nativeLimits && unenforced.length > 0 && (getWorkerId({ throwOnMissing: false }) ?? 0) === 0) {
+      this.#logger.warn(
+        { limits: unenforced },
+        'Some limits of Durable Objects are not enforced, since they require Node.js 24.15 or later.'
+      )
+    }
 
     if (this.#config.replication) {
       this.#replication = new Replication(this.#config.replication)
@@ -402,6 +413,7 @@ export class DurableObjectHost {
       env: this.#env,
       exports: this.#exports,
       idleTimeout: this.#config.idleTimeout,
+      limits: this.#config.limits,
       logger: this.#logger,
       onIdle: instance => this.#evict(instance, instance.draining ? 'rebalance' : 'idle'),
       onReset: (instance, reason, err) => {
