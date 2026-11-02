@@ -3451,6 +3451,10 @@
                   ],
                   "default": "least-loaded"
                 },
+                "caposquadra": {
+                  "description": "The ID of the application running @platformatic/lavoratore-caposquadra, which refreshes the record of the Watt instance and delivers the alarms for all its Lavoratore applications. When the Watt instance has no such application, every thread does it. Defaults to \"lavoratore-caposquadra\".",
+                  "type": "string"
+                },
                 "ttl": {
                   "description": "Seconds after which a Watt instance which stopped refreshing its record is considered dead.",
                   "type": "integer",

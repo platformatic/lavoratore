@@ -39,7 +39,26 @@ export class LocalRegistry {
     mkdirSync(dirname(path), { recursive: true })
 
     this.#db = new DatabaseSync(path)
-    this.#db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 10000;')
+    this.#db.exec('PRAGMA busy_timeout = 10000;')
+
+    // Switching to WAL fails right away, without waiting for the busy timeout, while another connection is opening the
+    // database, which happens when several applications of the process start together
+    const deadline = Date.now() + 10000
+
+    while (true) {
+      try {
+        this.#db.exec('PRAGMA journal_mode = WAL;')
+        break
+      } catch (err) {
+        if (!/locked|busy/i.test(err.message) || Date.now() > deadline) {
+          throw err
+        }
+
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+      }
+    }
+
+    this.#db.exec('PRAGMA synchronous = FULL;')
     this.#transaction(() => this.#db.exec(schema))
     this.#statements = new Map()
   }

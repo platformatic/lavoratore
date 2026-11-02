@@ -182,7 +182,7 @@ importers:
         specifier: ^3.75.0
         version: 3.75.0(supports-color@7.2.0)
       '@platformatic/coordinator':
-        specifier: ^0.5.1
+        specifier: ^0.5.2
         version: 0.5.2(fastify@5.12.7)(supports-color@7.2.0)
       '@platformatic/foundation':
         specifier: ^3.75.0
@@ -233,6 +233,34 @@ importers:
       typescript:
         specifier: ~6.0.3
         version: 6.0.3
+      undici:
+        specifier: ^7.27.2
+        version: 7.30.1
+
+  packages/lavoratore-caposquadra:
+    dependencies:
+      '@platformatic/basic':
+        specifier: ^3.75.0
+        version: 3.75.0(supports-color@7.2.0)
+      '@platformatic/foundation':
+        specifier: ^3.75.0
+        version: 3.75.0(supports-color@7.2.0)
+      '@platformatic/globals':
+        specifier: ^3.75.0
+        version: 3.75.0
+      '@platformatic/lavoratore':
+        specifier: workspace:*
+        version: link:../lavoratore
+    devDependencies:
+      '@platformatic/runtime':
+        specifier: ^3.75.0
+        version: 3.75.0(supports-color@7.2.0)
+      cleaner-spec-reporter:
+        specifier: ^2.0.0
+        version: 2.0.1
+      iovalkey:
+        specifier: ^0.4.0
+        version: 0.4.0(supports-color@7.2.0)
       undici:
         specifier: ^7.27.2
         version: 7.30.1

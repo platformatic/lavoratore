@@ -40,7 +40,7 @@
   "dependencies": {
     "@iarna/toml": "^2.2.5",
     "@platformatic/basic": "^3.75.0",
-    "@platformatic/coordinator": "^0.5.1",
+    "@platformatic/coordinator": "^0.5.2",
     "@platformatic/foundation": "^3.75.0",
     "@platformatic/generators": "^3.75.0",
     "@platformatic/globals": "^3.75.0",

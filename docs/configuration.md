@@ -45,6 +45,7 @@ Supported object properties:
   - **`placement.address`**: The URL other Watt instances use to reach this one, i.e. `ws://objects-0.objects:3043`. HTTP URLs are accepted. Default: the hostname and `placement.listen.port`.
   - **`placement.listen`**: The `host` and `port` of the internal listener for the traffic between Watt instances, which every worker of the application binds. It must not be exposed publicly. Default: `{ "host": "0.0.0.0", "port": 3043 }`.
   - **`placement.strategy`**: How the Watt instance hosting a new object is chosen: `least-loaded`, `round-robin` or `random`. Default: `least-loaded`.
+  - **`placement.caposquadra`**: The ID of the application running `@platformatic/lavoratore-caposquadra` (see [lavoratore-caposquadra](durable-objects.md#lavoratore-caposquadra)). When set, the application must exist. Default: `lavoratore-caposquadra`, used when the Watt instance has it.
   - **`placement.ttl`**: Seconds after which a Watt instance which stopped refreshing its record is considered dead. Default: `30`.
   - **`placement.orphanPolicy`**: What happens to the objects of a dead Watt instance. `wait` makes them unavailable until it comes back. `reassign` moves them to another instance, **with empty storage**. `restore` moves them to another instance, which restores them from the replica. Default: `restore` with `storage.replica`, `wait` otherwise.
   - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.

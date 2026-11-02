@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto'
 import { hostname } from 'node:os'
 import { resolve } from 'node:path'
+import { defaultCaposquadra } from './caposquadra.js'
 import { createApplicationKey, defaultSecret, namespaceKeyId } from './ids.js'
 
 export const defaultStoragePath = '.lavoratore/durable-objects'
@@ -20,8 +21,9 @@ function resolveReplication (storage = {}) {
   return { url: storage.replica, application: storage.replication ?? 'lavoratore-replication' }
 }
 
-// Placement of objects across the members (Watt instances) of an application, see ClusterNode
-function resolvePlacement (placement = {}, replicated) {
+// Placement of objects across the members (Watt instances) of an application, see ClusterNode. The member is run by
+// lavoratore-caposquadra when the Watt instance has it, and by the threads of the application otherwise.
+function resolvePlacement (placement = {}, replicated, applications) {
   const type = placement.type ?? 'local'
 
   if (type === 'local') {
@@ -52,8 +54,25 @@ function resolvePlacement (placement = {}, replicated) {
     listen,
     strategy: placement.strategy ?? 'least-loaded',
     ttl: placement.ttl ?? 30,
-    orphanPolicy: placement.orphanPolicy ?? (replicated ? 'restore' : 'wait')
+    orphanPolicy: placement.orphanPolicy ?? (replicated ? 'restore' : 'wait'),
+    caposquadra: resolveCaposquadra(placement.caposquadra, applications)
   }
+}
+
+// Returns the ID of the lavoratore-caposquadra application, or null when the Watt instance does not have it. An ID set
+// explicitly must exist. When the list of applications is not known, the default is assumed to be missing.
+export function resolveCaposquadra (id, applications) {
+  const target = id ?? defaultCaposquadra
+
+  if (applications?.includes(target)) {
+    return target
+  }
+
+  if (id !== undefined) {
+    throw new Error(`The Durable Objects placement uses the application "${id}" as lavoratore-caposquadra, but the Watt instance has no such application.`)
+  }
+
+  return null
 }
 
 // Replays the migrations and returns the classes hosted by the application, plus the classes deleted by each tag
@@ -113,7 +132,7 @@ export function resolveMigrations (application, migrations = []) {
 }
 
 // Merges the Wrangler configuration with the application configuration, which takes precedence
-export function resolveDurableObjectsConfig ({ application, root, wrangler, options = {} }) {
+export function resolveDurableObjectsConfig ({ application, applications, root, wrangler, options = {} }) {
   const bindings = {}
 
   for (const { name, class_name: className, script_name: scriptName } of wrangler.durable_objects?.bindings ?? []) {
@@ -163,7 +182,7 @@ export function resolveDurableObjectsConfig ({ application, root, wrangler, opti
     idleTimeout: options.idleTimeout ?? 70000,
     leaseTtl: options.placement?.leaseTtl ?? 10000,
     replication,
-    placement: resolvePlacement(options.placement, replication !== null),
+    placement: resolvePlacement(options.placement, replication !== null, applications),
     // The key used to derive and validate the IDs of the namespaces hosted by an application
     getApplicationKey (target) {
       let key = keys.get(target)

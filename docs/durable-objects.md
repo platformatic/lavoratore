@@ -106,6 +106,33 @@ With the `coordinator` placement, the Watt instances running the application (th
 
 Every worker of the application listens on `placement.listen` with `SO_REUSEPORT`, which requires Linux. The listener must not be exposed outside the cluster. Set `durableObjects.secret`, since the default one is derived from the application ID.
 
+### lavoratore-caposquadra
+
+Each member keeps a record in Valkey, with its address and its load, which expires unless it is refreshed. Add `@platformatic/lavoratore-caposquadra` to the Watt instance to refresh the records and deliver the alarms of all its Lavoratore applications from one thread. It needs the `management` grant, since it reads the workers and the metrics of the Watt instance:
+
+```json
+{
+  "applications": [
+    { "id": "objects", "path": "./objects", "workers": 4 },
+    { "id": "lavoratore-caposquadra", "path": "./caposquadra", "management": true }
+  ]
+}
+```
+
+with `caposquadra/watt.json` set to:
+
+```json
+{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-caposquadra/0.1.0.json" }
+```
+
+- Lavoratore applications use it when the Watt instance has an application with the ID `lavoratore-caposquadra`, or the one set in `placement.caposquadra`. They declare it as a dependency, so it starts before them and stops after them.
+- Their workers join it when they start, with their `placement` options. It refreshes the record of each application every `placement.ttl / 3` seconds while at least one of its workers is running.
+- The load of the record is the number of active objects of all the workers of the application, read from the `lavoratore_do_active_instances` metric, so `least-loaded` places new objects on the member with the fewest. The metrics of the Watt instance must be enabled, which is the default.
+- It claims the due alarms of each application, and sends each one to the worker owning the object.
+- If it restarts, it asks the running Lavoratore applications for their options, so their records are kept.
+
+Without it, every thread of the application refreshes the record, with an estimate of the load of the member (its own active objects times the number of workers), and the worker with the lowest index delivers the alarms. A warning is logged at startup.
+
 ## Storage
 
 Each object has its own SQLite database in `<storage.path>/<application>/<namespace>/`, opened with `node:sqlite` in WAL mode with `synchronous=FULL`.
@@ -165,7 +192,7 @@ where `replication/watt.json` is:
 
 ## Alarms
 
-`ctx.storage.setAlarm()` schedules a call to the `alarm({ retryCount, isRetry })` handler of the object, even if the object is not active at that time. Alarms are indexed in the registry and delivered by the worker of the application with the lowest index.
+`ctx.storage.setAlarm()` schedules a call to the `alarm({ retryCount, isRetry })` handler of the object, even if the object is not active at that time. Alarms are indexed in the registry and delivered by the worker of the application with the lowest index, or by [lavoratore-caposquadra](#lavoratore-caposquadra) with the `coordinator` placement.
 
 If the handler throws, the alarm is retried with exponential backoff, starting at 2 seconds, up to 6 times. Delivery is at least once.
 

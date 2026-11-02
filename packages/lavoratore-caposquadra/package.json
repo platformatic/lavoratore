@@ -1,0 +1,44 @@
+{
+  "name": "@platformatic/lavoratore-caposquadra",
+  "version": "0.1.0",
+  "description": "Coordinator members and alarm schedulers of Platformatic Lavoratore Durable Objects",
+  "main": "index.js",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./*": "./*"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=cleaner-spec-reporter --test-concurrency=1 --test-timeout=300000 test/*.test.js",
+    "gen-schema": "node lib/schema.js > schema.json",
+    "build": "pnpm gen-schema",
+    "prepublishOnly": "pnpm build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/platformatic/lavoratore.git",
+    "directory": "packages/lavoratore-caposquadra"
+  },
+  "author": "Platformatic Inc. <oss@platformatic.dev> (https://platformatic.dev)",
+  "license": "Apache-2.0",
+  "bugs": {
+    "url": "https://github.com/platformatic/lavoratore/issues"
+  },
+  "homepage": "https://github.com/platformatic/lavoratore#readme",
+  "dependencies": {
+    "@platformatic/basic": "^3.75.0",
+    "@platformatic/foundation": "^3.75.0",
+    "@platformatic/globals": "^3.75.0",
+    "@platformatic/lavoratore": "workspace:*"
+  },
+  "devDependencies": {
+    "@platformatic/runtime": "^3.75.0",
+    "cleaner-spec-reporter": "^2.0.0",
+    "iovalkey": "^0.4.0",
+    "undici": "^7.27.2"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "private": true
+}

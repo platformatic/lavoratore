@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
+import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
 import { ClusterNode } from './cluster.js'
 import { kOwnershipLost, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
 import { isValidId, objectKey } from './ids.js'
@@ -198,11 +199,11 @@ export class DurableObjectHost {
         logger: this.#logger,
         metrics: this.#metrics,
         key: this.#config.getClusterKey(),
-        // Objects are spread evenly across the threads, so this estimates the load of the member
-        getLoad: () => this.#instances.size * Math.max(getMessaging().getWorkers(this.#application).length, 1)
+        // Objects are spread evenly across the threads, so this estimates the load of the member. lavoratore-caposquadra
+        // sums the active instances of all the threads instead.
+        getLoad: () => this.#instances.size * Math.max(getMessaging().getWorkers(this.#application).length, 1),
+        join: placement.caposquadra ? () => joinCaposquadra(this.#config) : null
       })
-
-      await this.#cluster.start()
     }
 
     wrapFetch()
@@ -211,11 +212,21 @@ export class DurableObjectHost {
     messaging.handle(kDurableObjectMessage, ({ port }) => this.accept(port))
     this.#unsubscribeWorkers = messaging.onWorkersChange(() => this.#rebalance())
 
+    // lavoratore-caposquadra asks for the options of the member when it restarts, and delivers the alarms it claims
+    if (placement.caposquadra) {
+      messaging.handle(kPlacementMessage, () => memberOptions(this.#config))
+      messaging.handle(kAlarmMessage, alarm => this.#deliverAlarm(alarm))
+    }
+
+    await this.#cluster?.start()
+
     // Expired leases are checked more often than they are renewed, so that instances stop before the lease expires
     const checkInterval = Math.max(Math.floor(leaseTtl / 10), 10)
     this.#renewTimer = setInterval(() => this.#renewLeases(), checkInterval).unref()
 
-    this.#scheduleAlarms(0)
+    if (!placement.caposquadra) {
+      this.#scheduleAlarms(0)
+    }
   }
 
   accept (port) {
@@ -735,6 +746,13 @@ export class DurableObjectHost {
     this.#alarmTimer = setTimeout(() => this.#deliverAlarms(), delay).unref()
   }
 
+  // Delivers a claimed alarm to the owner of the object, without waiting for the handler
+  #deliverAlarm ({ objectKey, namespace, id, time, retry }) {
+    this.#router.alarm(this.#application, namespace, id, time, retry).catch(err => {
+      this.#logger.error({ err: ensureLoggableError(err), objectKey }, 'Cannot deliver the alarm of a Durable Object.')
+    })
+  }
+
   async #deliverAlarms () {
     if (this.#closing) {
       return
@@ -748,9 +766,7 @@ export class DurableObjectHost {
         const claimTtl = Math.max(this.#config.leaseTtl * 3, 30000)
 
         for (const alarm of await this.#registry.claimDueAlarms(this.#application, claimTtl)) {
-          this.#router.alarm(this.#application, alarm.namespace, alarm.id, alarm.time, alarm.retry).catch(err => {
-            this.#logger.error({ err: ensureLoggableError(err), objectKey: alarm.objectKey }, 'Cannot deliver the alarm of a Durable Object.')
-          })
+          this.#deliverAlarm(alarm)
         }
 
         const next = await this.#registry.nextAlarmTime(this.#application)

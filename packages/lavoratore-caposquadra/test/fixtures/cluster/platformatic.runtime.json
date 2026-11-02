@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/runtime/3.0.0.json",
+  "entrypoint": "front",
+  "applications": [
+    { "id": "front", "path": "./services/front" },
+    { "id": "objects", "path": "./services/objects", "workers": 2 },
+    { "id": "others", "path": "./services/objects", "workers": 2 },
+    { "id": "lavoratore-caposquadra", "path": "./services/caposquadra", "management": true }
+  ],
+  "restartOnError": false
+}

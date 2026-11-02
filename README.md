@@ -16,7 +16,11 @@ See the [overview](docs/overview.md) and the [configuration reference](docs/conf
 
 ## Development
 
-The repository is a pnpm workspace. The capability lives in [`packages/lavoratore`](packages/lavoratore).
+The repository is a pnpm workspace:
+
+- [`packages/lavoratore`](packages/lavoratore): the capability.
+- [`packages/lavoratore-replication`](packages/lavoratore-replication): the replication of Durable Objects.
+- [`packages/lavoratore-caposquadra`](packages/lavoratore-caposquadra): the coordinator members and alarm schedulers of a Watt instance.
 
 ```bash
 pnpm install

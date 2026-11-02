@@ -1059,6 +1059,10 @@ export interface PlatformaticLavoratoreConfig {
          */
         strategy?: "least-loaded" | "round-robin" | "random";
         /**
+         * The ID of the application running @platformatic/lavoratore-caposquadra, which refreshes the record of the Watt instance and delivers the alarms for all its Lavoratore applications. When the Watt instance has no such application, every thread does it. Defaults to "lavoratore-caposquadra".
+         */
+        caposquadra?: string;
+        /**
          * Seconds after which a Watt instance which stopped refreshing its record is considered dead.
          */
         ttl?: number;
