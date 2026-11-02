@@ -16,11 +16,15 @@ See the [overview](docs/overview.md) and the [configuration reference](docs/conf
 
 ## Development
 
+The repository is a pnpm workspace. The capability lives in [`packages/lavoratore`](packages/lavoratore).
+
 ```bash
-npm install
-npm test
-npm run lint
+pnpm install
+pnpm test
+pnpm lint
 ```
+
+The multi-instance tests run when `PLT_TESTS_VALKEY_URL` points to a Valkey server, on Linux.
 
 ## License
 
