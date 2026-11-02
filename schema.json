@@ -280,6 +280,16 @@
           "type": "integer",
           "description": "The maximum length of the queue of pending connections"
         },
+        "keepAliveTimeout": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The number of milliseconds of inactivity a server needs to wait for additional incoming data, after it has finished writing the last response, before a socket will be destroyed. When running behind a load balancer, set it higher than the load balancer idle timeout."
+        },
+        "headersTimeout": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The number of milliseconds to wait to receive the complete HTTP headers from the client. It should be greater than keepAliveTimeout."
+        },
         "https": {
           "type": "object",
           "properties": {
@@ -1332,6 +1342,16 @@
             "backlog": {
               "type": "integer",
               "description": "The maximum length of the queue of pending connections"
+            },
+            "keepAliveTimeout": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The number of milliseconds of inactivity a server needs to wait for additional incoming data, after it has finished writing the last response, before a socket will be destroyed. When running behind a load balancer, set it higher than the load balancer idle timeout."
+            },
+            "headersTimeout": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The number of milliseconds to wait to receive the complete HTTP headers from the client. It should be greater than keepAliveTimeout."
             },
             "http2": {
               "type": "boolean"
@@ -3259,6 +3279,134 @@
           "items": {
             "type": "string"
           }
+        },
+        "durableObjects": {
+          "description": "Durable Objects bindings, hosted classes and storage.",
+          "type": "object",
+          "properties": {
+            "bindings": {
+              "description": "Durable Object namespace bindings, mapping the binding name to a class name, or to an object with the class name and the ID of the application hosting it. Merged with the \"durable_objects.bindings\" property of the Wrangler configuration file.",
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "className": {
+                        "type": "string"
+                      },
+                      "application": {
+                        "description": "The ID of the application which exports the class. Defaults to the current application.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "className"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "migrations": {
+              "description": "The migrations which create, rename and delete the classes hosted by this application. Overrides the \"migrations\" property of the Wrangler configuration file.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "tag": {
+                    "type": "string"
+                  },
+                  "new_sqlite_classes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "new_classes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "renamed_classes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "from": {
+                          "type": "string"
+                        },
+                        "to": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "from",
+                        "to"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "deleted_classes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "tag"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "storage": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "The folder where the objects databases are stored, relative to the application root.",
+                  "type": "string",
+                  "default": ".lavoratore/durable-objects"
+                }
+              },
+              "additionalProperties": false
+            },
+            "placement": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "How objects are placed. Only \"local\", which places them on the threads of the current process, is supported.",
+                  "type": "string",
+                  "enum": [
+                    "local"
+                  ],
+                  "default": "local"
+                },
+                "leaseTtl": {
+                  "description": "Milliseconds after which the lease of an object expires if its owner does not renew it.",
+                  "type": "integer",
+                  "minimum": 100,
+                  "default": 10000
+                }
+              },
+              "additionalProperties": false
+            },
+            "idleTimeout": {
+              "description": "Milliseconds of inactivity after which an object is evicted from memory.",
+              "type": "integer",
+              "minimum": 0,
+              "default": 70000
+            },
+            "secret": {
+              "description": "The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID and can be forged.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
         }
       },
       "default": {},

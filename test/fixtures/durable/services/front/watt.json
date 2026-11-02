@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "services": { "OBJECTS": "objects" },
+    "durableObjects": {
+      "bindings": {
+        "COUNTER": { "className": "Counter", "application": "objects" },
+        "ROOM": { "className": "Chat", "application": "objects" }
+      }
+    }
+  }
+}
