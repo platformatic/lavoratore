@@ -186,7 +186,7 @@ importers:
         version: 0.5.2(fastify@5.12.7)(supports-color@7.2.0)
       '@platformatic/foundation':
         specifier: ^3.75.0
-        version: 3.75.0(supports-color@7.2.0)
+        version: 3.75.1(supports-color@7.2.0)
       '@platformatic/generators':
         specifier: ^3.75.0
         version: 3.75.0(supports-color@7.2.0)
@@ -244,7 +244,7 @@ importers:
         version: 3.75.1(supports-color@7.2.0)
       '@platformatic/foundation':
         specifier: ^3.75.0
-        version: 3.75.0(supports-color@7.2.0)
+        version: 3.75.1(supports-color@7.2.0)
       '@platformatic/globals':
         specifier: ^3.75.0
         version: 3.75.0
@@ -272,7 +272,7 @@ importers:
         version: 3.75.1(supports-color@7.2.0)
       '@platformatic/foundation':
         specifier: ^3.75.0
-        version: 3.75.0(supports-color@7.2.0)
+        version: 3.75.1(supports-color@7.2.0)
       '@platformatic/globals':
         specifier: ^3.75.0
         version: 3.75.0
