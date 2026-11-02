@@ -141,6 +141,13 @@ test('leases are exclusive and fenced', async t => {
   registry.acquireLease('other', 'a', 1000)
   deepStrictEqual(registry.renewLeases('a', 1000), new Set(['object', 'other']))
   deepStrictEqual(registry.renewLeases('b', 1000), new Set())
+
+  // The fencing token can be moved past a token found in a database, by the owner only
+  strictEqual(registry.raiseFence('object', 'b', 10), null)
+  strictEqual(registry.raiseFence('object', 'a', 10), 10)
+  strictEqual(registry.raiseFence('object', 'a', 5), 11)
+  registry.releaseLease('object', 'a')
+  deepStrictEqual(registry.acquireLease('object', 'b', 1000), { token: 12 })
 })
 
 test('alarms are claimed once and retried', async t => {

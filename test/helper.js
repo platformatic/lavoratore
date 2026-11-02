@@ -7,7 +7,7 @@ const packageRoot = resolve(import.meta.dirname, '..')
 export const fixturesDir = resolve(import.meta.dirname, 'fixtures')
 
 // Fixtures load the capability by name, so it must be resolvable from node_modules
-async function linkPackage () {
+export async function linkPackage () {
   const destination = resolve(packageRoot, 'node_modules/@platformatic/lavoratore')
 
   if (existsSync(destination)) {
