@@ -189,7 +189,7 @@ importers:
         version: 3.75.0(supports-color@7.2.0)
       '@platformatic/generators':
         specifier: ^3.75.0
-        version: 3.75.0(supports-color@7.2.0)
+        version: 3.75.1(supports-color@7.2.0)
       '@platformatic/globals':
         specifier: ^3.75.0
         version: 3.75.0
@@ -860,6 +860,10 @@ packages:
 
   '@platformatic/generators@3.75.0':
     resolution: {integrity: sha512-vTX8rLxCARjYWks3GLLcE1LPFUpLAsapGwXM81gJJWMwaoVOmJdJh2UHpcrQVSU3lIPnSOhHWd6u6gLav0kxbQ==}
+    engines: {node: '>=22.19.0'}
+
+  '@platformatic/generators@3.75.1':
+    resolution: {integrity: sha512-8KGSyrxCBpl1djSLhhIiB9UIKSJsK87BWYyt7C42xcUeUJGpqN7lBFVAkbKf2Kgc63noiouFubPhx+QqjPpWSQ==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/globals@3.75.0':
@@ -2941,6 +2945,18 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
+  '@platformatic/generators@3.75.1(supports-color@7.2.0)':
+    dependencies:
+      '@fastify/error': 4.2.1
+      '@platformatic/foundation': 3.75.1(supports-color@7.2.0)
+      change-case-all: 2.1.0
+      execa: 9.6.1
+      fastify: 5.12.7
+      pino: 9.14.0
+      undici: 7.30.1
+    transitivePeerDependencies:
+      - supports-color
+
   '@platformatic/globals@3.75.0':
     dependencies:
       '@opentelemetry/api': 1.10.0
@@ -3585,7 +3601,7 @@ snapshots:
       fast-json-stringify: 7.2.0
       find-my-way: 9.10.0
       light-my-request: 6.8.0
-      pino: 10.4.0
+      pino: 9.14.0
       process-warning: 5.1.1
       rfdc: 1.4.1
       secure-json-parse: 4.1.1
