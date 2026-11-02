@@ -48,6 +48,17 @@ Supported object properties:
   - **`placement.caposquadra`**: The ID of the application running `@platformatic/lavoratore-caposquadra` (see [lavoratore-caposquadra](durable-objects.md#lavoratore-caposquadra)). When set, the application must exist. Default: `lavoratore-caposquadra`, used when the Watt instance has it.
   - **`placement.ttl`**: Seconds after which a Watt instance which stopped refreshing its record is considered dead. Default: `30`.
   - **`placement.orphanPolicy`**: What happens to the objects of a dead Watt instance. `wait` makes them unavailable until it comes back. `reassign` moves them to another instance, **with empty storage**. `restore` moves them to another instance, which restores them from the replica. Default: `restore` with `storage.replica`, `wait` otherwise.
+  - **`limits`**: The limits of each object, which are those of SQLite-backed Durable Objects on Cloudflare by default (see [limits](durable-objects.md#limits)). `false` disables them all, and `null` disables one.
+    - **`maxStorageBytes`**: Bytes of storage of an object. Default: 10 GiB.
+    - **`maxValueBytes`**: Bytes of a key plus its value in the key-value API. Default: 2 MiB.
+    - **`maxRowBytes`**: Bytes of a row, string or BLOB in SQL. Default: 2 MiB.
+    - **`maxStatementLength`**: Bytes of an SQL statement. Default: 100 KiB.
+    - **`maxBoundParameters`**: Bound parameters of an SQL statement. Default: `100`.
+    - **`maxColumns`**: Columns of an SQL table, index, view or result. Default: `100`.
+    - **`maxFunctionArguments`**: Arguments of an SQL function. Default: `32`.
+    - **`maxLikePatternLength`**: Bytes of an SQL `LIKE` or `GLOB` pattern. Default: `50`.
+    - **`maxQueuedEvents`**: Events waiting at the input gate of an object, after which new events fail as overloaded. Default: `1000`.
+    - **`maxQueueTime`**: Milliseconds after which an object whose oldest waiting event has waited longer rejects new events as overloaded. Default: `30000`.
   - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.
   - **`secret`**: The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID, so they can be forged by anyone who knows it. Applications sharing namespaces must use the same secret. With the `coordinator` placement, it also authenticates the connections between Watt instances.
 

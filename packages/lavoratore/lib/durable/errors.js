@@ -6,6 +6,7 @@ export const kOwnershipLost = 'PLT_LAVORATORE_DO_OWNERSHIP_LOST'
 export const kUnavailable = 'PLT_LAVORATORE_DO_UNAVAILABLE'
 export const kAborted = 'PLT_LAVORATORE_DO_ABORTED'
 export const kMisrouted = 'PLT_LAVORATORE_DO_MISROUTED'
+export const kOverloaded = 'PLT_LAVORATORE_DO_OVERLOADED'
 
 function createError (code, message, notStarted) {
   const error = new Error(message)
@@ -30,6 +31,13 @@ export function unavailable (message, notStarted = false) {
 export function misrouted (objectKey, owner) {
   const error = createError(kMisrouted, `This member is not the owner of the Durable Object "${objectKey}".`, true)
   error.owner = owner ?? null
+  return error
+}
+
+// As on Cloudflare, overloaded errors are never retried, since retrying adds load to the object
+export function overloaded (reason) {
+  const error = createError(kOverloaded, `Durable Object is overloaded. ${reason}`, false)
+  error.overloaded = true
   return error
 }
 

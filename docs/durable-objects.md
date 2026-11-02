@@ -144,6 +144,39 @@ Each object has its own SQLite database in `<storage.path>/<application>/<namesp
 
 The storage folder must be on a persistent volume in production, unless the objects are replicated.
 
+## Limits
+
+Objects have the limits of SQLite-backed Durable Objects on Cloudflare, so an application which works in Lavoratore works on Cloudflare too, and the other way around. Most of them are SQLite's own, and fail with SQLite's errors:
+
+| Limit | Default | Error |
+| --- | --- | --- |
+| `maxStorageBytes` | 10 GiB | `database or disk is full`. Reads and deletes keep working. |
+| `maxValueBytes`, a key plus its value in the key-value API | 2 MiB | `RangeError` |
+| `maxRowBytes`, a row, string or BLOB in SQL | 2 MiB | `string or blob too big` |
+| `maxStatementLength` | 100 KiB | `string or blob too big` |
+| `maxBoundParameters` | 100 | `too many SQL variables` |
+| `maxColumns` | 100 | `too many columns on <table>` |
+| `maxFunctionArguments` | 32 | `too many arguments on function <name>` |
+| `maxLikePatternLength` | 50 bytes | `LIKE or GLOB pattern too complex` |
+| `maxQueuedEvents`, events waiting at the input gate | 1,000 | `Durable Object is overloaded. Too many requests queued.` |
+| `maxQueueTime`, the wait of the oldest event at the input gate | 30 s | `Durable Object is overloaded. Requests queued for too long.` |
+
+- When a write fills the database, SQLite discards the writes committed together with it, so the instance is reset.
+- Overload errors have `overloaded: true` and the code `PLT_LAVORATORE_DO_OVERLOADED`, and are never retried, since retrying adds load to the object. Cloudflare does not publish its queue limits, so these two are Lavoratore's.
+- Set `durableObjects.limits` to `false` to disable all of them, or set one to `null` to disable it, for example to store more than 10 GiB:
+
+```json
+{
+  "lavoratore": {
+    "durableObjects": {
+      "limits": { "maxStorageBytes": null, "maxQueuedEvents": 5000 }
+    }
+  }
+}
+```
+
+CPU time per event, 30 seconds on Cloudflare, is not limited: a worker thread cannot stop an event without stopping every other object it runs.
+
 ## Replication
 
 With `storage.replica`, every object is replicated to Postgres with [sqlite-js-stream](https://github.com/platformatic/sqlite-js-stream), and the storage folder only caches the databases, so it can be an `emptyDir`:

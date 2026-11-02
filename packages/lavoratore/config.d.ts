@@ -1072,6 +1072,53 @@ export interface PlatformaticLavoratoreConfig {
         orphanPolicy?: "wait" | "reassign" | "restore";
       };
       /**
+       * The limits of each object, which are those of SQLite-backed Durable Objects on Cloudflare by default. false disables them all, and null disables one.
+       */
+      limits?:
+        | false
+        | {
+            /**
+             * Bytes of storage of an object. Writes fail with "database or disk is full" once it is full. Default: 10 GiB.
+             */
+            maxStorageBytes?: number | null;
+            /**
+             * Bytes of a key plus its value in the key-value API. Default: 2 MiB.
+             */
+            maxValueBytes?: number | null;
+            /**
+             * Bytes of a row, string or BLOB in SQL. Default: 2 MiB.
+             */
+            maxRowBytes?: number | null;
+            /**
+             * Bytes of an SQL statement. Default: 100 KiB.
+             */
+            maxStatementLength?: number | null;
+            /**
+             * Bound parameters of an SQL statement. Default: 100.
+             */
+            maxBoundParameters?: number | null;
+            /**
+             * Columns of an SQL table, index, view or result. Default: 100.
+             */
+            maxColumns?: number | null;
+            /**
+             * Arguments of an SQL function. Default: 32.
+             */
+            maxFunctionArguments?: number | null;
+            /**
+             * Bytes of an SQL LIKE or GLOB pattern. Default: 50.
+             */
+            maxLikePatternLength?: number | null;
+            /**
+             * Events waiting at the input gate of an object. Further events fail as overloaded. Default: 1000.
+             */
+            maxQueuedEvents?: number | null;
+            /**
+             * Milliseconds after which an object whose oldest waiting event has waited longer rejects new events as overloaded. Default: 30000.
+             */
+            maxQueueTime?: number | null;
+          };
+      /**
        * Milliseconds of inactivity after which an object is evicted from memory.
        */
       idleTimeout?: number;

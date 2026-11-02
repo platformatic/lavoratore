@@ -6,6 +6,30 @@ import { createApplicationKey, defaultSecret, namespaceKeyId } from './ids.js'
 
 export const defaultStoragePath = '.lavoratore/durable-objects'
 
+// The limits of SQLite-backed Durable Objects on Cloudflare, so that objects fail in the same way. The queue limits are
+// not published by Cloudflare.
+export const defaultLimits = {
+  maxStorageBytes: 10 * 1024 ** 3,
+  maxValueBytes: 2 * 1024 * 1024,
+  maxRowBytes: 2 * 1024 * 1024,
+  maxStatementLength: 100 * 1024,
+  maxBoundParameters: 100,
+  maxColumns: 100,
+  maxFunctionArguments: 32,
+  maxLikePatternLength: 50,
+  maxQueuedEvents: 1000,
+  maxQueueTime: 30000
+}
+
+// false disables all the limits, and null disables one
+export function resolveLimits (limits = {}) {
+  if (limits === false) {
+    return Object.fromEntries(Object.keys(defaultLimits).map(name => [name, null]))
+  }
+
+  return { ...defaultLimits, ...limits }
+}
+
 // Replication of the objects databases, see Replication
 function resolveReplication (storage = {}) {
   if (!storage.replica) {
@@ -180,6 +204,7 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
     steps,
     storagePath: resolve(root, options.storage?.path ?? defaultStoragePath),
     idleTimeout: options.idleTimeout ?? 70000,
+    limits: resolveLimits(options.limits),
     leaseTtl: options.placement?.leaseTtl ?? 10000,
     replication,
     placement: resolvePlacement(options.placement, replication !== null, applications),
