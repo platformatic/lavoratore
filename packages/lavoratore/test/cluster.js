@@ -1,0 +1,131 @@
+import { fork } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { strictEqual } from 'node:assert'
+import { request } from 'undici'
+import { fixturesDir, linkPackage } from './helper.js'
+
+export const valkeyUrl = process.env.PLT_TESTS_VALKEY_URL
+
+export async function getFreePort () {
+  const server = createServer().listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address()
+  server.close()
+  return port
+}
+
+export async function call (member, path) {
+  const { statusCode, body } = await request(member.url + path, { signal: AbortSignal.timeout(30000) })
+  return { statusCode, payload: await body.json() }
+}
+
+export async function getJSON (member, path) {
+  const { statusCode, payload } = await call(member, path)
+  strictEqual(statusCode, 200, JSON.stringify(payload))
+  return payload
+}
+
+export async function waitFor (fn, timeout = 20000) {
+  const deadline = Date.now() + timeout
+
+  while (true) {
+    const result = await fn()
+
+    if (result || Date.now() > deadline) {
+      return result
+    }
+
+    await sleep(100)
+  }
+}
+
+export async function createCluster (t, fixture = 'durable-cluster') {
+  await linkPackage()
+
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const members = new Set()
+  const folders = []
+
+  t.after(async () => {
+    if (process.env.PLT_TESTS_LOGS) {
+      for (const member of members) {
+        await writeFile(join(process.env.PLT_TESTS_LOGS, `${member.memberId}.log`), member.logs.map(({ line }) => line).join('\n'))
+      }
+    }
+
+    await Promise.all(Array.from(members, member => member.close()))
+    await Promise.all(folders.map(folder => rm(folder, { recursive: true, force: true, maxRetries: 10 })))
+  })
+
+  // Restarting a member with the same options keeps its identity, address and storage
+  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl } = {}) {
+    port ??= await getFreePort()
+
+    if (!storage) {
+      storage = await mkdtemp(join(tmpdir(), 'lavoratore-cluster-'))
+      folders.push(storage)
+    }
+
+    const child = fork(join(fixturesDir, fixture, 'start.js'), {
+      env: {
+        ...process.env,
+        PLT_TESTS_VALKEY_URL: redis,
+        PLT_TESTS_KEY_PREFIX: keyPrefix,
+        PLT_TESTS_MEMBER_ID: memberId,
+        PLT_TESTS_DO_PORT: String(port),
+        PLT_TESTS_DO_STORAGE: storage
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc']
+    })
+
+    const member = { memberId, port, storage, redis, child, logs: [], url: null }
+    const record = data => {
+      for (const line of data.toString().split('\n')) {
+        if (line.trim()) {
+          member.logs.push({ time: Date.now(), line })
+        }
+      }
+    }
+
+    child.stdout.on('data', record)
+    child.stderr.on('data', record)
+
+    const exited = once(child, 'exit')
+
+    member.kill = async () => {
+      child.kill('SIGKILL')
+      await exited
+      members.delete(member)
+    }
+
+    member.close = async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.send('close')
+        await Promise.race([exited, sleep(10000)])
+        child.kill('SIGKILL')
+      }
+
+      members.delete(member)
+    }
+
+    members.add(member)
+
+    const [message] = await Promise.race([
+      once(child, 'message'),
+      exited.then(() => {
+        throw new Error(`The member exited during startup:\n${member.logs.map(({ line }) => line).join('\n')}`)
+      })
+    ])
+
+    member.url = message.url
+    return member
+  }
+
+  return { start }
+}

@@ -1,0 +1,72 @@
+import { BaseCapability } from '@platformatic/basic'
+import { ensureLoggableError } from '@platformatic/foundation'
+import { getMessaging } from '@platformatic/globals'
+import { Replicator } from './replicator.js'
+import { version } from './schema.js'
+
+// Errors cross threads through messaging, which keeps their message and code
+function serializable (err) {
+  const error = new Error(err.message)
+
+  if (err.code) {
+    error.code = err.code
+  }
+
+  if (err.generation !== undefined) {
+    error.generation = err.generation.toString()
+  }
+
+  return error
+}
+
+// A Watt application which replicates the databases of the Durable Objects of all the Lavoratore applications of the
+// Watt instance, off their threads. It has no HTTP server: hosts call it through messaging.
+export class ReplicationCapability extends BaseCapability {
+  #replicator
+
+  constructor (root, config, context) {
+    super('lavoratore-replication', version, root, config, context)
+  }
+
+  async start () {
+    if (this.#replicator) {
+      return
+    }
+
+    await super._start({ listen: false })
+
+    const { snapshotTxids, snapshotInterval } = this.config.replication
+    const replicator = new Replicator({ snapshotTxids, snapshotInterval, logger: this.logger })
+
+    const handle = fn => async message => {
+      try {
+        return await fn(message)
+      } catch (err) {
+        this.logger.debug({ err: ensureLoggableError(err), path: message?.path }, 'A replication operation failed.')
+        throw serializable(err)
+      }
+    }
+
+    getMessaging().handle({
+      activate: handle(message => replicator.activate(message)),
+      sync: handle(message => replicator.sync(message)),
+      release: handle(message => replicator.release(message))
+    })
+
+    this.#replicator = replicator
+  }
+
+  async stop () {
+    await super.stop()
+    await this.#replicator?.close()
+    this.#replicator = null
+  }
+
+  async inject () {
+    throw new Error('The replication application has no HTTP server.')
+  }
+
+  getMeta () {
+    return {}
+  }
+}

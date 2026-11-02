@@ -134,7 +134,7 @@ export class ClusterNode {
     let owner
 
     try {
-      owner = await this.#registry.resolve(objectKey, this.#placement.orphanPolicy === 'reassign')
+      owner = await this.#registry.resolve(objectKey, this.#placement.orphanPolicy !== 'wait')
     } catch (err) {
       throw unavailable(`Cannot resolve the owner of the Durable Object "${objectKey}": ${err.message}`, true)
     }
@@ -144,7 +144,12 @@ export class ClusterNode {
       return null
     }
 
-    if (owner.reassigned) {
+    if (owner.reassigned && this.#placement.orphanPolicy === 'restore') {
+      this.#logger.info(
+        { objectKey, previous: owner.previous, member: owner.memberId },
+        'A Durable Object was reassigned because its member is not alive. Its new member restores it from the replica.'
+      )
+    } else if (owner.reassigned) {
       this.#logger.warn(
         { objectKey, previous: owner.previous, member: owner.memberId },
         'A Durable Object was reassigned because its member is not alive. Its data stored on the previous member is not available.'

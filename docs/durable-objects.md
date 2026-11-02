@@ -101,7 +101,7 @@ With the `coordinator` placement, the Watt instances running the application (th
 - The first call to an object assigns it to a member, chosen with `placement.strategy`. The assignment is stored in Valkey by [`@platformatic/coordinator`](https://github.com/platformatic/coordinator), and claimed atomically, so racing first calls from different members agree on the same owner.
 - Calls are always delivered to a thread of the hosting application on the calling member. When another member owns the object, that thread forwards the call over a [Cap'n Web](https://github.com/cloudflare/capnweb) session on WebSocket, authenticated with a token derived from `durableObjects.secret`. The owner member then routes it to its owner thread as described above.
 - Leases and fencing tokens are stored in Valkey. An owner which cannot renew its leases stops writing, and evicts its objects, before the leases expire. Once the lease might have expired, for example because the event loop was blocked, writes are neither started nor committed and results are not returned: the instance is reset, the call fails with `PLT_LAVORATORE_DO_OWNERSHIP_LOST`, and the next call activates the object again.
-- The object databases stay on the volume of their member. When a member dies, its objects are unavailable until it comes back with the same `memberId` and volume. Set `placement.orphanPolicy` to `reassign` to move them to another member instead, with empty storage: only use it for objects whose data can be lost.
+- Without a replica, the object databases stay on the volume of their member. When a member dies, its objects are unavailable until it comes back with the same `memberId` and volume. Set `placement.orphanPolicy` to `reassign` to move them to another member instead, with empty storage: only use it for objects whose data can be lost. With a [replica](#replication), the objects of a dead member move to another member, which restores them.
 - Alarms are indexed in Valkey and delivered by every member, to the member owning each object.
 
 Every worker of the application listens on `placement.listen` with `SO_REUSEPORT`, which requires Linux. The listener must not be exposed outside the cluster. Set `durableObjects.secret`, since the default one is derived from the application ID.
@@ -115,12 +115,50 @@ Each object has its own SQLite database in `<storage.path>/<application>/<namesp
 - `transactionSync()` and `transaction()` roll back when their callback throws, or when `txn.rollback()` is called.
 - Writes made without an intervening `await` are committed together, in a single transaction.
 
-The storage folder must be on a persistent volume in production.
+The storage folder must be on a persistent volume in production, unless the objects are replicated.
+
+## Replication
+
+With `storage.replica`, every object is replicated to Postgres with [sqlite-js-stream](https://github.com/platformatic/sqlite-js-stream), and the storage folder only caches the databases, so it can be an `emptyDir`:
+
+```json
+{
+  "lavoratore": {
+    "durableObjects": {
+      "storage": { "path": "/tmp/durable-objects", "replica": "{DATABASE_URL}" }
+    }
+  }
+}
+```
+
+Replication runs in its own application, `@platformatic/lavoratore-replication`, which serves all the Lavoratore applications of the Watt instance from one thread. Add it to the runtime, with the ID `lavoratore-replication`, or the one set in `storage.replication`:
+
+```json
+{
+  "applications": [
+    { "id": "objects", "path": "./objects" },
+    { "id": "lavoratore-replication", "path": "./replication" }
+  ]
+}
+```
+
+where `replication/watt.json` is:
+
+```json
+{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.1.0.json" }
+```
+
+- The changes of each turn are uploaded before the output gate opens: results, `fetch()` requests and `ctx.storage.sync()` wait for them, so every acknowledged write is in Postgres. Turns committed while an upload is in progress are uploaded together by the next one.
+- When an object is activated, the database is restored from the replica unless the local copy is current.
+- The lease token of the owner is the generation of the replica. A new owner registers it before restoring the object, and Postgres rejects the uploads of a former owner afterwards: the former owner is reset, and nothing it did after losing the lease is acknowledged.
+- `placement.orphanPolicy` defaults to `restore`: the objects of a dead member move to another member, which restores them.
+- A snapshot of a database is taken every `replication.snapshotTxids` transactions (`1000` by default) or `replication.snapshotInterval` milliseconds (24 hours) in the configuration of the replication application, and the replica keeps the files needed to restore the latest one.
+- Tables are created on first use, in the schema and with the table prefix set by the `schema` and `tablePrefix` query parameters of the URL (`public` and `plt_ltx` by default).
 
 ## Execution model
 
 - **Input gates**: no other call is delivered to the object while a storage operation, a `blockConcurrencyWhile()` callback or a `transaction()` is in progress. Calls can still interleave at other `await` points, such as `fetch()`.
-- **Output gates**: results and `fetch()` requests made by the object are released only after the preceding writes are committed.
+- **Output gates**: results and `fetch()` requests made by the object are released only after the preceding writes are committed, and replicated when the objects are replicated.
 - An object is evicted after `idleTimeout` milliseconds with no calls in flight, no pending `ctx.waitUntil()` promises and no running alarm.
 - When `blockConcurrencyWhile()` throws, a write fails or `ctx.abort()` is called, the instance is reset: pending writes are discarded and the next call activates a new instance.
 - When the application stops, calls in flight are allowed to complete for up to `placement.leaseTtl` milliseconds.
@@ -182,10 +220,14 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_routing_total{result}` | counter (`local`, `remote`, `not_owner_retry`, `unavailable`) |
 | `lavoratore_do_lease_acquire_wait_seconds` | histogram |
 | `lavoratore_do_alarm_lag_seconds` | histogram |
+| `lavoratore_do_replication_seconds{namespace}` | histogram |
+| `lavoratore_do_restores_total{namespace}` | counter |
 
 ## Limitations
 
-- With the `coordinator` placement, the data of an object is stored only on the volume of its member. Losing the volume loses the data.
+- Without a replica, the data of an object is stored only on the volume of its member. Losing the volume loses the data.
+- Only Postgres replicas are supported. After a checkpoint of the WAL, which happens every 4 MiB of changes, the next upload is a full copy of the database.
+- `deleted_classes` migrations do not delete the replicas of the deleted classes.
 - The `coordinator` placement requires Linux.
 - WebSockets and the WebSocket Hibernation API are not supported.
 - Point in time recovery (`getBookmarkForTime()` and related methods) is not supported.

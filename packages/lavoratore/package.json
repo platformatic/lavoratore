@@ -53,6 +53,7 @@
   },
   "devDependencies": {
     "@platformatic/globals": "^3.75.0",
+    "@platformatic/lavoratore-replication": "workspace:*",
     "@platformatic/node": "^3.75.0",
     "@platformatic/runtime": "^3.75.0",
     "cleaner-spec-reporter": "^2.0.0",

@@ -2,3 +2,5 @@ packages:
   - 'packages/*'
 allowBuilds:
   protobufjs: false
+minimumReleaseAgeExclude:
+  - '@platformatic/*'

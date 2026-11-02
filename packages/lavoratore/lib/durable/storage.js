@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { deserialize, serialize } from 'node:v8'
@@ -56,6 +56,7 @@ function toTime (scheduledTime) {
 // Every transaction checks the fencing token first, so a former owner can never write after a new owner took over.
 export class ObjectStorage {
   #db
+  #path
   #token
   #objectKey
   #sqlEnabled
@@ -70,14 +71,27 @@ export class ObjectStorage {
   #kv
 
   // hooks: lock/unlock the input gate, checkWritable (throws when the lease may have expired), onFatal (the instance
-  // must be reset), onAlarmChange (called after a commit which changed the alarm) and hasAlarmHandler
-  constructor ({ path, token, objectKey, sql = true, hooks = {} }) {
+  // must be reset), onCommit (called after every commit), onAlarmChange (called after a commit which changed the alarm)
+  // and hasAlarmHandler.
+  //
+  // With replicated storage, the WAL is checkpointed only by checkpoint(), once its content was replicated.
+  constructor ({ path, token, objectKey, sql = true, replicated = false, hooks = {} }) {
     mkdirSync(dirname(path), { recursive: true })
 
+    this.#path = path
     this.#token = token
     this.#objectKey = objectKey
     this.#sqlEnabled = sql
-    this.#hooks = { lock: noop, unlock: noop, checkWritable: noop, onFatal: noop, onAlarmChange: noop, hasAlarmHandler: () => true, ...hooks }
+    this.#hooks = {
+      lock: noop,
+      unlock: noop,
+      checkWritable: noop,
+      onFatal: noop,
+      onCommit: noop,
+      onAlarmChange: noop,
+      hasAlarmHandler: () => true,
+      ...hooks
+    }
     this.#statements = new Map()
     this.#open = false
     this.#explicitDepth = 0
@@ -91,6 +105,11 @@ export class ObjectStorage {
       this.#db.exec(
         'PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1000;'
       )
+
+      if (replicated) {
+        this.#db.exec('PRAGMA wal_autocheckpoint = 0')
+      }
+
       this.#initialize()
     } catch (err) {
       this.#db.close()
@@ -316,6 +335,38 @@ export class ObjectStorage {
     }
   }
 
+  // Checkpoints the WAL into the database when it is larger than threshold bytes and no transaction is open. With
+  // replicated storage, this must only be called once everything in the WAL was replicated.
+  checkpoint (threshold) {
+    if (this.#open || this.#explicitDepth > 0 || this.#failure) {
+      return false
+    }
+
+    let size
+
+    try {
+      size = statSync(`${this.#path}-wal`).size
+    } catch {
+      return false
+    }
+
+    if (size <= threshold) {
+      return false
+    }
+
+    // The checkpoint does not wait for readers, i.e. a snapshot in progress: if it is busy, it is retried after the
+    // next replication
+    this.#exec('PRAGMA busy_timeout = 0')
+
+    try {
+      this.#exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    } finally {
+      this.#exec('PRAGMA busy_timeout = 1000')
+    }
+
+    return true
+  }
+
   // Discards the implicit transaction and rejects any further operation, used when the instance is reset
   abort (err) {
     if (this.#open) {
@@ -442,6 +493,10 @@ export class ObjectStorage {
       this.#fail(err)
     } finally {
       this.#hooks.unlock()
+    }
+
+    if (!this.#failure) {
+      this.#hooks.onCommit()
     }
 
     if (!this.#failure && this.#alarmDirty) {

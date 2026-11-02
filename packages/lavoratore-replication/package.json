@@ -1,0 +1,43 @@
+{
+  "name": "@platformatic/lavoratore-replication",
+  "version": "0.1.0",
+  "description": "Replication of Platformatic Lavoratore Durable Objects",
+  "main": "index.js",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./*": "./*"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=cleaner-spec-reporter --test-concurrency=1 --test-timeout=300000 test/*.test.js",
+    "gen-schema": "node lib/schema.js > schema.json",
+    "build": "pnpm gen-schema",
+    "prepublishOnly": "pnpm build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/platformatic/lavoratore.git",
+    "directory": "packages/lavoratore-replication"
+  },
+  "author": "Platformatic Inc. <oss@platformatic.dev> (https://platformatic.dev)",
+  "license": "Apache-2.0",
+  "bugs": {
+    "url": "https://github.com/platformatic/lavoratore/issues"
+  },
+  "homepage": "https://github.com/platformatic/lavoratore#readme",
+  "dependencies": {
+    "@platformatic/basic": "^3.75.0",
+    "@platformatic/foundation": "^3.75.0",
+    "@platformatic/globals": "^3.75.0",
+    "@platformatic/sqlite-js-stream": "^0.2.1",
+    "@platformatic/sqlite-js-stream-pg": "^0.2.1",
+    "postgres": "^3.4.9"
+  },
+  "devDependencies": {
+    "cleaner-spec-reporter": "^2.0.0"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "private": true
+}

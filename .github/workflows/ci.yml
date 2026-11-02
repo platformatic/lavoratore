@@ -29,6 +29,12 @@ jobs:
       - name: Start Valkey
         if: runner.os == 'Linux'
         run: docker run -d --name valkey -p 6379:6379 valkey/valkey:8 && echo "PLT_TESTS_VALKEY_URL=redis://127.0.0.1:6379" >> "$GITHUB_ENV"
+      - name: Start Postgres
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name postgres -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16
+          until docker exec postgres pg_isready -U postgres; do sleep 1; done
+          echo "PLT_TESTS_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm test

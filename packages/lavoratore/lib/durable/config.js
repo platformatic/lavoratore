@@ -5,12 +5,31 @@ import { createApplicationKey, defaultSecret, namespaceKeyId } from './ids.js'
 
 export const defaultStoragePath = '.lavoratore/durable-objects'
 
+// Replication of the objects databases, see Replication
+function resolveReplication (storage = {}) {
+  if (!storage.replica) {
+    return null
+  }
+
+  const { protocol } = new URL(storage.replica)
+
+  if (protocol !== 'postgres:' && protocol !== 'postgresql:') {
+    throw new Error(`The Durable Objects replica must be a Postgres URL, got "${protocol}//…".`)
+  }
+
+  return { url: storage.replica, application: storage.replication ?? 'lavoratore-replication' }
+}
+
 // Placement of objects across the members (Watt instances) of an application, see ClusterNode
-function resolvePlacement (placement = {}) {
+function resolvePlacement (placement = {}, replicated) {
   const type = placement.type ?? 'local'
 
   if (type === 'local') {
     return { type }
+  }
+
+  if (placement.orphanPolicy === 'restore' && !replicated) {
+    throw new Error('The "restore" orphan policy of Durable Objects requires the "storage.replica" option.')
   }
 
   if (!placement.redis) {
@@ -33,7 +52,7 @@ function resolvePlacement (placement = {}) {
     listen,
     strategy: placement.strategy ?? 'least-loaded',
     ttl: placement.ttl ?? 30,
-    orphanPolicy: placement.orphanPolicy ?? 'wait'
+    orphanPolicy: placement.orphanPolicy ?? (replicated ? 'restore' : 'wait')
   }
 }
 
@@ -132,6 +151,7 @@ export function resolveDurableObjectsConfig ({ application, root, wrangler, opti
 
   const secret = options.secret
   const keys = new Map()
+  const replication = resolveReplication(options.storage)
 
   return {
     application,
@@ -142,7 +162,8 @@ export function resolveDurableObjectsConfig ({ application, root, wrangler, opti
     storagePath: resolve(root, options.storage?.path ?? defaultStoragePath),
     idleTimeout: options.idleTimeout ?? 70000,
     leaseTtl: options.placement?.leaseTtl ?? 10000,
-    placement: resolvePlacement(options.placement),
+    replication,
+    placement: resolvePlacement(options.placement, replication !== null),
     // The key used to derive and validate the IDs of the namespaces hosted by an application
     getApplicationKey (target) {
       let key = keys.get(target)

@@ -50,6 +50,18 @@ export class LavoratoreCapability extends BaseCapability {
 
   constructor (root, config, context) {
     super('lavoratore', version, root, config, context)
+
+    // The replication application starts before this one and stops after it, so that the last writes are replicated
+    const storage = config.lavoratore?.durableObjects?.storage
+
+    if (storage?.replica) {
+      const replication = storage.replication ?? 'lavoratore-replication'
+
+      if (!this.dependencies.includes(replication)) {
+        this.dependencies = [...this.dependencies, replication]
+      }
+    }
+
     this.#crons = []
     this.#handler = this.#handle.bind(this)
   }
