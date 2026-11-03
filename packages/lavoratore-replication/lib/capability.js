@@ -1,6 +1,7 @@
 import { BaseCapability } from '@platformatic/basic'
 import { ensureLoggableError } from '@platformatic/foundation'
-import { getMessaging } from '@platformatic/globals'
+import { getMessaging, getPrometheus } from '@platformatic/globals'
+import { createMetrics } from './metrics.js'
 import { Replicator } from './replicator.js'
 import { version } from './schema.js'
 
@@ -36,7 +37,12 @@ export class ReplicationCapability extends BaseCapability {
     await super._start({ listen: false })
 
     const { snapshotTxids, snapshotInterval } = this.config.replication
-    const replicator = new Replicator({ snapshotTxids, snapshotInterval, logger: this.logger })
+    const replicator = new Replicator({
+      snapshotTxids,
+      snapshotInterval,
+      logger: this.logger,
+      metrics: createMetrics(getPrometheus({ throwOnMissing: false }))
+    })
 
     const handle = fn => async message => {
       try {
@@ -50,10 +56,12 @@ export class ReplicationCapability extends BaseCapability {
     getMessaging().handle({
       activate: handle(message => replicator.activate(message)),
       sync: handle(message => replicator.sync(message)),
-      release: handle(message => replicator.release(message))
+      release: handle(message => replicator.release(message)),
+      deleteNamespace: handle(message => replicator.deleteNamespace(message))
     })
 
     this.#replicator = replicator
+    await this._collectMetrics()
   }
 
   async stop () {

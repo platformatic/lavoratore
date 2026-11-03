@@ -227,6 +227,9 @@ importers:
       json-schema-to-typescript:
         specifier: ^16.0.0
         version: 16.0.0
+      postgres:
+        specifier: ^3.4.9
+        version: 3.4.9
       tstyche:
         specifier: ^7.0.0
         version: 7.2.5(typescript@6.0.3)
@@ -289,6 +292,9 @@ importers:
       cleaner-spec-reporter:
         specifier: ^2.0.0
         version: 2.0.1
+      prom-client:
+        specifier: ^15.1.3
+        version: 15.1.3
 
 packages:
 

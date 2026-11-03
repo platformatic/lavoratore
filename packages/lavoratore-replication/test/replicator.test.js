@@ -1,4 +1,4 @@
-import { deepStrictEqual, rejects, strictEqual } from 'node:assert'
+import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import postgres from 'postgres'
-import { Replicator } from '../index.js'
+import client from 'prom-client'
+import { createMetrics, Replicator } from '../index.js'
 
 const url = process.env.PLT_TESTS_POSTGRES_URL
 const skip = url ? false : 'PLT_TESTS_POSTGRES_URL is not set'
@@ -36,7 +37,18 @@ async function setup (t, options) {
     return { path, db }
   }
 
-  return { replicator, open, prefix: `test/${randomUUID()}` }
+  return { replicator, open, folder, prefix: `test/${randomUUID()}` }
+}
+
+function connect (t) {
+  const sql = postgres(url, { onnotice () {} })
+  t.after(() => sql.end({ timeout: 1 }))
+  return sql
+}
+
+async function snapshots (sql, prefix) {
+  const files = await sql`SELECT min_txid, max_txid FROM plt_ltx_files WHERE prefix = ${prefix} AND level = 9 ORDER BY max_txid`
+  return files.map(file => [file.min_txid, file.max_txid])
 }
 
 function count (db) {
@@ -143,4 +155,140 @@ test('databases are snapshotted', { skip }, async t => {
   const second = { path: join(first.path, '..', 'second.sqlite') }
   deepStrictEqual(await replicator.activate({ path: second.path, url, prefix, token: 2 }), { restored: true, txid: '6' })
   strictEqual(count(open('second').db), 6)
+})
+
+test('databases which changed are snapshotted once more when they are released', { skip }, async t => {
+  const { replicator, open, prefix } = await setup(t)
+  const sql = connect(t)
+
+  const first = open('first')
+  await replicator.activate({ path: first.path, url, prefix, token: 1 })
+  first.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+  first.db.exec('INSERT INTO t VALUES (1)')
+  await replicator.sync({ path: first.path })
+  first.db.exec('INSERT INTO t VALUES (2)')
+  first.db.close()
+
+  // The release returns once the last changes are uploaded; the snapshot follows
+  await replicator.release({ path: first.path })
+  await replicator.close()
+  deepStrictEqual(await snapshots(sql, prefix), [['1', '2']])
+
+  // With no changes since the last snapshot, nothing is snapshotted again
+  const again = new Replicator({})
+  t.after(() => again.close())
+  deepStrictEqual(await again.activate({ path: first.path, url, prefix, token: 2 }), { restored: false, txid: '2' })
+  await again.release({ path: first.path })
+  await again.close()
+  deepStrictEqual(await snapshots(sql, prefix), [['1', '2']])
+
+  // The snapshot restores the database
+  const third = new Replicator({})
+  t.after(() => third.close())
+  const restored = { path: join(first.path, '..', 'restored.sqlite') }
+  deepStrictEqual(await third.activate({ path: restored.path, url, prefix, token: 3 }), { restored: true, txid: '2' })
+  strictEqual(count(open('restored').db), 2)
+})
+
+test('the snapshot of a released database is fenced', { skip }, async t => {
+  const debug = []
+  const logger = { debug: (...args) => debug.push(args), warn () {} }
+  const { replicator, open, prefix } = await setup(t, { logger })
+  const sql = connect(t)
+
+  const first = open('first')
+  await replicator.activate({ path: first.path, url, prefix, token: 1 })
+  first.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+  await replicator.sync({ path: first.path })
+
+  // A new owner takes over after the last sync, but before the snapshot of the release
+  const other = new Replicator({})
+  t.after(() => other.close())
+  await other.activate({ path: join(first.path, '..', 'other.sqlite'), url, prefix, token: 2 })
+
+  await replicator.release({ path: first.path })
+  await replicator.close()
+
+  deepStrictEqual(await snapshots(sql, prefix), [])
+  strictEqual(debug.length, 1)
+  strictEqual(debug[0][0].err.code, 'ERR_GENERATION_SUPERSEDED')
+})
+
+test('the time syncs wait in the replication thread is measured', { skip }, async t => {
+  const registry = new client.Registry()
+  const metrics = createMetrics({ client, registry })
+  const { replicator, open, prefix } = await setup(t, { metrics })
+
+  // Registering again in the same registry reuses the metric
+  createMetrics({ client, registry })
+
+  const first = open('first')
+  await replicator.activate({ path: first.path, url, prefix, token: 1 })
+  first.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+
+  // Concurrent syncs of the same database wait for each other
+  await Promise.all([replicator.sync({ path: first.path }), replicator.sync({ path: first.path }), replicator.sync({ path: first.path })])
+
+  const metric = await registry.getSingleMetric('lavoratore_do_replication_queue_seconds').get()
+  const samples = Object.fromEntries(metric.values.filter(value => !value.labels.le).map(value => [value.metricName, value.value]))
+  strictEqual(samples.lavoratore_do_replication_queue_seconds_count, 3)
+  ok(samples.lavoratore_do_replication_queue_seconds_sum > 0)
+})
+
+test('the replicas of a deleted namespace are deleted once', { skip }, async t => {
+  const { replicator, open } = await setup(t)
+  const sql = connect(t)
+  const base = `test-${randomUUID()}`
+  const deleted = `${base}/deleted/`
+  const kept = `${base}/kept/`
+
+  for (const [name, prefix] of [['a', `${deleted}a`], ['b', `${deleted}b`], ['c', `${kept}c`]]) {
+    const { path, db } = open(name)
+    await replicator.activate({ path, url, prefix, token: 1 })
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+    await replicator.sync({ path })
+    db.close()
+    await replicator.release({ path })
+  }
+
+  const prefixes = async () => {
+    const rows = await sql`
+      SELECT prefix FROM plt_ltx_files WHERE starts_with(prefix, ${base})
+      UNION SELECT prefix FROM plt_ltx_chunks WHERE starts_with(prefix, ${base})
+      UNION SELECT prefix FROM plt_ltx_generations WHERE starts_with(prefix, ${base})
+      ORDER BY prefix
+    `
+    return rows.map(row => row.prefix)
+  }
+
+  deepStrictEqual(await prefixes(), [`${deleted}a`, `${deleted}b`, `${kept}c`])
+
+  // Several threads and Watt instances apply the migration at the same time: one of them deletes the replicas
+  const others = [new Replicator({}), new Replicator({})]
+  t.after(() => Promise.all(others.map(other => other.close())))
+
+  const results = await Promise.all([
+    replicator.deleteNamespace({ url, prefix: deleted, tag: 'v2' }),
+    replicator.deleteNamespace({ url, prefix: deleted, tag: 'v2' }),
+    ...others.map(other => other.deleteNamespace({ url, prefix: deleted, tag: 'v2' }))
+  ])
+
+  deepStrictEqual(results.filter(result => result !== null), [{ deleted: 2 }])
+  deepStrictEqual(await prefixes(), [`${kept}c`])
+
+  // The class is created again with the same name: its new objects start from scratch, and the deletion is not
+  // applied again to them, even by a Watt instance which starts with empty storage
+  const { path, db } = open('recreated')
+  deepStrictEqual(await replicator.activate({ path, url, prefix: `${deleted}a`, token: 1 }), { restored: false, txid: '0' })
+  db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+  await replicator.sync({ path })
+
+  const late = new Replicator({})
+  t.after(() => late.close())
+  strictEqual(await late.deleteNamespace({ url, prefix: deleted, tag: 'v2' }), null)
+  deepStrictEqual(await prefixes(), [`${deleted}a`, `${kept}c`])
+
+  // A later migration deletes it again
+  deepStrictEqual(await late.deleteNamespace({ url, prefix: deleted, tag: 'v4' }), { deleted: 1 })
+  deepStrictEqual(await prefixes(), [`${kept}c`])
 })
