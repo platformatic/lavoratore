@@ -179,7 +179,7 @@ CPU time per event, 30 seconds on Cloudflare, is not limited: a worker thread ca
 
 ## Replication
 
-With `storage.replica`, every object is replicated to Postgres with [sqlite-js-stream](https://github.com/platformatic/sqlite-js-stream), and the storage folder only caches the databases, so it can be an `emptyDir`:
+With `storage.replica`, every object is replicated to Postgres or S3 with [sqlite-js-stream](https://github.com/platformatic/sqlite-js-stream), and the storage folder only caches the databases, so it can be an `emptyDir`:
 
 ```json
 {
@@ -190,6 +190,11 @@ With `storage.replica`, every object is replicated to Postgres with [sqlite-js-s
   }
 }
 ```
+
+The replica is either:
+
+- A Postgres URL, `postgres://user:password@host/database`. Tables are created on first use, in the schema and with the table prefix set by the `schema` and `tablePrefix` query parameters (`public` and `plt_ltx` by default). Besides the tables of sqlite-js-stream, `<tablePrefix>_deletions` records the namespaces deleted by migrations.
+- An S3 URL, `s3://bucket/prefix`. Each object is stored under `<prefix>/<application>/<namespace>/<id>/`, and the namespaces deleted by migrations are recorded under `<prefix>/.lavoratore/deletions/`. Credentials come from the standard AWS environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, …), configuration files and roles: URLs with credentials are rejected. For other S3-compatible stores, set the `endpoint` query parameter; requests then use path-style addressing, unless `forcePathStyle=false`, and the region defaults to `AWS_REGION` or `us-east-1`. For example, `s3://durable-objects/production?endpoint=https://s3.example.com&region=eu-1`. The store must honor `If-None-Match` and `If-Match` on `PutObject` and `CompleteMultipartUpload`, as AWS S3 does.
 
 Replication runs in its own application, `@platformatic/lavoratore-replication`, which serves all the Lavoratore applications of the Watt instance from one thread. Add it to the runtime, with the ID `lavoratore-replication`, or the one set in `storage.replication`:
 
@@ -205,16 +210,24 @@ Replication runs in its own application, `@platformatic/lavoratore-replication`,
 where `replication/watt.json` is:
 
 ```json
-{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.1.0.json" }
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.1.0.json",
+  "replication": { "snapshotTxids": 1000, "snapshotInterval": 86400000, "retention": true }
+}
 ```
 
-- The changes of each turn are uploaded before the output gate opens: results, `fetch()` requests and `ctx.storage.sync()` wait for them, so every acknowledged write is in Postgres. Turns committed while an upload is in progress are uploaded together by the next one.
+All the `replication` options are optional.
+
+- The changes of each turn are uploaded before the output gate opens: results, `fetch()` requests and `ctx.storage.sync()` wait for them, so every acknowledged write is in the replica. Turns committed while an upload is in progress are uploaded together by the next one.
 - When an object is activated, the database is restored from the replica unless the local copy is current.
-- The lease token of the owner is the generation of the replica. A new owner registers it before restoring the object, and Postgres rejects the uploads of a former owner afterwards: the former owner is reset, and nothing it did after losing the lease is acknowledged.
+- The lease token of the owner is the generation of the replica. A new owner registers it before restoring the object, and the uploads of a former owner fail afterwards: the former owner is reset, and nothing it did after losing the lease is acknowledged. Postgres rejects them; S3 hides them from restores and the former owner learns it right after uploading.
+- The WAL is checkpointed once it is larger than 4 MiB, after a replication covering all of it. The next uploads continue from the new WAL, so they only hold the changes.
 - `placement.orphanPolicy` defaults to `restore`: the objects of a dead member move to another member, which restores them.
-- A snapshot of a database is taken every `replication.snapshotTxids` transactions (`1000` by default) or `replication.snapshotInterval` milliseconds (24 hours) in the configuration of the replication application, and the replica keeps the files needed to restore the latest one.
+- A snapshot of a database is taken every `replication.snapshotTxids` transactions (`1000` by default) or `replication.snapshotInterval` milliseconds (24 hours) in the configuration of the replication application.
+- With retention, the replica only keeps the files needed to restore the latest snapshot. Set `replication.retention` in the configuration of the replication application; it defaults to `true` with Postgres and `false` with S3:
+  - Postgres checks the lease token in the transaction which deletes files, so a former owner never deletes anything.
+  - S3 deletions are best effort: a former owner that pauses between its check of the generation and its `DeleteObjects` request, for longer than the lease, can delete files after the new owner took over, and a later restore could miss them. Without retention this cannot happen, but the replica grows with every change: snapshots are still taken, and restores read the latest one and the files after it, so only storage grows. Enable it if the storage costs matter more than that window.
 - When an object is evicted, its last changes are uploaded before its lease is released. If it changed since its last snapshot, a snapshot follows in the background, so idle objects need no further work. The snapshot is rejected if another owner took over meanwhile. During shutdown, the replication application stops after these snapshots are done.
-- Tables are created on first use, in the schema and with the table prefix set by the `schema` and `tablePrefix` query parameters of the URL (`public` and `plt_ltx` by default). Besides the tables of sqlite-js-stream, `<tablePrefix>_deletions` records the namespaces deleted by migrations.
 
 ## Execution model
 
@@ -292,7 +305,6 @@ The following metrics are added to the application metrics:
 ## Limitations
 
 - Without a replica, the data of an object is stored only on the volume of its member. Losing the volume loses the data.
-- Only Postgres replicas are supported. After a checkpoint of the WAL, which happens every 4 MiB of changes, the next upload is a full copy of the database.
 - The `coordinator` placement requires Linux.
 - WebSockets and the WebSocket Hibernation API are not supported.
 - Point in time recovery (`getBookmarkForTime()` and related methods) is not supported.
