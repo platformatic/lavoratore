@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import postgres from 'postgres'
-import client from 'prom-client'
+import client from '@platformatic/prom-client'
 import { createMetrics, Replicator } from '../index.js'
 
 const url = process.env.PLT_TESTS_POSTGRES_URL

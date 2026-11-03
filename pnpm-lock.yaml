@@ -289,12 +289,12 @@ importers:
         specifier: ^3.4.9
         version: 3.4.9
     devDependencies:
+      '@platformatic/prom-client':
+        specifier: ^1.0.0
+        version: 1.0.0
       cleaner-spec-reporter:
         specifier: ^2.0.0
         version: 2.0.1
-      prom-client:
-        specifier: ^15.1.3
-        version: 15.1.3
 
 packages:
 
