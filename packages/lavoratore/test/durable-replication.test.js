@@ -1,97 +1,186 @@
+import { backends } from '@platformatic/lavoratore-replication/test/backends.js'
 import { deepStrictEqual, ok, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
+import { readdir, stat } from 'node:fs/promises'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import postgres from 'postgres'
 import { request } from 'undici'
 import { namespaceKeyId } from '../lib/durable/ids.js'
 import { call, createCluster, getJSON, valkeyUrl, waitFor } from './cluster.js'
 import { createRuntime } from './helper.js'
 
-const postgresUrl = process.env.PLT_TESTS_POSTGRES_URL
-
 // Replicas outlive the tests, and their prefix is derived from the name of the object
 const run = randomUUID().slice(0, 8)
+const linuxOnly = process.platform !== 'linux' ? 'Linux only' : false
 
-const skip = !valkeyUrl
-  ? 'PLT_TESTS_VALKEY_URL is not set'
-  : !postgresUrl
-      ? 'PLT_TESTS_POSTGRES_URL is not set'
-      : process.platform !== 'linux'
-        ? 'Linux only'
-        : false
+// The size of the WAL after which the host checkpoints it
+const checkpointThreshold = 4 * 1024 * 1024
 
-const skipLocal = !postgresUrl ? 'PLT_TESTS_POSTGRES_URL is not set' : process.platform !== 'linux' ? 'Linux only' : false
+async function walFiles (folder) {
+  const sizes = []
 
-test('Durable Objects keep their data when their member restarts with empty storage', { skip }, async t => {
-  const cluster = await createCluster(t, 'durable-replicated')
-  const member = await cluster.start()
-
-  strictEqual((await getJSON(member, `/counter/restarted-${run}/increment`)).value, 1)
-  strictEqual((await getJSON(member, `/counter/restarted-${run}/increment`)).value, 2)
-
-  await member.close()
-
-  // Same identity, new volume: the object is restored from the replica
-  const storage = await mkdtemp(join(tmpdir(), 'lavoratore-cluster-'))
-  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
-
-  const restarted = await cluster.start({ memberId: member.memberId, port: member.port, storage })
-  strictEqual((await getJSON(restarted, `/counter/restarted-${run}/increment`)).value, 3)
-  strictEqual((await getJSON(restarted, `/counter/restarted-${run}/read`)).value, 3)
-})
-
-test('Durable Objects of a dead member are restored by another member', { skip }, async t => {
-  const cluster = await createCluster(t, 'durable-replicated')
-  const [a, b] = await Promise.all([cluster.start(), cluster.start()])
-
-  // Find an object owned by the member which will die
-  let name
-
-  for (let i = 0; i < 30 && !name; i++) {
-    const result = await getJSON(b, `/counter/failover-${run}-${i}/increment`)
-
-    if (result.member === a.memberId) {
-      name = `failover-${run}-${i}`
+  for (const entry of await readdir(folder, { recursive: true })) {
+    if (entry.endsWith('.sqlite-wal')) {
+      sizes.push((await stat(join(folder, entry))).size)
     }
   }
 
-  ok(name, 'No object was placed on the member which dies')
-  strictEqual((await getJSON(b, `/counter/${name}/increment`)).value, 2)
+  return sizes
+}
 
-  await a.kill()
+for (const backend of backends) {
+  const { name } = backend
+  const skip = backend.skip || (!valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : linuxOnly)
+  const skipLocal = backend.skip || linuxOnly
 
-  // Once the member is considered dead (ttl is 10 seconds), the object moves to the other member with its data
-  const result = await waitFor(async () => {
-    const { statusCode, payload } = await call(b, `/counter/${name}/increment`)
-    return statusCode === 200 ? payload : null
-  }, 30000)
+  // Cluster members are child processes, which read the replica URL from the environment
+  async function createReplicatedCluster (t) {
+    process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `${name}-${run}`)
+    return createCluster(t, 'durable-replicated')
+  }
 
-  ok(result, 'The object was not restored')
-  deepStrictEqual({ value: result.value, member: result.member }, { value: 3, member: b.memberId })
-})
+  test(`Durable Objects keep their data when their member restarts with empty storage (${name})`, { skip }, async t => {
+    const cluster = await createReplicatedCluster(t)
+    const member = await cluster.start()
 
-test('deleted classes lose their replicas once', { skip: skipLocal }, async t => {
-  // The tables of the replica are created for this test, so that the replicas of the previous runs, which have the
-  // same prefixes, do not interfere
-  const tablePrefix = `ltx_${run}`
-  const sql = postgres(postgresUrl, { onnotice () {} })
+    strictEqual((await getJSON(member, `/counter/restarted-${run}/increment`)).value, 1)
+    strictEqual((await getJSON(member, `/counter/restarted-${run}/increment`)).value, 2)
 
-  t.after(async () => {
-    for (const table of ['files', 'chunks', 'generations', 'leases', 'deletions']) {
-      await sql`DROP TABLE IF EXISTS ${sql(`${tablePrefix}_${table}`)}`
-    }
+    await member.close()
 
-    await sql.end({ timeout: 1 })
+    // Same identity, new volume: the object is restored from the replica
+    const storage = await mkdtemp(join(tmpdir(), 'lavoratore-cluster-'))
+    t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
+
+    const restarted = await cluster.start({ memberId: member.memberId, port: member.port, storage })
+    strictEqual((await getJSON(restarted, `/counter/restarted-${run}/increment`)).value, 3)
+    strictEqual((await getJSON(restarted, `/counter/restarted-${run}/read`)).value, 3)
   })
 
-  process.env.PLT_TESTS_REPLICA_URL = `${postgresUrl}${postgresUrl.includes('?') ? '&' : '?'}tablePrefix=${tablePrefix}`
-  const note = `objects/${namespaceKeyId('objects', 'Note')}/`
-  const counter = `objects/${namespaceKeyId('objects', 'Counter')}/`
+  test(`Durable Objects of a dead member are restored by another member (${name})`, { skip }, async t => {
+    const cluster = await createReplicatedCluster(t)
+    const [a, b] = await Promise.all([cluster.start(), cluster.start()])
 
-  // Each start is a Watt instance with its own storage, as a new pod with an emptyDir volume
+    // Find an object owned by the member which will die
+    let name
+
+    for (let i = 0; i < 30 && !name; i++) {
+      const result = await getJSON(b, `/counter/failover-${run}-${i}/increment`)
+
+      if (result.member === a.memberId) {
+        name = `failover-${run}-${i}`
+      }
+    }
+
+    ok(name, 'No object was placed on the member which dies')
+    strictEqual((await getJSON(b, `/counter/${name}/increment`)).value, 2)
+
+    await a.kill()
+
+    // Once the member is considered dead (ttl is 10 seconds), the object moves to the other member with its data
+    const result = await waitFor(async () => {
+      const { statusCode, payload } = await call(b, `/counter/${name}/increment`)
+      return statusCode === 200 ? payload : null
+    }, 30000)
+
+    ok(result, 'The object was not restored')
+    deepStrictEqual({ value: result.value, member: result.member }, { value: 3, member: b.memberId })
+  })
+
+  test(`deleted classes lose their replicas once (${name})`, { skip: skipLocal }, async t => {
+  // The replicas of the previous runs have the same prefixes, so this test has its own
+    const replicaUrl = await backend.isolate(t, backend.url, `migrations-${randomUUID()}`)
+    const replica = await backend.connect(t, replicaUrl)
+    process.env.PLT_TESTS_REPLICA_URL = replicaUrl
+
+    const note = `objects/${namespaceKeyId('objects', 'Note')}/`
+    const counter = `objects/${namespaceKeyId('objects', 'Counter')}/`
+    const { start } = migrationsRuntime(t)
+
+    const prefixes = () => replica.replicas('objects/')
+    const snapshots = async prefix => (await replica.files(prefix, 9)).map(file => file.maxTXID.toString())
+
+    const v1 = await start('v1')
+    strictEqual(await v1.increment('/counter/a'), 1)
+    strictEqual(await v1.increment('/note/a'), 1)
+    strictEqual(await v1.increment('/note/b'), 1)
+    await v1.runtime.close()
+
+    const counterReplica = (await prefixes()).find(prefix => prefix.startsWith(counter))
+    strictEqual((await prefixes()).filter(prefix => prefix.startsWith(note)).length, 2)
+
+    // Objects which changed are snapshotted once more when they are evicted, before the replication application stops
+    deepStrictEqual(await snapshots(counterReplica), ['1'])
+
+    // The class is deleted: its local databases and its replicas are deleted, including their generations
+    const v2 = await start('v2', v1.storage)
+    strictEqual(await v2.increment('/note/a'), 404)
+    strictEqual(await v2.increment('/counter/a'), 2)
+    deepStrictEqual(await prefixes(), [counterReplica])
+
+    // The replication application measures the time syncs wait for it
+    const { metrics } = await v2.runtime.getMetrics('text')
+    ok(/lavoratore_do_replication_queue_seconds_count\{[^}]*\} [1-9]/.test(metrics), 'Missing replication queue metric')
+    await v2.runtime.close()
+
+    // The class is created again. A new Watt instance replays all the migrations, but does not delete the replicas
+    // again: the new objects of the class keep their data
+    const v3 = await start('v3')
+    strictEqual(await v3.increment('/note/a'), 1)
+    strictEqual(await v3.increment('/counter/a'), 3)
+    await v3.runtime.close()
+
+    const again = await start('v3')
+    strictEqual(await again.increment('/note/a'), 2)
+    strictEqual(await again.increment('/counter/a'), 4)
+    await again.runtime.close()
+  })
+
+  test(`checkpoints keep the replication of Durable Objects incremental (${name})`, { skip: skipLocal }, async t => {
+    const replicaUrl = await backend.isolate(t, backend.url, `checkpoints-${randomUUID()}`)
+    const replica = await backend.connect(t, replicaUrl)
+    process.env.PLT_TESTS_REPLICA_URL = replicaUrl
+
+    const { start } = migrationsRuntime(t)
+    const first = await start('v1')
+
+    // 100 KiB of random data per call: the WAL crosses the checkpoint threshold three times
+    let written = 0
+
+    for (let i = 0; i < 140; i++) {
+      strictEqual((await first.json('/counter/big/fill')).count, i + 1)
+      written += 100 * 1024
+    }
+
+    ok(written > 3 * checkpointThreshold)
+    const expected = await first.json('/counter/big/digest')
+    await first.runtime.close()
+
+    // The host checkpointed the WAL along the way
+    const wals = await walFiles(first.storage)
+    ok(wals.length > 0 && wals.every(size => size <= checkpointThreshold + 512 * 1024), `WAL sizes: ${wals}`)
+
+    // The first file is a full copy of the database. The following ones only hold the changes of a call, even after the
+    // checkpoints, instead of a full copy of a database which grew to 14 MiB.
+    const [prefix] = await replica.replicas(`objects/${namespaceKeyId('objects', 'Counter')}/`)
+    const files = await replica.files(prefix, 0)
+    strictEqual(files.length, 140)
+
+    for (const file of files.slice(1)) {
+      ok(file.size < 1024 * 1024, `The file at TXID ${file.maxTXID} has ${file.size} bytes`)
+    }
+
+    // A Watt instance with empty storage restores the same data
+    const restored = await start('v1')
+    deepStrictEqual(await restored.json('/counter/big/digest'), expected)
+    await restored.runtime.close()
+  })
+}
+
+// Each start is a Watt instance with its own storage, as a new pod with an emptyDir volume
+function migrationsRuntime (t) {
   async function start (version, storage) {
     if (!storage) {
       storage = await mkdtemp(join(tmpdir(), 'lavoratore-do-'))
@@ -110,54 +199,15 @@ test('deleted classes lose their replicas once', { skip: skipLocal }, async t =>
       return statusCode === 200 ? (await body.json()).value : statusCode
     }
 
-    return { runtime, storage, increment }
+    async function json (path) {
+      const { statusCode, body } = await request(url + path)
+      const payload = await body.json()
+      strictEqual(statusCode, 200, JSON.stringify(payload))
+      return payload
+    }
+
+    return { runtime, storage, increment, json }
   }
 
-  const prefixes = async () => {
-    const rows = await sql`SELECT DISTINCT prefix FROM ${sql(`${tablePrefix}_files`)} ORDER BY prefix`
-    return rows.map(row => row.prefix)
-  }
-
-  const snapshots = async prefix => {
-    const rows = await sql`SELECT max_txid FROM ${sql(`${tablePrefix}_files`)} WHERE prefix = ${prefix} AND level = 9`
-    return rows.map(row => row.max_txid)
-  }
-
-  const v1 = await start('v1')
-  strictEqual(await v1.increment('/counter/a'), 1)
-  strictEqual(await v1.increment('/note/a'), 1)
-  strictEqual(await v1.increment('/note/b'), 1)
-  await v1.runtime.close()
-
-  const counterReplica = (await prefixes()).find(prefix => prefix.startsWith(counter))
-  strictEqual((await prefixes()).filter(prefix => prefix.startsWith(note)).length, 2)
-
-  // Objects which changed are snapshotted once more when they are evicted, before the replication application stops
-  deepStrictEqual(await snapshots(counterReplica), ['1'])
-
-  // The class is deleted: its local databases and its replicas are deleted
-  const v2 = await start('v2', v1.storage)
-  strictEqual(await v2.increment('/note/a'), 404)
-  strictEqual(await v2.increment('/counter/a'), 2)
-  deepStrictEqual(await prefixes(), [counterReplica])
-
-  const deletions = await sql`SELECT prefix, tag FROM ${sql(`${tablePrefix}_deletions`)}`
-  deepStrictEqual(deletions.map(({ prefix, tag }) => ({ prefix, tag })), [{ prefix: note, tag: 'v2' }])
-
-  // The replication application measures the time syncs wait for it
-  const { metrics } = await v2.runtime.getMetrics('text')
-  ok(/lavoratore_do_replication_queue_seconds_count\{[^}]*\} [1-9]/.test(metrics), 'Missing replication queue metric')
-  await v2.runtime.close()
-
-  // The class is created again. A new Watt instance replays all the migrations, but does not delete the replicas
-  // again: the new objects of the class keep their data
-  const v3 = await start('v3')
-  strictEqual(await v3.increment('/note/a'), 1)
-  strictEqual(await v3.increment('/counter/a'), 3)
-  await v3.runtime.close()
-
-  const again = await start('v3')
-  strictEqual(await again.increment('/note/a'), 2)
-  strictEqual(await again.increment('/counter/a'), 4)
-  await again.runtime.close()
-})
+  return { start }
+}

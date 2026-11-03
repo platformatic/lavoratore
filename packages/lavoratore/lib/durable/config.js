@@ -36,10 +36,24 @@ function resolveReplication (storage = {}) {
     return null
   }
 
-  const { protocol } = new URL(storage.replica)
+  let url
 
-  if (protocol !== 'postgres:' && protocol !== 'postgresql:') {
-    throw new Error(`The Durable Objects replica must be a Postgres URL, got "${protocol}//…".`)
+  try {
+    url = new URL(storage.replica)
+  } catch {
+    throw new Error('The Durable Objects replica must be a Postgres URL or an s3://bucket/prefix URL.')
+  }
+
+  if (url.protocol === 's3:') {
+    if (!url.hostname) {
+      throw new Error('The Durable Objects S3 replica URL must contain the bucket, i.e. "s3://bucket/prefix".')
+    }
+
+    if (url.username || url.password) {
+      throw new Error('The Durable Objects S3 replica URL cannot contain credentials: use the AWS environment variables or roles.')
+    }
+  } else if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
+    throw new Error(`The Durable Objects replica must be a Postgres or S3 URL, got "${url.protocol}//…".`)
   }
 
   return { url: storage.replica, application: storage.replication ?? 'lavoratore-replication' }

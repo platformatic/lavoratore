@@ -1040,7 +1040,7 @@ export interface PlatformaticLavoratoreConfig {
          */
         path?: string;
         /**
-         * The Postgres URL every object is replicated to, i.e. "postgres://user:password@host/database". The "schema" and "tablePrefix" query parameters set where the tables are created. Requires the replication application.
+         * The URL every object is replicated to: a Postgres URL, i.e. "postgres://user:password@host/database", whose "schema" and "tablePrefix" query parameters set where the tables are created, or an S3 URL, i.e. "s3://bucket/prefix", whose "region", "endpoint" and "forcePathStyle" query parameters configure S3-compatible stores. S3 credentials come from the standard AWS environment variables, files and roles. Requires the replication application.
          */
         replica?: string;
         /**

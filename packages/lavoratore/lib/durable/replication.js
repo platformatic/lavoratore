@@ -31,9 +31,11 @@ export class Replication {
     }
   }
 
-  async sync ({ objectKey, path }) {
+  // Resolves to a checkpoint token, with checkpoint, or null
+  async sync ({ objectKey, path, checkpoint = false }) {
     try {
-      await this.#send('sync', { path })
+      const result = await this.#send('sync', { path, checkpoint })
+      return result?.checkpoint ?? null
     } catch (err) {
       if (err.code === kGenerationSuperseded) {
         throw ownershipLost(objectKey)
@@ -47,6 +49,10 @@ export class Replication {
     try {
       await this.#send('release', { path })
     } catch (err) {
+      if (err.code === kGenerationSuperseded) {
+        throw ownershipLost(objectKey)
+      }
+
       throw this.#unavailable(err, `Cannot replicate the Durable Object "${objectKey}"`)
     }
   }
