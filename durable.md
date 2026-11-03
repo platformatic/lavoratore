@@ -500,11 +500,11 @@ At most one `sync()` per object is in flight. Turns that commit meanwhile wait f
 **Replication thread.** There is one per pod, shared by all the Lavoratore applications of the pod. It runs the CPU-heavy work (WAL parsing, LZ4 compression, compaction and snapshots) off the threads that run the objects, as sqlite-js-stream recommends, and the uploads, which are asynchronous I/O.
 
 - It is a Watt application with one worker and no HTTP server, running `@platformatic/lavoratore-replication`, a separate package of the Lavoratore repository. Users declare it in the runtime configuration, with the ID `lavoratore-replication` or the one set in `storage.replication`. Watt starts it, restarts it and routes to it by name, so no runtime change is needed.
-- Hosts call it through Watt messaging (`activate`, `sync`, `release`). Requests carry the database path, the replica URL with the object prefix, and the lease token.
+- Hosts call it through Watt messaging (`activate`, `sync`, `release`, `deleteNamespace`). Requests carry the database path, the replica URL with the object prefix, and the lease token.
 - Lavoratore applications with a replica declare it as a dependency, so it starts before them and stops after them, and the last writes of the objects are replicated during shutdown.
 - It keeps one replica client per replica URL, shared by all the objects, and one sqlite-js-stream `DB` per active object, closed when the host reports the eviction. The host and the replication thread open the same file; SQLite's locking keeps them consistent, and sqlite-js-stream only reads the database and the WAL.
 - Syncs come first. Compaction and snapshots run one object at a time, between syncs, so a turn waits for at most one compaction step besides its own upload.
-- A single thread caps the replication CPU of the pod. Group commit keeps the per-turn work small, so this should not matter except on pods with many busy objects; `lavoratore_do_replication_queue_seconds` shows it, and the thread count can become an option later.
+- A single thread caps the replication CPU of the pod. Group commit keeps the per-turn work small, so this should not matter except on pods with many busy objects; `lavoratore_do_replication_queue_seconds`, registered in the Prometheus registry of the replication application, shows it, and the thread count can become an option later.
 - If the thread exits, Watt restarts it. The syncs in flight fail, and so do their turns, with an `Unavailable` error: their uploads might or might not have landed, so the instances are reset and restored from the replica on the next call.
 
 **Checkpoints.** The host disables `wal_autocheckpoint` and checkpoints itself (`checkpoint('TRUNCATE')`) between turns, only after a `sync()` uploaded everything in the WAL and once the WAL is larger than 4 MiB. sqlite-js-stream then continues incrementally from the restarted WAL. Today a reset WAL makes the next `sync()` upload a full snapshot, so this needs the change listed in [§15.3](#153-platformaticsqlite-js-stream).
@@ -550,9 +550,11 @@ CREATE TABLE plt_ltx_chunks (
 
 **Compaction, snapshots and retention** run in the replication thread for active objects (sqlite-js-stream's compaction levels, a level-9 snapshot every 24 hours or every 1,000 TXIDs, whichever comes first), and once more when an instance is evicted, so idle objects need no background work. Retention keeps the files needed to restore the latest snapshot; point-in-time recovery (`getBookmarkForTime`) can later be built on longer retention.
 
+**Phase 4:** on eviction, `release` uploads the last changes and returns, so the host releases the lease without waiting for the snapshot. If the object changed since its last snapshot, the snapshot and the retention are queued with the other maintenance work, and the replication thread keeps the object's sqlite-js-stream `DB` open until they are done. The snapshot is a fenced upload: if a new owner registered its token in the meantime, it is rejected and the new owner is in charge of the replica. If the object is activated again on the same pod first, the activation closes the `DB` and the snapshot is skipped. The replication application, which stops after the Lavoratore applications, finishes the queued snapshots before stopping, so the snapshots of the objects evicted at shutdown are taken too.
+
 **Failover.** With a replica, the safe `orphanPolicy` is `restore` ([§10.3](#103-local-storage-and-pod-failure)), which becomes the default: objects of a dead pod are reassigned, and the new owner restores them. `wait` and `reassign` keep their meaning.
 
-**Deleted classes.** `deleted_classes` migrations also delete the replica prefixes of the namespace ([§12](#12-migrations)).
+**Deleted classes.** `deleted_classes` migrations also delete the replica prefixes of the namespace ([§12](#12-migrations)). **Phase 4:** the host sends `deleteNamespace` with the prefix `<application>/<namespaceKeyId>/` and the migration tag. The replication thread inserts `(prefix, tag)` into `<tablePrefix>_deletions` and, in the same Postgres transaction, lists the replicas under the prefix (sqlite-js-stream has no listing API, so it reads `plt_ltx_files` and `plt_ltx_generations`), deletes each one with the client's `deleteAll()`, and deletes their generations. A concurrent deletion waits on the primary key and finds it done, so each deletion happens once for all the pods, and never again for a class created again later with the same name, even by a pod that starts with empty storage and replays every migration.
 
 ### 9.7 Limits
 
@@ -632,10 +634,10 @@ Wrangler `migrations` are replayed in order at startup to compute the hosted cla
 | `new_sqlite_classes` | Registers the class. Required for new classes. |
 | `new_classes` (key-value-backed) | Accepted. Backed by the same SQLite implementation; `ctx.storage.sql` throws for these classes, as on Cloudflare. |
 | `renamed_classes` | The namespace key ID is preserved across the rename, so IDs and data are unchanged. Only the class lookup changes. The previous names stay valid aliases, so bindings in other applications can keep using them. |
-| `deleted_classes` | Deletes the namespace's databases (`<storage.path>/<application>/<namespaceKeyId>`) and alarm index entries, logging a warning. With a replica, also deletes the namespace's replica prefixes. |
+| `deleted_classes` | Deletes the namespace's databases (`<storage.path>/<application>/<namespaceKeyId>`) and alarm index entries, logging a warning. With a replica, also deletes the namespace's replica prefixes ([§9.6](#96-replicated-storage)). |
 | `transferred_classes` | Not supported (throws at startup). |
 
-**Phase 2:** migrations stay recorded in each pod's `registry.db`, since every pod deletes the data on its own volume; in coordinator mode the alarm entries of deleted namespaces are also removed from Valkey. The proposed refusal while other pods run instances is not needed with local storage: the data of a pod is only reachable through that pod.
+**Phase 2:** migrations stay recorded in each pod's `registry.db`, since every pod deletes the data on its own volume; in coordinator mode the alarm entries of deleted namespaces are also removed from Valkey. The proposed refusal while other pods run instances is not needed with local storage: the data of a pod is only reachable through that pod. **Phase 4:** replicas are shared by the pods, so their deletion is recorded in the replica rather than in `registry.db`. At every start, each thread asks the replication application to delete the replicas of the classes deleted by the applied migrations; the replication thread remembers the deletions it saw, so only the first request of a pod reaches Postgres, and the deletion itself happens once per migration across all the pods. A failed deletion fails the start of the application and is retried at the next one, and the pod that deleted the replicas logs a warning.
 
 Startup fails if a binding references a local class that no migration created, if a migration renames or deletes a class that does not exist, or if a class is created twice, mirroring Wrangler's validation. If the last applied tag is no longer in the list, a warning is logged and nothing is applied.
 
@@ -666,7 +668,7 @@ Metrics, registered in the application's Prometheus registry:
 | `lavoratore_do_event_cpu_seconds{namespace}` | histogram (CPU time of the synchronous part of each event, [§9.7](#97-limits)) |
 | `lavoratore_do_overloaded_total{namespace,reason}` | counter (`queued_events`, `queue_time`) |
 
-All metrics are implemented; the `remote` routing result was added in phase 2. `active_instances` and `storage_bytes` are computed when the metrics are collected. Phase 3 added `event_cpu_seconds` and `overloaded_total`; phase 4 adds `lavoratore_do_replication_seconds{namespace}` (histogram of the wait at the output gate), `lavoratore_do_replication_queue_seconds` (histogram of the time a sync waits in the replication thread) and `lavoratore_do_restores_total{namespace}`.
+All metrics are implemented; the `remote` routing result was added in phase 2. `active_instances` and `storage_bytes` are computed when the metrics are collected. Phase 3 added `event_cpu_seconds` and `overloaded_total`; phase 4 adds `lavoratore_do_replication_seconds{namespace}` (histogram of the wait at the output gate), `lavoratore_do_replication_queue_seconds` (histogram of the time a sync waits in the replication thread, registered by the replication application) and `lavoratore_do_restores_total{namespace}`.
 
 Logs carry `objectKey`. OpenTelemetry spans wrapping stub calls (client) and instance dispatch (server), with the context propagated through Cap'n Web call metadata, are not implemented yet.
 
@@ -709,6 +711,10 @@ Done in 0.2.1, required by phase 4:
 Still needed. Phase 4 works without it, but uploads a full copy of the database after every checkpoint:
 
 - **Incremental sync across checkpoints:** a `DB.checkpoint(mode)` that syncs, checkpoints and records the new WAL header, so the next `sync()` continues from the restarted WAL instead of uploading a full snapshot. Any other WAL reset still produces a snapshot. Tracked in platformatic/sqlite-js-stream#19.
+
+Would be welcome:
+
+- **Listing or deleting the replicas under a prefix:** `ReplicaClient` only works on one prefix, so the deletion of a namespace ([§9.6](#96-replicated-storage)) lists the replicas from the tables of the Postgres client, then deletes each one with `deleteAll()`. A client method to delete every replica under a prefix would keep Lavoratore off those tables, and S3 replicas will need one.
 
 ## 16. Phased plan
 

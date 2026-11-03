@@ -213,7 +213,8 @@ where `replication/watt.json` is:
 - The lease token of the owner is the generation of the replica. A new owner registers it before restoring the object, and Postgres rejects the uploads of a former owner afterwards: the former owner is reset, and nothing it did after losing the lease is acknowledged.
 - `placement.orphanPolicy` defaults to `restore`: the objects of a dead member move to another member, which restores them.
 - A snapshot of a database is taken every `replication.snapshotTxids` transactions (`1000` by default) or `replication.snapshotInterval` milliseconds (24 hours) in the configuration of the replication application, and the replica keeps the files needed to restore the latest one.
-- Tables are created on first use, in the schema and with the table prefix set by the `schema` and `tablePrefix` query parameters of the URL (`public` and `plt_ltx` by default).
+- When an object is evicted, its last changes are uploaded before its lease is released. If it changed since its last snapshot, a snapshot follows in the background, so idle objects need no further work. The snapshot is rejected if another owner took over meanwhile. During shutdown, the replication application stops after these snapshots are done.
+- Tables are created on first use, in the schema and with the table prefix set by the `schema` and `tablePrefix` query parameters of the URL (`public` and `plt_ltx` by default). Besides the tables of sqlite-js-stream, `<tablePrefix>_deletions` records the namespaces deleted by migrations.
 
 ## Execution model
 
@@ -260,10 +261,10 @@ The objects are hosted, and their storage owned, by the application exporting th
 | `new_sqlite_classes` | Creates a class backed by SQLite. |
 | `new_classes` | Creates a class with only the key-value API. `ctx.storage.sql` throws. |
 | `renamed_classes` | Renames a class, keeping its IDs and data. The previous names are still accepted by the bindings of other applications. |
-| `deleted_classes` | Deletes the data of the class when the migration is applied. |
+| `deleted_classes` | Deletes the data of the class when the migration is applied, including its replicas. |
 | `transferred_classes` | Not supported. |
 
-The last applied tag is stored in the registry, so each migration is applied once.
+The last applied tag is stored in the registry, so each migration is applied once per Watt instance. Replicas are shared by all the Watt instances, so their deletion is recorded in the replica instead, with the tag of the migration: it happens once, even if the class is created again later with the same name, and a deletion that failed is retried at the next start.
 
 ## Metrics
 
@@ -284,6 +285,7 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_restores_total{namespace}` | counter |
 | `lavoratore_do_event_cpu_seconds{namespace}` | histogram |
 | `lavoratore_do_overloaded_total{namespace,reason}` | counter (`queued_events`, `queue_time`) |
+| `lavoratore_do_replication_queue_seconds` | histogram, reported by the replication application: time a sync waits in its thread before it starts |
 
 `lavoratore_do_event_cpu_seconds` is the CPU time of each call, fetch and alarm, measured on its thread from the start of the handler to its first `await`. Work done after an `await` is not counted, since other events can run in the meantime, so the values are a lower bound; long synchronous runs, which block the thread, are measured in full. Lavoratore does not limit the CPU time of events, as Cloudflare does with 30 seconds, because a worker thread cannot be interrupted.
 
@@ -291,7 +293,6 @@ The following metrics are added to the application metrics:
 
 - Without a replica, the data of an object is stored only on the volume of its member. Losing the volume loses the data.
 - Only Postgres replicas are supported. After a checkpoint of the WAL, which happens every 4 MiB of changes, the next upload is a full copy of the database.
-- `deleted_classes` migrations do not delete the replicas of the deleted classes.
 - The `coordinator` placement requires Linux.
 - WebSockets and the WebSocket Hibernation API are not supported.
 - Point in time recovery (`getBookmarkForTime()` and related methods) is not supported.
