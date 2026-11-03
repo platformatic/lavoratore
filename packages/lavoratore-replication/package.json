@@ -39,5 +39,7 @@
   "engines": {
     "node": ">=24.15.0"
   },
-  "private": true
+  "publishConfig": {
+    "access": "restricted"
+  }
 }
