@@ -57,7 +57,7 @@
     "@platformatic/node": "^3.75.0",
     "@platformatic/runtime": "^3.75.0",
     "cleaner-spec-reporter": "^2.0.0",
-    "json-schema-to-typescript": "^15.0.1",
+    "json-schema-to-typescript": "^16.0.0",
     "tstyche": "^7.0.0",
     "typescript": "~6.0.3",
     "undici": "^7.27.2"
