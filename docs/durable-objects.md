@@ -162,7 +162,7 @@ Objects have the limits of SQLite-backed Durable Objects on Cloudflare, so an ap
 | `maxQueueTime`, the wait of the oldest event at the input gate | 30 s | `Durable Object is overloaded. Requests queued for too long.` |
 
 - When a write fills the database, SQLite discards the writes committed together with it, so the instance is reset.
-- Overload errors have `overloaded: true` and the code `PLT_LAVORATORE_DO_OVERLOADED`, and are never retried, since retrying adds load to the object. Cloudflare does not publish its queue limits, so these two are Lavoratore's.
+- Overload errors have `overloaded: true` and the code `PLT_LAVORATORE_DO_OVERLOADED`, and are never retried, since retrying adds load to the object. Cloudflare does not publish its queue limits, so these two are Lavoratore's. Rejected events are counted by the `lavoratore_do_overloaded_total` metric.
 - Set `durableObjects.limits` to `false` to disable all of them, or set one to `null` to disable it, for example to store more than 10 GiB:
 
 ```json
@@ -282,6 +282,10 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_alarm_lag_seconds` | histogram |
 | `lavoratore_do_replication_seconds{namespace}` | histogram |
 | `lavoratore_do_restores_total{namespace}` | counter |
+| `lavoratore_do_event_cpu_seconds{namespace}` | histogram |
+| `lavoratore_do_overloaded_total{namespace,reason}` | counter (`queued_events`, `queue_time`) |
+
+`lavoratore_do_event_cpu_seconds` is the CPU time of each call, fetch and alarm, measured on its thread from the start of the handler to its first `await`. Work done after an `await` is not counted, since other events can run in the meantime, so the values are a lower bound; long synchronous runs, which block the thread, are measured in full. Lavoratore does not limit the CPU time of events, as Cloudflare does with 30 seconds, because a worker thread cannot be interrupted.
 
 ## Limitations
 

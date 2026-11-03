@@ -2,6 +2,7 @@ import { ensureLoggableError } from '@platformatic/foundation'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { defaultLimits } from './config.js'
 import { aborted, kOwnershipLost, overloaded } from './errors.js'
+import { noopMetrics } from './metrics.js'
 import { ObjectStorage } from './storage.js'
 
 // The Durable Object instance running the current code, used by the output gate
@@ -128,6 +129,7 @@ export class Instance {
   #gate
   #waiting
   #limits
+  #metrics
   #storage
   #object
   #inflight
@@ -159,7 +161,8 @@ export class Instance {
     onAlarmChange,
     renewLease,
     replicate = null,
-    limits = defaultLimits
+    limits = defaultLimits,
+    metrics = noopMetrics
   }) {
     this.#record = record
     this.#objectKey = objectKey
@@ -180,6 +183,7 @@ export class Instance {
     this.#gate = new InputGate()
     this.#waiting = new Set()
     this.#limits = limits
+    this.#metrics = metrics
     this.#inflight = 0
     this.#idleWaiters = []
     this.#waitUntil = new Set()
@@ -279,8 +283,9 @@ export class Instance {
     await this.#waitReplicated()
   }
 
-  // Runs an event (an RPC call, a fetch or an alarm) through the input and output gates
-  async dispatch (fn) {
+  // Runs an event (an RPC call, a fetch or an alarm) through the input and output gates. measure is false for internal
+  // events, whose CPU time is not reported.
+  async dispatch (fn, measure = true) {
     this.#inflight++
     clearTimeout(this.#idleTimer)
 
@@ -304,7 +309,7 @@ export class Instance {
 
       // The event starts in the same tick in which the gate was found open
       try {
-        result = await instanceStorage.run(this, fn)
+        result = await this.#run(fn, measure)
       } catch (err) {
         error = err
       }
@@ -335,12 +340,43 @@ export class Instance {
     }
   }
 
+  // CPU time per event cannot be limited, since a worker thread cannot be preempted, so it is only reported.
+  //
+  // Only the synchronous part of the handler is measured: from its invocation to its first await (or to its return).
+  // The input gate does not serialize events: it holds them only while storage operations or blockConcurrencyWhile
+  // callbacks are pending, so between two awaits of an event other events of the same instance, of other instances
+  // and of the rest of the application run on the thread. Measuring the thread CPU time from the start to the end of an
+  // event would charge all of them to it, and attributing every later turn to its event would need async hooks on all
+  // promises of the thread, which is too expensive. SQL queries and the operations of the key-value API run
+  // synchronously, so the first turn contains them up to the first await; work done after an await (for example after
+  // awaiting storage.get() or fetch()) is not counted, so the histogram is a lower bound. Long synchronous runs, the
+  // outliers which block the thread and that Cloudflare would stop, are measured in full.
+  //
+  // process.threadCpuUsage() reads the CPU time of the calling thread (getrusage(RUSAGE_THREAD) or the equivalent),
+  // which in a worker thread is the worker's own, while process.cpuUsage() would include all the threads of the
+  // process. It costs a system call per reading, two per event.
+  #run (fn, measure) {
+    if (!measure) {
+      return instanceStorage.run(this, fn)
+    }
+
+    const start = process.threadCpuUsage()
+
+    try {
+      return instanceStorage.run(this, fn)
+    } finally {
+      const { user, system } = process.threadCpuUsage(start)
+      this.#metrics.eventCpu(this.#record.className, (user + system) / 1e6)
+    }
+  }
+
   // Events wait for the activation and for the input gate. New events are rejected once too many are waiting, or once
   // the oldest one has waited too long.
   #enqueue () {
     const { maxQueuedEvents, maxQueueTime } = this.#limits
 
     if (maxQueuedEvents !== null && this.#waiting.size >= maxQueuedEvents) {
+      this.#metrics.overloaded(this.#record.className, 'queued_events')
       throw overloaded('Too many requests queued.')
     }
 
@@ -348,6 +384,7 @@ export class Instance {
     const oldest = this.#waiting.values().next().value
 
     if (maxQueueTime !== null && oldest && Date.now() - oldest.since > maxQueueTime) {
+      this.#metrics.overloaded(this.#record.className, 'queue_time')
       throw overloaded('Requests queued for too long.')
     }
 
@@ -399,7 +436,7 @@ export class Instance {
       if (this.#storage.peekAlarm() === scheduledTime) {
         return this.#storage.deleteAlarm()
       }
-    })
+    }, false)
   }
 
   peekAlarm () {

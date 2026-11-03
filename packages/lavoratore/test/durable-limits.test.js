@@ -158,11 +158,37 @@ class Blocked {
   ping () {
     return 'pong'
   }
+
+  spin (milliseconds) {
+    const end = performance.now() + milliseconds
+
+    while (performance.now() < end) {
+      // Busy loop
+    }
+
+    return 'done'
+  }
+
+  async sleep (milliseconds) {
+    await new Promise(resolve => setTimeout(resolve, milliseconds))
+    return 'awake'
+  }
+}
+
+function createMetrics () {
+  const recorded = { cpu: [], overloaded: [] }
+
+  return {
+    recorded,
+    eventCpu: (namespace, seconds) => recorded.cpu.push({ namespace, seconds }),
+    overloaded: (namespace, reason) => recorded.overloaded.push({ namespace, reason })
+  }
 }
 
 async function createInstance (t, limits) {
   const { dir, onClose } = await createFolder(t)
   const resets = []
+  const metrics = createMetrics()
 
   const instance = new Instance({
     record: { className: 'Blocked', sql: true },
@@ -177,7 +203,8 @@ async function createInstance (t, limits) {
     onReset: (_, reason, err) => resets.push(err),
     onAlarmChange () {},
     renewLease () {},
-    limits: { ...resolveLimits(), ...limits }
+    limits: { ...resolveLimits(), ...limits },
+    metrics
   })
 
   instance.leaseValidUntil = Infinity
@@ -185,7 +212,7 @@ async function createInstance (t, limits) {
   await instance.ready
 
   onClose(() => instance.close(() => {}))
-  return { instance, resets }
+  return { instance, resets, metrics: metrics.recorded }
 }
 
 function overloaded (message) {
@@ -193,7 +220,7 @@ function overloaded (message) {
 }
 
 test('objects reject new events when too many are waiting at the input gate', async t => {
-  const { instance, resets } = await createInstance(t, { maxQueuedEvents: 2 })
+  const { instance, resets, metrics } = await createInstance(t, { maxQueuedEvents: 2 })
   const { promise, resolve } = Promise.withResolvers()
 
   const holding = instance.call('hold', [promise])
@@ -209,10 +236,11 @@ test('objects reject new events when too many are waiting at the input gate', as
   // Once the queue drains, events are accepted again, and the object was never reset
   strictEqual(await instance.call('ping', []), 'pong')
   deepStrictEqual(resets, [])
+  deepStrictEqual(metrics.overloaded, [{ namespace: 'Blocked', reason: 'queued_events' }])
 })
 
 test('objects reject new events when the oldest waiting one has waited too long', async t => {
-  const { instance } = await createInstance(t, { maxQueueTime: 50 })
+  const { instance, metrics } = await createInstance(t, { maxQueueTime: 50 })
   const { promise, resolve } = Promise.withResolvers()
 
   const holding = instance.call('hold', [promise])
@@ -228,6 +256,7 @@ test('objects reject new events when the oldest waiting one has waited too long'
   await holding
   strictEqual(await waiting, 'pong')
   strictEqual(await instance.call('ping', []), 'pong')
+  deepStrictEqual(metrics.overloaded, [{ namespace: 'Blocked', reason: 'queue_time' }])
 })
 
 test('queue limits can be disabled', async t => {
@@ -242,4 +271,23 @@ test('queue limits can be disabled', async t => {
   await holding
 
   ok((await Promise.all(waiting)).every(result => result === 'pong'))
+})
+
+test('objects report the CPU time of the synchronous part of each event', async t => {
+  const { instance, metrics } = await createInstance(t)
+
+  strictEqual(await instance.call('spin', [100]), 'done')
+  strictEqual(await instance.call('sleep', [100]), 'awake')
+
+  strictEqual(metrics.cpu.length, 2)
+  ok(metrics.cpu.every(({ namespace }) => namespace === 'Blocked'))
+
+  // A busy loop is CPU time, while waiting on a timer is not
+  const [spin, sleeping] = metrics.cpu.map(({ seconds }) => seconds)
+  ok(spin >= 0.05, `The busy loop took ${spin} seconds of CPU`)
+  ok(sleeping < 0.05, `The timer took ${sleeping} seconds of CPU`)
+
+  // Failed events are reported too
+  await rejects(instance.call('missing', []))
+  strictEqual(metrics.cpu.length, 3)
 })
