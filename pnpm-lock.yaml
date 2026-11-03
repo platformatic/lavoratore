@@ -192,7 +192,7 @@ importers:
         version: 3.75.1(supports-color@7.2.0)
       '@platformatic/globals':
         specifier: ^3.75.0
-        version: 3.75.0
+        version: 3.75.1
       ajv:
         specifier: ^8.12.0
         version: 8.20.0
@@ -247,7 +247,7 @@ importers:
         version: 3.75.1(supports-color@7.2.0)
       '@platformatic/globals':
         specifier: ^3.75.0
-        version: 3.75.0
+        version: 3.75.1
       '@platformatic/lavoratore':
         specifier: workspace:*
         version: link:../lavoratore
@@ -275,7 +275,7 @@ importers:
         version: 3.75.1(supports-color@7.2.0)
       '@platformatic/globals':
         specifier: ^3.75.0
-        version: 3.75.0
+        version: 3.75.1
       '@platformatic/sqlite-js-stream':
         specifier: ^0.2.1
         version: 0.2.1
