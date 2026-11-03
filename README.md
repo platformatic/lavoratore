@@ -30,6 +30,18 @@ pnpm lint
 
 The multi-instance tests run when `PLT_TESTS_VALKEY_URL` points to a Valkey server, on Linux.
 
+## Release
+
+The packages are published on npm as restricted packages of the `@platformatic` organization, by the
+[Publish](.github/workflows/publish.yml) workflow. Run it from the Actions tab with the version bump to apply
+(`patch`, `minor` or `major`): it runs the CI, bumps every package to the same version, regenerates the schemas
+and the types, commits and tags `v<version>` on `main`, and publishes with `pnpm -r publish`.
+
+The workflow authenticates to npm with [trusted publishing](https://docs.npmjs.com/trusted-publishers), so each
+package must have this repository and the `publish.yml` workflow configured as its trusted publisher on npm. The
+first version of a package has to be published by hand, since trusted publishers can only be configured on an
+existing package: `pnpm -r publish --access restricted` from a checkout of the tag.
+
 ## License
 
 Apache 2.0
