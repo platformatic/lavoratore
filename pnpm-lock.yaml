@@ -277,8 +277,8 @@ importers:
         specifier: ^3.75.0
         version: 3.75.0
       '@platformatic/sqlite-js-stream':
-        specifier: ^0.2.1
-        version: 0.2.1
+        specifier: ^0.3.0
+        version: 0.3.0
       '@platformatic/sqlite-js-stream-pg':
         specifier: ^0.2.1
         version: 0.2.1
@@ -912,6 +912,10 @@ packages:
 
   '@platformatic/sqlite-js-stream@0.2.1':
     resolution: {integrity: sha512-2xNwplwH0A9n3DpzyW5aJ9N1Pp5gNNfkzf+Y3zfrOomTq3bxmaiBl9oiYQWf2krw8tyRVCVu+4TdULrsbA4ckQ==}
+    engines: {node: '>=24'}
+
+  '@platformatic/sqlite-js-stream@0.3.0':
+    resolution: {integrity: sha512-a0oodmoFOJmwlEEhY93ueVW0/9l8SHxY0ZXbtFgh76F6AWr2nqrCL2oHKjRXqnoud0NBlY0CUUmeYp+VB1xrQw==}
     engines: {node: '>=24'}
 
   '@platformatic/telemetry@3.75.0':
@@ -3058,6 +3062,10 @@ snapshots:
       postgres: 3.4.9
 
   '@platformatic/sqlite-js-stream@0.2.1':
+    dependencies:
+      lz4js: 0.2.0
+
+  '@platformatic/sqlite-js-stream@0.3.0':
     dependencies:
       lz4js: 0.2.0
 
