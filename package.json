@@ -10,7 +10,7 @@
     "test": "pnpm -r --workspace-concurrency=1 test"
   },
   "devDependencies": {
-    "eslint": "9",
+    "eslint": "10",
     "neostandard": "^0.14.0"
   },
   "engines": {
