@@ -217,7 +217,7 @@ importers:
         version: link:../lavoratore-replication
       '@platformatic/node':
         specifier: ^3.75.0
-        version: 3.75.0(supports-color@7.2.0)
+        version: 3.75.1(supports-color@7.2.0)
       '@platformatic/runtime':
         specifier: ^3.75.0
         version: 3.75.0(supports-color@7.2.0)
@@ -893,8 +893,8 @@ packages:
     resolution: {integrity: sha512-b0sPoi66NoR9V1qQ1sZADldAeWC0bgrplNzj4Pp7KhQh5/oisNvU8CTC4RUrofIBADp5DLtoKMqIZfeHaxHqeA==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/node@3.75.0':
-    resolution: {integrity: sha512-fos3AtEAbN8ZxkyAHpRiRVWP6Xu93ElgSjHvbzaUT8wabb4aeUJPOU9HtsGmSm4feXhFGjhixVgfqkgioXs29Q==}
+  '@platformatic/node@3.75.1':
+    resolution: {integrity: sha512-lYdl8D98SfUOa+RVXD4N6ssSXT/0ydwIiF2oEVop+FLk7z31Kljpxtx2W8K+RXS6583Qxbvjen9sLMHLsixMZQ==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/prom-client@1.0.0':
@@ -3001,12 +3001,12 @@ snapshots:
       '@platformatic/prom-client': 1.0.0
       '@platformatic/promotel': 0.2.2
 
-  '@platformatic/node@3.75.0(supports-color@7.2.0)':
+  '@platformatic/node@3.75.1(supports-color@7.2.0)':
     dependencies:
-      '@platformatic/basic': 3.75.0(supports-color@7.2.0)
-      '@platformatic/foundation': 3.75.0(supports-color@7.2.0)
-      '@platformatic/generators': 3.75.0(supports-color@7.2.0)
-      '@platformatic/globals': 3.75.0
+      '@platformatic/basic': 3.75.1(supports-color@7.2.0)
+      '@platformatic/foundation': 3.75.1(supports-color@7.2.0)
+      '@platformatic/generators': 3.75.1(supports-color@7.2.0)
+      '@platformatic/globals': 3.75.1
       '@watchable/unpromise': 1.0.2
       json5: 2.2.3
       light-my-request: 6.8.0
