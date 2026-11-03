@@ -29,7 +29,7 @@
     "@platformatic/basic": "^3.75.0",
     "@platformatic/foundation": "^3.75.0",
     "@platformatic/globals": "^3.75.0",
-    "@platformatic/sqlite-js-stream": "^0.2.1",
+    "@platformatic/sqlite-js-stream": "^0.3.0",
     "@platformatic/sqlite-js-stream-pg": "^0.2.1",
     "postgres": "^3.4.9"
   },
