@@ -6,10 +6,6 @@ import { createApplicationKey, defaultSecret, namespaceKeyId } from './ids.js'
 
 export const defaultStoragePath = '.lavoratore/durable-objects'
 
-// The classes registered by Lavoratore itself, i.e. the KV namespaces and D1 databases, use names which are not valid
-// JavaScript identifiers, so they never clash with the classes of the Worker
-export const internalClassPrefix = '$lavoratore:'
-
 // The limits of SQLite-backed Durable Objects on Cloudflare, so that objects fail in the same way. The queue limits are
 // not published by Cloudflare.
 export const defaultLimits = {
@@ -123,10 +119,6 @@ export function resolveMigrations (application, migrations = []) {
   const steps = []
 
   const create = (className, sql) => {
-    if (className.startsWith(internalClassPrefix)) {
-      throw new Error(`The Durable Object class name "${className}" is reserved.`)
-    }
-
     if (classes.has(className)) {
       throw new Error(`The Durable Object class "${className}" is created more than once in the migrations.`)
     }
@@ -178,10 +170,7 @@ export function resolveMigrations (application, migrations = []) {
 }
 
 // Merges the Wrangler configuration with the application configuration, which takes precedence
-//
-// internal lists the classes registered by Lavoratore, as { className, Class, limits }. They are not exported by the
-// Worker, cannot be bound to Durable Object namespaces and have no migrations.
-export function resolveDurableObjectsConfig ({ application, applications, root, wrangler, options = {}, internal = [] }) {
+export function resolveDurableObjectsConfig ({ application, applications, root, wrangler, options = {} }) {
   const bindings = {}
 
   for (const { name, class_name: className, script_name: scriptName } of wrangler.durable_objects?.bindings ?? []) {
@@ -199,30 +188,11 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
   const { classes, steps } = resolveMigrations(application, migrations)
 
   for (const [name, { className, application: target }] of Object.entries(bindings)) {
-    if (className.startsWith(internalClassPrefix)) {
-      throw new Error(`The Durable Object binding "${name}" references the reserved class "${className}".`)
-    }
-
     if (target === application && !classes.has(className)) {
       throw new Error(
         `The Durable Object binding "${name}" references the class "${className}", which no migration created. Add it to "new_sqlite_classes" in the migrations.`
       )
     }
-  }
-
-  const limits = resolveLimits(options.limits)
-
-  for (const { className, Class, limits: overrides } of internal) {
-    classes.set(className, {
-      className,
-      originalName: className,
-      keyId: namespaceKeyId(application, className),
-      sql: true,
-      aliases: [],
-      internal: true,
-      Class,
-      limits: overrides ? overrides(limits) : limits
-    })
   }
 
   // Every name a class had is accepted, so that callers which are not yet aware of a rename keep working
@@ -248,7 +218,7 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
     steps,
     storagePath: resolve(root, options.storage?.path ?? defaultStoragePath),
     idleTimeout: options.idleTimeout ?? 70000,
-    limits,
+    limits: resolveLimits(options.limits),
     leaseTtl: options.placement?.leaseTtl ?? 10000,
     replication,
     placement: resolvePlacement(options.placement, replication !== null, applications),

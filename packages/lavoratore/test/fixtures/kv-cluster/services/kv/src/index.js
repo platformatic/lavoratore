@@ -1,4 +1,4 @@
-// Calls go to the threads of this member, which forward them to the member owning each shard of the namespace
+// Every thread of every member reads and writes the shared store directly
 export default {
   async fetch (request, env) {
     const { pathname, searchParams } = new URL(request.url)

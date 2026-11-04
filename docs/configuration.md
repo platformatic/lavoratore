@@ -31,11 +31,15 @@ Supported object properties:
 - **`workerLoaders`**: Names of the [Worker Loader](overview.md#dynamic-workers) bindings. Merged with `worker_loaders` from the Wrangler configuration file.
 - **`dynamicWorkerIdleTimeout`**: Milliseconds after which an idle [dynamic Worker](overview.md#dynamic-workers) with no requests in flight is stopped. `0` disables it. Default: `60000`.
 - **`crons`**: Cron expressions which invoke the `scheduled` handler. Overrides `triggers.crons` from the Wrangler configuration file.
-- **`kvNamespaces`**: [KV namespace](kv.md) bindings, as an object mapping the binding name to the ID of the namespace, or to an object with the following properties. Merged with `kv_namespaces` from the Wrangler configuration file, taking precedence. The namespaces are stored in Durable Objects, configured by `durableObjects`.
-  - **`id`**: The ID of the namespace. Default: the `id` in the Wrangler configuration file, or the binding name.
-  - **`shards`**: The number of Durable Objects storing the namespace, from 1 to 256 (see [sharding](kv.md#sharding)). It cannot be changed once the namespace has data. Default: `1`.
-  - **`application`**: The ID of the Watt application hosting the namespace, which must declare it too. Default: the current application.
-- **`durableObjects`**: Configures [Durable Objects](durable-objects.md), and the objects storing the [KV namespaces](kv.md). Supported object properties:
+- **`kvNamespaces`**: [KV namespace](kv.md) bindings, as an object mapping the binding name to the ID of the namespace, or to an object with the `id` property. Merged with `kv_namespaces` from the Wrangler configuration file, taking precedence. Default ID: the `id` in the Wrangler configuration file, or the binding name.
+- **`kv`**: Configures the [store of the KV namespaces](kv.md#stores). Supported object properties:
+  - **`store`**: A Postgres URL storing the namespaces of every Watt instance, with the `schema` and `tablePrefix` query parameters (`public` and `plt_kv` by default). When missing or empty, the namespaces are stored in SQLite in `path`.
+  - **`path`**: The folder of the SQLite databases, relative to the application root. Default: `.lavoratore/kv`.
+  - **`blobs`**: An S3 URL storing the values larger than `blobThreshold`, with the `region`, `endpoint` and `forcePathStyle` query parameters. Requires a Postgres `store`. When missing or empty, every value is stored in Postgres.
+  - **`blobThreshold`**: The size in bytes above which values are stored in `blobs`. Default: `1048576`.
+  - **`cache`**: `false`, `true` or `{ ttl, maxBytes }`: the [cache](kv.md#caching) of each thread, with the TTL in seconds of the reads which do not set `cacheTtl` (default `60`) and its size in bytes (default `67108864`). Default: enabled with Postgres, disabled with SQLite.
+  - **`sweepInterval`**: Milliseconds between the deletions of the expired entries, `0` to disable them. Default: `60000`.
+- **`durableObjects`**: Configures [Durable Objects](durable-objects.md). Supported object properties:
   - **`bindings`**: Namespace bindings, as an object mapping the binding name to a class name exported by this application, or to an object with the `className` and `application` (the ID of the Watt application exporting the class) properties. Merged with `durable_objects.bindings` from the Wrangler configuration file, taking precedence.
   - **`migrations`**: The migrations creating, renaming and deleting the classes exported by this application, in the [Wrangler format](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/). Overrides `migrations` from the Wrangler configuration file.
   - **`storage.path`**: The folder storing the object databases and the registry, relative to the application root. Default: `.lavoratore/durable-objects`.

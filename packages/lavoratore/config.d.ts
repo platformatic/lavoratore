@@ -1103,7 +1103,7 @@ export interface PlatformaticLavoratoreConfig {
      */
     crons?: string[];
     /**
-     * KV namespace bindings, mapping the binding name to the ID of the namespace, or to an object with the ID, the number of shards and the ID of the application hosting it. Merged with the "kv_namespaces" property of the Wrangler configuration file. Namespaces are stored in Durable Objects, configured by the "durableObjects" options.
+     * KV namespace bindings, mapping the binding name to the ID of the namespace, or to an object with the ID. Merged with the "kv_namespaces" property of the Wrangler configuration file. Bindings with the same ID use the same data, in every application using the same store.
      */
     kvNamespaces?: {
       [k: string]:
@@ -1113,15 +1113,47 @@ export interface PlatformaticLavoratoreConfig {
              * The ID of the namespace. Defaults to the "id" in the Wrangler configuration file, or to the binding name.
              */
             id?: string;
-            /**
-             * The number of Durable Objects storing the namespace. Keys are spread across them by their hash. It cannot be changed once the namespace has data.
-             */
-            shards?: number;
-            /**
-             * The ID of the application which hosts the namespace. Defaults to the current application.
-             */
-            application?: string;
           };
+    };
+    /**
+     * The store of the KV namespaces.
+     */
+    kv?: {
+      /**
+       * A Postgres URL, i.e. "postgres://user:password@host/database", storing the namespaces of every Watt instance. Its "schema" and "tablePrefix" query parameters set where the tables are created ("public" and "plt_kv" by default). When missing, the namespaces are stored in SQLite databases in "path", for a single Watt instance.
+       */
+      store?: string;
+      /**
+       * The folder of the SQLite databases, relative to the application root, when "store" is not set. Applications using the same folder share the namespaces.
+       */
+      path?: string;
+      /**
+       * An S3 URL, i.e. "s3://bucket/prefix", storing the values larger than "blobThreshold", with the "region", "endpoint" and "forcePathStyle" query parameters of the S3 replicas of Durable Objects. Requires a Postgres store. When missing, every value is stored in Postgres.
+       */
+      blobs?: string;
+      /**
+       * The size in bytes above which values are stored in "blobs".
+       */
+      blobThreshold?: number;
+      /**
+       * The cache of the entries read by each thread. Writes drop the keys from the caches of every thread. Enabled by default with Postgres, disabled with SQLite.
+       */
+      cache?:
+        | boolean
+        | {
+            /**
+             * Seconds an entry is cached for, unless the read sets "cacheTtl".
+             */
+            ttl?: number;
+            /**
+             * The size of the cache of each thread, in bytes.
+             */
+            maxBytes?: number;
+          };
+      /**
+       * Milliseconds between the deletions of the expired entries. 0 disables them: expired entries are still never returned.
+       */
+      sweepInterval?: number;
     };
     /**
      * Durable Objects bindings, hosted classes and storage.

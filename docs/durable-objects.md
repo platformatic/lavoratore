@@ -271,7 +271,7 @@ The [chat room fixture](../packages/lavoratore/test/fixtures/chat/services/chat/
 - When the thread or the member at the other side goes away, both ends receive a `close` event with code 1006 and `wasClean` set to `false`.
 - Objects can also connect to other servers, with `fetch()` and `Upgrade: websocket` or with `new WebSocket(url)`, as Workers do.
 - Listeners run inside the object, so the messages they send wait for the output gate, like results: they are sent once the writes made before them are committed, and replicated when the objects are replicated. Unlike on Cloudflare, the events of the WebSocket are not held by the input gate.
-- Between members, Cap'n Web encodes binary messages in base64, and Lavoratore limits each message to 64 MiB of text, so binary messages larger than about 48 MiB cannot cross members.
+- Between members, Cap'n Web encodes binary messages in base64 and limits each message to 32 MiB of text, so binary messages larger than about 24 MiB cannot cross members.
 
 ### Hibernation
 

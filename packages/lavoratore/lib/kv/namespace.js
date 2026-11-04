@@ -1,6 +1,3 @@
-import { DurableObjectNamespace } from '../durable/namespace.js'
-import { kvClassName } from './object.js'
-
 // The limits of Workers KV, see https://developers.cloudflare.com/kv/platform/limits/
 export const kvLimits = {
   maxKeyBytes: 512,
@@ -68,7 +65,8 @@ function toValue (bytes, type) {
         type: 'bytes',
         start (controller) {
           if (bytes.byteLength > 0) {
-            controller.enqueue(bytes)
+            // Enqueuing transfers the buffer, which the cache might still hold
+            controller.enqueue(bytes.slice())
           }
 
           controller.close()
@@ -177,18 +175,6 @@ function parseMetadata (metadata) {
   return metadata === null || metadata === undefined ? null : JSON.parse(metadata)
 }
 
-// FNV-1a over the UTF-8 bytes of the key
-function hashKey (key) {
-  let hash = 0x811c9dc5
-
-  for (const byte of encoder.encode(key)) {
-    hash ^= byte
-    hash = Math.imul(hash, 0x01000193)
-  }
-
-  return hash >>> 0
-}
-
 function encodeCursor (key) {
   return Buffer.from(key).toString('base64url')
 }
@@ -197,26 +183,23 @@ function decodeCursor (cursor) {
   return Buffer.from(String(cursor), 'base64url').toString()
 }
 
-// The env binding of a KV namespace. Each namespace is stored in one or more Durable Objects of an internal class of
-// the hosting application, its shards. Keys are assigned to a shard by their hash.
+function cacheTtlOf (options) {
+  return typeof options === 'object' && options !== null && options.cacheTtl !== undefined ? Number(options.cacheTtl) : undefined
+}
+
+// The env binding of a KV namespace. It holds no state: every thread reads and writes the store directly, through the
+// cache of its thread.
 export class KVNamespace {
   #id
-  #shards
-  #stubs
+  #backend
 
-  constructor ({ router, application, key, id, shards = 1 }) {
-    const namespace = new DurableObjectNamespace({ router, application, className: kvClassName, key })
-
+  constructor ({ id, backend }) {
     this.#id = id
-    this.#shards = shards
-    this.#stubs = Array.from({ length: shards }, (_, index) => ({
-      stub: namespace.getByName(`kv/${id}/${index}`),
-      layout: `${index}/${shards}`
-    }))
+    this.#backend = backend
   }
 
   get [kNamespace] () {
-    return { id: this.#id, shards: this.#shards }
+    return { id: this.#id }
   }
 
   get (key, options) {
@@ -247,16 +230,14 @@ export class KVNamespace {
       throw kvError('PUT', 413, `Value length of ${bytes.byteLength} exceeds limit of ${kvLimits.maxValueBytes}.`)
     }
 
-    const { stub, layout } = this.#shard(key)
-    await stub.put(layout, key, bytes, expiration, metadata)
+    await this.#backend.put(this.#id, key, bytes, expiration, metadata)
   }
 
   async delete (key) {
     key = String(key)
     validateKey('DELETE', key)
 
-    const { stub, layout } = this.#shard(key)
-    await stub.delete(layout, key)
+    await this.#backend.delete(this.#id, key)
   }
 
   async list (options = {}) {
@@ -279,7 +260,13 @@ export class KVNamespace {
       }
     }
 
-    const { keys, more } = await this.#list(prefix ? String(prefix) : null, cursor ? decodeCursor(cursor) : null, Math.trunc(limit), false)
+    const { keys, more } = await this.#backend.list(
+      this.#id,
+      prefix ? String(prefix) : null,
+      cursor ? decodeCursor(cursor) : null,
+      Math.trunc(limit),
+      false
+    )
 
     for (const key of keys) {
       if (key.metadata !== undefined) {
@@ -294,27 +281,13 @@ export class KVNamespace {
     return { keys, list_complete: true, cacheStatus: null }
   }
 
-  // The shards are listed in parallel, and their keys merged in order
-  async #list (prefix, after, limit, values) {
-    const results = await Promise.all(this.#stubs.map(({ stub, layout }) => stub.list(layout, prefix, after, limit, values)))
-
-    if (results.length === 1) {
-      return results[0]
-    }
-
-    const keys = results.flatMap(result => result.keys).sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)))
-    const more = keys.length > limit || results.some(result => result.more)
-
-    return { keys: keys.slice(0, limit), more }
-  }
-
   // Returns all the entries, with their values, in the format of "wrangler kv bulk put"
   async [kExport] () {
     const entries = []
     let after = null
 
     while (true) {
-      const { keys, more } = await this.#list(null, after, kvLimits.maxListKeys, true)
+      const { keys, more } = await this.#backend.list(this.#id, null, after, kvLimits.maxListKeys, true)
 
       for (const { name, value, expiration, metadata } of keys) {
         const entry = { key: name, value: Buffer.from(value).toString('base64'), base64: true }
@@ -338,36 +311,25 @@ export class KVNamespace {
     }
   }
 
-  // Writes the entries, already validated, grouped by shard and in batches
+  // Writes the entries, already validated, in batches
   async [kImport] (entries, batchSize = 1000) {
-    const groups = this.#stubs.map(() => [])
+    let batch = []
+    let bytes = 0
 
     for (const entry of entries) {
-      groups[this.#shardIndex(entry.key)].push(entry)
+      batch.push(entry)
+      bytes += entry.value.byteLength
+
+      if (batch.length >= batchSize || bytes >= kvLimits.maxValueBytes) {
+        await this.#backend.putMany(this.#id, batch)
+        batch = []
+        bytes = 0
+      }
     }
 
-    await Promise.all(
-      groups.map(async (group, index) => {
-        const { stub, layout } = this.#stubs[index]
-        let batch = []
-        let bytes = 0
-
-        for (const entry of group) {
-          batch.push(entry)
-          bytes += entry.value.byteLength
-
-          if (batch.length >= batchSize || bytes >= kvLimits.maxValueBytes) {
-            await stub.putMany(layout, batch)
-            batch = []
-            bytes = 0
-          }
-        }
-
-        if (batch.length > 0) {
-          await stub.putMany(layout, batch)
-        }
-      })
-    )
+    if (batch.length > 0) {
+      await this.#backend.putMany(this.#id, batch)
+    }
   }
 
   async #get (key, options, withMetadata) {
@@ -375,8 +337,7 @@ export class KVNamespace {
     validateKey('GET', key)
 
     const type = parseGetOptions('GET', options)
-    const { stub, layout } = this.#shard(key)
-    const entry = await stub.get(layout, key)
+    const [entry] = await this.#backend.getMany(this.#id, [key], cacheTtlOf(options))
 
     if (!withMetadata) {
       return entry ? toValue(entry.value, type) : null
@@ -410,33 +371,9 @@ export class KVNamespace {
       validateKey('GET_BULK', key)
     }
 
-    // One call per shard
-    const groups = new Map()
-
-    for (const key of keys) {
-      const index = this.#shardIndex(key)
-      let group = groups.get(index)
-
-      if (!group) {
-        group = []
-        groups.set(index, group)
-      }
-
-      group.push(key)
-    }
-
-    const entries = new Map()
-
-    await Promise.all(
-      Array.from(groups, async ([index, group]) => {
-        const { stub, layout } = this.#stubs[index]
-        const values = await stub.getMany(layout, group)
-
-        for (let i = 0; i < group.length; i++) {
-          entries.set(group[i], values[i])
-        }
-      })
-    )
+    const unique = [...new Set(keys)]
+    const values = await this.#backend.getMany(this.#id, unique, cacheTtlOf(options))
+    const entries = new Map(unique.map((key, i) => [key, values[i]]))
 
     const result = new Map()
     let size = 0
@@ -466,13 +403,5 @@ export class KVNamespace {
     }
 
     return result
-  }
-
-  #shardIndex (key) {
-    return this.#shards === 1 ? 0 : hashKey(key) % this.#shards
-  }
-
-  #shard (key) {
-    return this.#stubs[this.#shardIndex(key)]
   }
 }

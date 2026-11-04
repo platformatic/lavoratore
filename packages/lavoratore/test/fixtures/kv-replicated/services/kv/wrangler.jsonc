@@ -1,5 +1,0 @@
-{
-  "name": "kv",
-  "main": "src/index.js",
-  "kv_namespaces": [{ "binding": "KV", "id": "cluster" }]
-}

@@ -3,12 +3,13 @@
   "lavoratore": {
     "services": { "OTHER": "other" },
     "kvNamespaces": {
-      "SHARDED": { "shards": 4 }
+      "OTHER_NAMESPACE": "other-namespace"
     },
-    "durableObjects": {
-      "storage": { "path": "{PLT_TESTS_DO_STORAGE}" },
-      "placement": { "leaseTtl": 2000 },
-      "idleTimeout": 500
+    "kv": {
+      "store": "{PLT_TESTS_KV_STORE}",
+      "path": "{PLT_TESTS_KV_STORAGE}",
+      "blobs": "{PLT_TESTS_KV_BLOBS}",
+      "blobThreshold": 1024
     }
   }
 }

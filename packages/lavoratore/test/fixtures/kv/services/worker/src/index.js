@@ -81,7 +81,7 @@ export default {
       }
 
       if (pathname === '/other') {
-        return env.OTHER.fetch(new Request(`http://other/?key=${searchParams.get('key')}`))
+        return env.OTHER.fetch(new Request(`http://other/?${searchParams}`, { method: request.method }))
       }
 
       return new Response('Not found', { status: 404 })

@@ -1,45 +1,61 @@
 import { deepStrictEqual, throws } from 'node:assert'
+import { resolve } from 'node:path'
 import { test } from 'node:test'
-import { resolveDurableObjectsConfig } from '../lib/durable/config.js'
-import { resolveKVNamespaces } from '../lib/kv/config.js'
+import { resolveKVConfig, resolveKVNamespaces } from '../lib/kv/config.js'
 
 test('KV namespaces are read from Wrangler and from the application configuration', () => {
   const wrangler = {
     kv_namespaces: [
       { binding: 'CACHE', id: 'abc', preview_id: 'preview' },
       { binding: 'PROVISIONED' },
-      { binding: 'SHARDED', id: 'sharded' }
+      { binding: 'OVERRIDDEN', id: 'wrangler' }
     ]
   }
 
-  deepStrictEqual(
-    resolveKVNamespaces({
-      application: 'app',
-      wrangler,
-      options: { SHARDED: { shards: 16 }, EXTRA: 'extra', REMOTE: { id: 'remote', application: 'other' } }
-    }),
-    {
-      CACHE: { id: 'abc', shards: 1, application: 'app' },
-      PROVISIONED: { id: 'PROVISIONED', shards: 1, application: 'app' },
-      SHARDED: { id: 'sharded', shards: 16, application: 'app' },
-      EXTRA: { id: 'extra', shards: 1, application: 'app' },
-      REMOTE: { id: 'remote', shards: 1, application: 'other' }
-    }
-  )
-
-  throws(() => resolveKVNamespaces({ application: 'app', wrangler: {}, options: { KV: { shards: 0 } } }), {
-    message: 'The KV namespace "KV" must have between 1 and 256 shards.'
+  deepStrictEqual(resolveKVNamespaces({ wrangler, options: { OVERRIDDEN: { id: 'mine' }, EXTRA: 'extra', DEFAULT: {} } }), {
+    CACHE: { id: 'abc' },
+    PROVISIONED: { id: 'PROVISIONED' },
+    OVERRIDDEN: { id: 'mine' },
+    EXTRA: { id: 'extra' },
+    DEFAULT: { id: 'DEFAULT' }
   })
 })
 
-test('The internal classes cannot be used by the Worker', () => {
-  throws(
-    () => resolveDurableObjectsConfig({ application: 'app', root: '/', wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['$lavoratore:kv'] }] } }),
-    { message: 'The Durable Object class name "$lavoratore:kv" is reserved.' }
+test('The KV store defaults to SQLite, without a cache', () => {
+  deepStrictEqual(resolveKVConfig({ root: '/app' }), {
+    url: null,
+    path: resolve('/app', '.lavoratore/kv'),
+    blobs: null,
+    blobThreshold: 1048576,
+    cache: null,
+    sweepInterval: 60000
+  })
+
+  // Empty values come from missing environment variables
+  deepStrictEqual(resolveKVConfig({ root: '/app', options: { store: '', blobs: '', path: 'data' } }).path, resolve('/app', 'data'))
+})
+
+test('The Postgres KV store is cached by default, and can use S3 for large values', () => {
+  deepStrictEqual(
+    resolveKVConfig({ root: '/app', options: { store: 'postgres://localhost/db', blobs: 's3://bucket/kv', blobThreshold: 4096 } }),
+    {
+      url: 'postgres://localhost/db',
+      path: null,
+      blobs: 's3://bucket/kv',
+      blobThreshold: 4096,
+      cache: { ttl: 60, maxBytes: 67108864 },
+      sweepInterval: 60000
+    }
   )
 
-  throws(
-    () => resolveDurableObjectsConfig({ application: 'app', root: '/', wrangler: {}, options: { bindings: { KV: { className: '$lavoratore:kv', application: 'other' } } } }),
-    { message: 'The Durable Object binding "KV" references the reserved class "$lavoratore:kv".' }
-  )
+  deepStrictEqual(resolveKVConfig({ root: '/app', options: { store: 'postgres://localhost/db', cache: false } }).cache, null)
+  deepStrictEqual(resolveKVConfig({ root: '/app', options: { cache: { ttl: 300 } } }).cache, { ttl: 300, maxBytes: 67108864 })
+
+  throws(() => resolveKVConfig({ root: '/app', options: { store: 'mysql://localhost/db' } }), {
+    message: 'Unsupported KV store URL "mysql://…": only Postgres URLs are supported.'
+  })
+  throws(() => resolveKVConfig({ root: '/app', options: { blobs: 's3://bucket/kv' } }), { message: 'The KV blob store requires a Postgres store.' })
+  throws(() => resolveKVConfig({ root: '/app', options: { store: 'postgres://localhost/db', blobs: 'https://bucket' } }), {
+    message: 'Unsupported KV blob store URL "https://…": only S3 URLs are supported.'
+  })
 })

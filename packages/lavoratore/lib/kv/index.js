@@ -62,7 +62,7 @@ export function parseKVEntries (data) {
 
 // Imports the output of "wrangler kv key list" plus the values, i.e. the JSON array accepted by "wrangler kv bulk put":
 // [{ key, value, expiration?, expiration_ttl?, metadata?, base64? }]. Existing keys are overwritten. The entries are
-// validated before anything is written, and are written in batches, each atomic in its shard.
+// validated before anything is written, and are written in batches, each atomic.
 export async function importKV (namespace, data) {
   assertNamespace(namespace)
 

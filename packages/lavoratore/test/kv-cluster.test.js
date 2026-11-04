@@ -1,85 +1,69 @@
-import { backends } from '@platformatic/lavoratore-replication/test/backends.js'
-import { deepStrictEqual, strictEqual } from 'node:assert'
-import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { deepStrictEqual, ok, strictEqual } from 'node:assert'
 import { test } from 'node:test'
 import { request } from 'undici'
-import { createCluster, getJSON, valkeyUrl } from './cluster.js'
-
-// Members listen on the same port from all their threads, which requires SO_REUSEPORT
-const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : process.platform !== 'linux' ? 'Linux only' : false
-
-// Replicas outlive the tests
-const run = randomUUID().slice(0, 8)
+import { createCluster, getJSON, waitFor } from './cluster.js'
+import { isolateKVStore, kvStores } from './kv-stores.js'
 
 async function put (member, key, value) {
   const { statusCode, body } = await request(`${member.url}/put?key=${encodeURIComponent(key)}`, { method: 'POST', body: value })
   strictEqual(statusCode, 200, await body.text())
 }
 
-test('KV namespaces are shared by the members, with their shards placed across them', { skip }, async t => {
-  const cluster = await createCluster(t, 'kv-cluster')
-  const members = await Promise.all([cluster.start(), cluster.start(), cluster.start()])
-  const keys = Array.from({ length: 30 }, (_, i) => `key-${String(i).padStart(2, '0')}`)
+async function listAll (member, prefix, limit) {
+  const listed = []
+  let cursor = ''
 
-  // Writes from every member
-  await Promise.all(keys.map((key, i) => put(members[i % 3], key, `value of ${key}`)))
+  while (true) {
+    const result = await getJSON(member, `/list?prefix=${prefix}&limit=${limit}&cursor=${cursor}`)
+    listed.push(...result.keys.map(key => key.name))
 
-  // Reads from every member see every write
-  for (const member of members) {
-    for (const key of keys) {
-      const { value } = await getJSON(member, `/get?key=${key}`)
-      strictEqual(value, `value of ${key}`)
+    if (result.list_complete) {
+      return listed
     }
+
+    cursor = result.cursor
   }
+}
 
-  // Lists merge the shards, wherever they are
-  for (const member of members) {
-    const listed = []
-    let cursor = ''
+// Watt instances sharing a Postgres store, with no coordination between them
+for (const store of kvStores.filter(({ shared }) => shared)) {
+  test(`KV namespaces are shared by the Watt instances using the same store (${store.name})`, { skip: store.skip }, async t => {
+    Object.assign(process.env, await isolateKVStore(t, store))
 
-    while (true) {
-      const result = await getJSON(member, `/list?prefix=key-&limit=7&cursor=${cursor}`)
-      listed.push(...result.keys.map(key => key.name))
+    const cluster = await createCluster(t, 'kv-cluster')
+    const members = await Promise.all([cluster.start(), cluster.start(), cluster.start()])
+    const keys = Array.from({ length: 30 }, (_, i) => `key-${String(i).padStart(2, '0')}`)
 
-      if (result.list_complete) {
-        break
+    // Writes from every member, some large enough for the blob store
+    await Promise.all(keys.map((key, i) => put(members[i % 3], key, i % 5 === 0 ? key.repeat(200) : `value of ${key}`)))
+
+    // Reads from every member see every write
+    for (const member of members) {
+      for (const [i, key] of keys.entries()) {
+        const { value, metadata } = await getJSON(member, `/get?key=${key}`)
+        strictEqual(value, i % 5 === 0 ? key.repeat(200) : `value of ${key}`)
+        strictEqual(metadata.member, members[i % 3].memberId)
       }
-
-      cursor = result.cursor
     }
 
-    deepStrictEqual(listed, keys)
-  }
+    // A list is one query, wherever it runs
+    for (const member of members) {
+      deepStrictEqual(await listAll(member, 'key-', 7), keys)
+    }
 
-  await getJSON(members[1], '/delete?key=key-00')
-  strictEqual((await getJSON(members[2], '/get?key=key-00')).value, null)
-})
+    // The caches of the other members drop the keys written or deleted elsewhere
+    await getJSON(members[2], '/get?key=key-01')
+    await put(members[0], 'key-01', 'updated')
+    ok(await waitFor(async () => (await getJSON(members[2], '/get?key=key-01')).value === 'updated', 5000))
 
-for (const backend of backends) {
-  const { name } = backend
-  const skipReplicated = backend.skip || skip
+    await getJSON(members[2], '/get?key=key-02')
+    await getJSON(members[1], '/delete?key=key-02')
+    ok(await waitFor(async () => (await getJSON(members[2], '/get?key=key-02')).value === null, 5000))
 
-  test(`KV namespaces are restored from the replica when their member restarts with empty storage (${name})`, { skip: skipReplicated }, async t => {
-    process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `kv-${name}-${run}`)
-
-    const cluster = await createCluster(t, 'kv-replicated')
-    const member = await cluster.start()
-
-    await put(member, 'replicated', 'survives')
-    await put(member, 'another', 'one')
-    deepStrictEqual(await getJSON(member, '/get?key=replicated'), { value: 'survives', metadata: { member: member.memberId }, cacheStatus: null })
-
-    await member.close()
-
-    // Same identity, new volume: the shards are restored from the replica
-    const storage = await mkdtemp(join(tmpdir(), 'lavoratore-cluster-'))
-    t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
-
-    const restarted = await cluster.start({ memberId: member.memberId, port: member.port, storage })
-    strictEqual((await getJSON(restarted, '/get?key=replicated')).value, 'survives')
-    deepStrictEqual((await getJSON(restarted, '/list')).keys.map(key => key.name), ['another', 'replicated'])
+    // No member owns anything: the others keep reading and writing every key when one dies
+    await members[0].kill()
+    await put(members[1], 'key-00', 'after the crash')
+    strictEqual((await getJSON(members[2], '/get?key=key-03')).value, 'value of key-03')
+    ok(await waitFor(async () => (await getJSON(members[2], '/get?key=key-00')).value === 'after the crash', 5000))
   })
 }

@@ -18,7 +18,7 @@ Class based Workers extending `WorkerEntrypoint` from `cloudflare:workers` are s
 
 The Worker runs inside the Watt worker thread, on Node.js. Incoming requests are converted to Fetch API `Request` objects and handed to the `fetch` handler, with no additional processes or network hops. Node.js APIs and the Platformatic globals are available to the Worker.
 
-[Durable Objects](durable-objects.md) are supported, on a single Watt instance or across several, with optional replication to Postgres or S3, and so are [Workers KV](kv.md), stored in Durable Objects, and [WebSockets](#websockets). D1, R2 and Queues bindings are not supported.
+[Durable Objects](durable-objects.md) are supported, on a single Watt instance or across several, with optional replication to Postgres or S3, and so are [Workers KV](kv.md), stored in SQLite or Postgres, and [WebSockets](#websockets). D1, R2 and Queues bindings are not supported.
 
 ## Getting Started
 
