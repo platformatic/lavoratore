@@ -38,6 +38,7 @@
   },
   "homepage": "https://github.com/platformatic/lavoratore#readme",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1161.0",
     "@iarna/toml": "^2.2.5",
     "@platformatic/basic": "^3.75.0",
     "@platformatic/coordinator": "^0.5.2",

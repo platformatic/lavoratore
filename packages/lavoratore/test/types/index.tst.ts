@@ -12,7 +12,22 @@ import {
   schemaComponents,
   version
 } from '../../index.js'
-import { DurableObject, type DurableObjectNamespace, type DurableObjectState, type WebSocket, WebSocketPair, WebSocketRequestResponsePair, WorkerEntrypoint, env } from '../../lib/shims/workers.js'
+import {
+  DurableObject,
+  type DurableObjectNamespace,
+  type DurableObjectState,
+  type R2Bucket,
+  type R2MultipartUpload,
+  type R2Object,
+  type R2ObjectBody,
+  type R2Objects,
+  type R2UploadedPart,
+  type WebSocket,
+  WebSocketPair,
+  WebSocketRequestResponsePair,
+  WorkerEntrypoint,
+  env
+} from '../../lib/shims/workers.js'
 
 test('Lavoratore public types', () => {
   const config = {} as PlatformaticLavoratoreConfig
@@ -106,4 +121,46 @@ test('WebSocket Hibernation API types', () => {
   expect(ctx.setHibernatableWebSocketEventTimeout(1000)).type.toBe<void>()
   expect(ctx.acceptWebSocket).type.not.toBeCallableWith({} as WebSocket, 'tag')
   expect(new WebSocketRequestResponsePair('a', 'b').response).type.toBe<string>()
+})
+
+test('R2 types', async () => {
+  const bucket = env.BUCKET as R2Bucket
+
+  expect(bucket.head('key')).type.toBe<Promise<R2Object | null>>()
+  expect(bucket.get('key')).type.toBe<Promise<R2ObjectBody | null>>()
+  expect(bucket.get('key', { range: { offset: 1, length: 2 } })).type.toBe<Promise<R2ObjectBody | null>>()
+  expect(bucket.get('key', { range: new Headers() })).type.toBe<Promise<R2ObjectBody | null>>()
+  expect(bucket.get('key', { onlyIf: { etagMatches: 'abc' } })).type.toBe<Promise<R2ObjectBody | R2Object | null>>()
+  expect(bucket.get('key', { onlyIf: new Headers() })).type.toBe<Promise<R2ObjectBody | R2Object | null>>()
+  expect(bucket.put('key', 'value')).type.toBe<Promise<R2Object>>()
+  expect(bucket.put('key', new ReadableStream(), { httpMetadata: new Headers(), customMetadata: { a: 'b' }, sha256: 'abc' })).type.toBe<Promise<R2Object>>()
+  expect(bucket.put('key', null, { onlyIf: { etagDoesNotMatch: '*' } })).type.toBe<Promise<R2Object | null>>()
+  expect(bucket.delete(['a', 'b'])).type.toBe<Promise<void>>()
+  expect(bucket.list({ prefix: 'a/', delimiter: '/', include: ['httpMetadata'] })).type.toBe<Promise<R2Objects>>()
+  expect(bucket.list).type.not.toBeCallableWith({ include: ['other'] })
+  expect(bucket.get).type.not.toBeCallableWith('key', { range: { suffix: 1, offset: 'a' } })
+  expect(bucket.createMultipartUpload('key', { httpMetadata: { contentType: 'text/plain' } })).type.toBe<Promise<R2MultipartUpload>>()
+  expect(bucket.resumeMultipartUpload('key', 'id')).type.toBe<R2MultipartUpload>()
+
+  const object = await bucket.get('key')
+
+  if (object) {
+    expect(object.body).type.toBe<ReadableStream<Uint8Array>>()
+    expect(object.json<{ a: number }>()).type.toBe<Promise<{ a: number }>>()
+    expect(object.text()).type.toBe<Promise<string>>()
+    expect(object.checksums.toJSON().md5).type.toBe<string | undefined>()
+    expect(object.httpEtag).type.toBe<string>()
+    expect(object.writeHttpMetadata(new Headers())).type.toBe<void>()
+  }
+
+  const listed = await bucket.list()
+
+  if (listed.truncated) {
+    expect(listed.cursor).type.toBe<string>()
+  }
+
+  const upload = await bucket.createMultipartUpload('key')
+  expect(upload.uploadPart(1, 'value')).type.toBe<Promise<R2UploadedPart>>()
+  expect(upload.complete([{ partNumber: 1, etag: 'abc' }])).type.toBe<Promise<R2Object>>()
+  expect(upload.abort()).type.toBe<Promise<void>>()
 })

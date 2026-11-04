@@ -175,6 +175,9 @@ importers:
 
   packages/lavoratore:
     dependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3.1161.0
+        version: 3.1161.0
       '@iarna/toml':
         specifier: ^2.2.5
         version: 2.2.5
