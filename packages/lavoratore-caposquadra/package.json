@@ -3,6 +3,11 @@
   "version": "0.1.1",
   "description": "Coordinator members and alarm schedulers of Platformatic Lavoratore Durable Objects",
   "main": "index.js",
+  "files": [
+    "index.js",
+    "schema.json",
+    "lib"
+  ],
   "type": "module",
   "exports": {
     ".": "./index.js",
