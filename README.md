@@ -6,6 +6,8 @@ Workers using the `export default { fetch, scheduled }` interface, or a class ex
 
 Durable Objects are supported, with SQLite storage, alarms, migrations and WebSockets with the Hibernation API, on a single Watt instance or across several with Valkey, and can be replicated to Postgres or S3. The limits of Cloudflare's SQLite-backed Durable Objects are enforced by default. See [Durable Objects](docs/durable-objects.md).
 
+Queues are supported, with batching, retries, delays and dead letter queues, stored by Durable Objects so they inherit their placement, replication and failover. See [Queues](docs/queues.md).
+
 ## Install
 
 Lavoratore requires Node.js 24.15 or later.
@@ -16,7 +18,7 @@ npm install @platformatic/lavoratore
 
 ## Configuration
 
-See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md) and the [configuration reference](docs/configuration.md).
+See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md), [Queues](docs/queues.md) and the [configuration reference](docs/configuration.md).
 
 ## Development
 

@@ -2,18 +2,22 @@ import { importFile } from '@platformatic/basic'
 import { ensureLoggableError } from '@platformatic/foundation'
 import { DurableObjectHost } from './durable/host.js'
 import { createMetrics } from './durable/metrics.js'
+import { idFromName } from './durable/ids.js'
 import { DurableObjectNamespace } from './durable/namespace.js'
 import { DurableObjectRouter } from './durable/router.js'
 import { createExports, instantiateEntrypoint, isEntrypointClass } from './entrypoints.js'
 import { registerWorkersModule } from './hooks.js'
 import { WorkerLoader } from './loader.js'
+import { kQueueClass, queueObjectName } from './queues/config.js'
+import { createQueueClass } from './queues/object.js'
+import { WorkerQueue } from './queues/producer.js'
 import { RpcManager } from './rpc.js'
 import { installWebSocketGlobals, setWebSocketHooks } from './shims/websocket.js'
 import { createExecutionContext, drainWaitUntil, env } from './shims/workers.js'
 import { wrapFetchForWebSockets } from './websocket.js'
 
 // Bindings which are not supported
-const unsupportedBindings = ['kv_namespaces', 'd1_databases', 'r2_buckets', 'queues']
+const unsupportedBindings = ['kv_namespaces', 'd1_databases', 'r2_buckets']
 
 export class WorkerRunner {
   #entrypoint
@@ -28,11 +32,12 @@ export class WorkerRunner {
   #rpc
   #loader
   #durableObjects
+  #queues
   #metrics
   #router
   #host
 
-  constructor ({ entrypoint, wrangler, vars, services, loaders, dynamicWorkerIdleTimeout, durableObjects, prometheus, logger }) {
+  constructor ({ entrypoint, wrangler, vars, services, loaders, dynamicWorkerIdleTimeout, durableObjects, queues, prometheus, logger }) {
     this.#entrypoint = entrypoint
     this.#wrangler = wrangler
     this.#vars = vars
@@ -42,6 +47,7 @@ export class WorkerRunner {
     this.#rpc = new RpcManager(logger)
     this.#loader = new WorkerLoader({ logger, idleTimeout: dynamicWorkerIdleTimeout })
     this.#durableObjects = durableObjects
+    this.#queues = queues
     this.#metrics = createMetrics(prometheus)
   }
 
@@ -89,6 +95,16 @@ export class WorkerRunner {
           key: durableObjects.getApplicationKey(application)
         })
       }
+
+      for (const [binding, { queue, application, deliveryDelay }] of Object.entries(this.#queues?.producers ?? {})) {
+        env[binding] = new WorkerQueue({
+          router: this.#router,
+          application,
+          queue,
+          deliveryDelay,
+          key: durableObjects.getApplicationKey(application)
+        })
+      }
     }
 
     registerWorkersModule()
@@ -103,7 +119,23 @@ export class WorkerRunner {
     this.#exports = createExports(this.#module, env)
 
     if (durableObjects?.classes.size > 0) {
+      const internalClasses = new Map()
+
+      if (this.#queues?.hosted.size > 0) {
+        internalClasses.set(
+          kQueueClass,
+          createQueueClass({
+            queues: this.#queues,
+            invokeHandler: batch => this.#invoke('queue', batch),
+            router: this.#router,
+            getApplicationKey: application => durableObjects.getApplicationKey(application),
+            logger: this.#logger
+          })
+        )
+      }
+
       this.#host = new DurableObjectHost({
+        internalClasses,
         config: durableObjects,
         module: this.#module,
         env,
@@ -117,6 +149,7 @@ export class WorkerRunner {
       this.#metrics.setInstancesProvider(() => this.#host.instances)
       this.#metrics.setHibernatedProvider(() => this.#host.hibernated)
       await this.#host.start()
+      this.#wakeQueues()
     }
 
     this.#rpc.serve(this.#createRpcMain.bind(this))
@@ -136,6 +169,21 @@ export class WorkerRunner {
     this.#router?.close()
     await this.#loader.close()
     await drainWaitUntil()
+  }
+
+  // Activates the queues consumed by the application, so that the messages sent while no consumer was running, or whose
+  // delivery was interrupted by a restart, are delivered
+  #wakeQueues () {
+    const application = this.#durableObjects.application
+    const key = this.#durableObjects.getApplicationKey(application)
+
+    for (const queue of this.#queues?.consumers.keys() ?? []) {
+      const name = queueObjectName(queue)
+
+      this.#router.invoke(application, kQueueClass, idFromName(key, name), name, 'wake', [queue]).catch(err => {
+        this.#logger.warn({ err: ensureLoggableError(err), queue }, 'Cannot activate a queue.')
+      })
+    }
   }
 
   // As in Workers, each RPC session gets a new instance of the entrypoint class

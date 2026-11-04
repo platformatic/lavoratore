@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "services": { "CONSUMER": "consumer" },
+    "queues": {
+      "applications": { "jobs": "consumer", "paused": "consumer" }
+    }
+  }
+}

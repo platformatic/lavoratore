@@ -170,7 +170,9 @@ export function resolveMigrations (application, migrations = []) {
 }
 
 // Merges the Wrangler configuration with the application configuration, which takes precedence
-export function resolveDurableObjectsConfig ({ application, applications, root, wrangler, options = {} }) {
+// internalClasses are the names of the classes Lavoratore registers to implement other bindings on Durable Objects, such
+// as queues. Their names are not valid JavaScript identifiers, so they never clash with the classes of the Worker.
+export function resolveDurableObjectsConfig ({ application, applications, root, wrangler, options = {}, internalClasses = [] }) {
   const bindings = {}
 
   for (const { name, class_name: className, script_name: scriptName } of wrangler.durable_objects?.bindings ?? []) {
@@ -186,6 +188,10 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
 
   const migrations = options.migrations ?? wrangler.migrations ?? []
   const { classes, steps } = resolveMigrations(application, migrations)
+
+  for (const className of internalClasses) {
+    classes.set(className, { className, originalName: className, keyId: namespaceKeyId(application, className), sql: true, aliases: [], internal: true })
+  }
 
   for (const [name, { className, application: target }] of Object.entries(bindings)) {
     if (target === application && !classes.has(className)) {

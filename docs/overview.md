@@ -18,7 +18,7 @@ Class based Workers extending `WorkerEntrypoint` from `cloudflare:workers` are s
 
 The Worker runs inside the Watt worker thread, on Node.js. Incoming requests are converted to Fetch API `Request` objects and handed to the `fetch` handler, with no additional processes or network hops. Node.js APIs and the Platformatic globals are available to the Worker.
 
-[Durable Objects](durable-objects.md) are supported, on a single Watt instance or across several, with optional replication to Postgres or S3, and so are [WebSockets](#websockets). KV, D1, R2 and Queues bindings are not supported.
+[Durable Objects](durable-objects.md) are supported, on a single Watt instance or across several, with optional replication to Postgres or S3, and so are [Queues](queues.md), built on Durable Objects, and [WebSockets](#websockets). KV, D1 and R2 bindings are not supported.
 
 ## Getting Started
 
@@ -66,9 +66,10 @@ A [Wrangler configuration file](https://developers.cloudflare.com/workers/wrangl
 - `services`
 - `worker_loaders`
 - `durable_objects` and `migrations`, see [Durable Objects](durable-objects.md)
+- `queues`, see [Queues](queues.md)
 - `env`, selected via `lavoratore.environment`
 
-Other properties, including the KV, D1, R2 and Queues bindings, are ignored.
+Other properties, including the KV, D1 and R2 bindings, are ignored.
 
 In development, local secrets are loaded from `.dev.vars` (or `.dev.vars.<environment>`), as in Wrangler.
 
@@ -294,6 +295,10 @@ WebSockets are not supported through service bindings, whose `fetch()` rejects u
 ## Durable Objects
 
 See the [Durable Objects](durable-objects.md) page.
+
+## Queues
+
+See the [Queues](queues.md) page.
 
 ## Cron triggers
 

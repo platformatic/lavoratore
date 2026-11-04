@@ -1,0 +1,12 @@
+{
+  "name": "front",
+  "main": "src/index.js",
+  "queues": {
+    "producers": [
+      { "binding": "JOBS", "queue": "jobs" },
+      // The default delay of the messages of the binding
+      { "binding": "DELAYED", "queue": "jobs", "delivery_delay": 2 },
+      { "binding": "PAUSED", "queue": "paused" }
+    ]
+  }
+}

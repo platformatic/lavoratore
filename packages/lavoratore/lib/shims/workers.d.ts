@@ -18,6 +18,8 @@ export declare class WorkerEntrypoint<Env = Record<string, unknown>> extends Rpc
   constructor (ctx: ExecutionContext, env: Env)
   ctx: ExecutionContext
   env: Env
+  fetch? (request: Request): Response | Promise<Response>
+  queue? (batch: MessageBatch): void | Promise<void>
 }
 
 export interface WebSocketErrorEvent extends Event {
@@ -184,4 +186,54 @@ export declare class WorkflowEntrypoint<Env = Record<string, unknown>> extends R
   constructor (ctx: ExecutionContext, env: Env)
   ctx: ExecutionContext
   env: Env
+}
+
+export type QueueContentType = 'text' | 'bytes' | 'json' | 'v8'
+
+export interface QueueSendOptions {
+  contentType?: QueueContentType
+  delaySeconds?: number
+}
+
+export interface QueueSendBatchOptions {
+  delaySeconds?: number
+}
+
+export interface MessageSendRequest<Body = unknown> {
+  body: Body
+  contentType?: QueueContentType
+  delaySeconds?: number
+}
+
+// The env binding of a queue producer
+export interface Queue<Body = unknown> {
+  send (body: Body, options?: QueueSendOptions): Promise<void>
+  sendBatch (messages: Iterable<MessageSendRequest<Body>>, options?: QueueSendBatchOptions): Promise<void>
+}
+
+export interface QueueRetryOptions {
+  delaySeconds?: number
+}
+
+export interface Message<Body = unknown> {
+  readonly id: string
+  readonly timestamp: Date
+  readonly body: Body
+  readonly attempts: number
+  ack (): void
+  retry (options?: QueueRetryOptions): void
+}
+
+export interface MessageBatch<Body = unknown> {
+  readonly queue: string
+  readonly messages: readonly Message<Body>[]
+  ackAll (): void
+  retryAll (options?: QueueRetryOptions): void
+}
+
+// The handlers of an object based Worker
+export interface ExportedHandler<Env = Record<string, unknown>, QueueBody = unknown> {
+  fetch? (request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response>
+  scheduled? (controller: { cron: string, scheduledTime: number, type: 'scheduled', noRetry (): void }, env: Env, ctx: ExecutionContext): void | Promise<void>
+  queue? (batch: MessageBatch<QueueBody>, env: Env, ctx: ExecutionContext): void | Promise<void>
 }

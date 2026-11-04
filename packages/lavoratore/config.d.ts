@@ -164,8 +164,8 @@ export interface PlatformaticLavoratoreConfig {
         /**
          * @minItems 1
          */
-        allow?: [string, ...string[]];
-        ignore?: string[];
+        allow?: [string, ...string[]] | null;
+        ignore?: string[] | null;
       }
     | boolean
     | string;
@@ -206,9 +206,108 @@ export interface PlatformaticLavoratoreConfig {
             }
         )[];
     basePath?: string;
-    services?: {
+    services?: ({
       [k: string]: unknown;
-    }[];
+    } & {
+      id?: string;
+      enabled?:
+        | boolean
+        | string
+        | {
+            [k: string]: boolean;
+          };
+      path?: string;
+      config?: string;
+      url?: string;
+      gitBranch?: string;
+      useHttp?: boolean;
+      websocket?: boolean;
+      reuseTcpPorts?: boolean;
+      workers?:
+        | number
+        | string
+        | {
+            static?: number;
+            minimum?: number;
+            maximum?: number;
+            scaleUpELU?: number;
+            scaleDownELU?: number;
+            [k: string]: unknown;
+          };
+      health?: {
+        enabled?: boolean | string;
+        interval?: number | string;
+        gracePeriod?: number | string;
+        maxUnhealthyChecks?: number | string;
+        maxELU?: number | string;
+        maxEventLoopDelay?: number | string;
+        maxEventLoopDelayP99?: number | string;
+        maxHeapUsed?: number | string;
+        maxHeapTotal?: number | string;
+        maxYoungGeneration?: number | string;
+        codeRangeSize?: number | string;
+        bufferPoolSize?: number | string;
+        defaultHighWaterMark?: number | string;
+      };
+      /**
+       * Overrides the runtime-level restartOnError for this application. Set to false or 0 to never restart the application when it crashes, a positive number to wait that amount of milliseconds between restarts, or true to use the default delay.
+       */
+      restartOnError?: boolean | number;
+      dependencies?: string[];
+      arguments?: string[];
+      env?: {
+        [k: string]: string;
+      };
+      envfile?: string;
+      sourceMaps?: boolean;
+      nodeModulesSourceMaps?: string[];
+      packageManager?: "npm" | "pnpm" | "yarn";
+      preload?: string | string[];
+      nodeOptions?: string;
+      execArgv?: string[];
+      permissions?: {
+        fs?: {
+          read?: string[];
+          write?: string[];
+        };
+      };
+      telemetry?: {
+        /**
+         * An array of instrumentations loaded if telemetry is enabled
+         */
+        instrumentations?: (
+          | string
+          | {
+              package: string;
+              exportName?: string;
+              options?: {
+                [k: string]: unknown;
+              };
+              [k: string]: unknown;
+            }
+        )[];
+        [k: string]: unknown;
+      };
+      compileCache?:
+        | boolean
+        | {
+            /**
+             * Enable Node.js module compile cache for faster startup
+             */
+            enabled?: boolean;
+            /**
+             * Directory to store compile cache. Defaults to .plt/compile-cache in app root
+             */
+            directory?: string;
+          };
+      management?:
+        | boolean
+        | {
+            enabled?: boolean;
+            operations?: string[];
+          };
+      [k: string]: unknown;
+    })[];
     workers?:
       | number
       | string
@@ -1152,6 +1251,69 @@ export interface PlatformaticLavoratoreConfig {
        * The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID and can be forged.
        */
       secret?: string;
+    };
+    /**
+     * Queue producers and consumers. Merged with the "queues" property of the Wrangler configuration file.
+     */
+    queues?: {
+      /**
+       * Producer bindings, mapping the binding name to the name of the queue, or to an object with the name of the queue and its delivery delay.
+       */
+      producers?: {
+        [k: string]:
+          | string
+          | {
+              queue: string;
+              /**
+               * Seconds by which the delivery of the messages is delayed, unless they set delaySeconds.
+               */
+              deliveryDelay?: number;
+            };
+      };
+      /**
+       * The queues consumed by the queue handler of the Worker. Each queue is stored by the application consuming it.
+       */
+      consumers?: {
+        queue: string;
+        /**
+         * The maximum number of messages of a batch. Default: 10.
+         */
+        maxBatchSize?: number;
+        /**
+         * The maximum number of seconds to wait for a batch to fill up. Default: 5.
+         */
+        maxBatchTimeout?: number;
+        /**
+         * The maximum number of retries of a message. Default: 3.
+         */
+        maxRetries?: number;
+        /**
+         * Seconds after which a message is retried, unless the retry sets delaySeconds. Default: 0.
+         */
+        retryDelay?: number;
+        /**
+         * The maximum number of batches delivered at the same time. Default: 250.
+         */
+        maxConcurrency?: number;
+        /**
+         * The queue receiving the messages which exhausted their retries.
+         */
+        deadLetterQueue?: string;
+        /**
+         * Pauses the delivery of the messages, which the queue keeps accepting. Delivery resumes when the application starts without it.
+         */
+        paused?: boolean;
+      }[];
+      /**
+       * Maps the name of a queue to the ID of the application consuming it, which stores it. Queues not listed are stored by this application.
+       */
+      applications?: {
+        [k: string]: string;
+      };
+      /**
+       * Seconds after which the messages of the queues stored by this application are deleted, even if they were not delivered.
+       */
+      messageRetentionPeriod?: number;
     };
   };
 }

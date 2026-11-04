@@ -1,0 +1,16 @@
+{
+  "name": "consumer",
+  "main": "src/index.js",
+  "durable_objects": {
+    "bindings": [{ "name": "RECORDER", "class_name": "Recorder" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Recorder"] }],
+  "queues": {
+    "producers": [{ "binding": "LOCAL", "queue": "local" }],
+    "consumers": [
+      { "queue": "jobs", "max_batch_size": 5, "max_batch_timeout": 1, "max_retries": 2, "dead_letter_queue": "jobs-dlq" },
+      { "queue": "jobs-dlq", "max_batch_timeout": 0 },
+      { "queue": "local", "max_batch_timeout": 0 }
+    ]
+  }
+}

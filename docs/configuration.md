@@ -62,6 +62,12 @@ Supported object properties:
   - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.
   - **`secret`**: The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID, so they can be forged by anyone who knows it. Applications sharing namespaces must use the same secret. With the `coordinator` placement, it also authenticates the connections between Watt instances.
 
+- **`queues`**: Configures [Queues](queues.md). Supported object properties:
+  - **`producers`**: Producer bindings, as an object mapping the binding name to the name of a queue, or to an object with the `queue` and `deliveryDelay` (seconds, up to 43200) properties. Merged with `queues.producers` from the Wrangler configuration file, taking precedence.
+  - **`consumers`**: The queues consumed by the `queue` handler, as an array of objects with the `queue`, `maxBatchSize` (default `10`, up to `100`), `maxBatchTimeout` (seconds, default `5`, up to `60`), `maxRetries` (default `3`, up to `100`), `retryDelay` (seconds, default `0`, up to `43200`), `maxConcurrency` (up to `250`, the default), `deadLetterQueue` and `paused` properties. Merged with `queues.consumers` from the Wrangler configuration file, whose options they override.
+  - **`applications`**: Maps the name of a queue to the ID of the application consuming, and storing, it. Queues which are not listed are stored by this application.
+  - **`messageRetentionPeriod`**: Seconds after which the messages of the queues stored by this application are deleted. Default: `345600` (4 days), between `60` and `1209600`.
+
 ## `logger`
 
 Configures the `logger`. See [runtime logger](https://docs.platformatic.dev/docs/reference/runtime/configuration#logger).
