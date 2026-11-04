@@ -1,6 +1,5 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { kAlarmMessage, kPlacementMessage } from '@platformatic/lavoratore/lib/durable/caposquadra.js'
-import { ValkeyRegistry } from '@platformatic/lavoratore/lib/durable/valkey.js'
+import { kAlarmMessage, kPlacementMessage, ValkeyRegistry } from '@platformatic/lavoratore/durable'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 

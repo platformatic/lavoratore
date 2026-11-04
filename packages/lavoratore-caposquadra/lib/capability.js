@@ -1,7 +1,7 @@
 import { BaseCapability } from '@platformatic/basic'
 import { ensureLoggableError } from '@platformatic/foundation'
 import { getManagement, getMessaging } from '@platformatic/globals'
-import { kJoinMessage } from '@platformatic/lavoratore/lib/durable/caposquadra.js'
+import { kJoinMessage } from '@platformatic/lavoratore/durable'
 import { Caposquadra } from './caposquadra.js'
 import { version } from './schema.js'
 
