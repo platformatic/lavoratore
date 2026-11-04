@@ -218,7 +218,7 @@ where `replication/watt.json` is:
 
 All the `replication` options are optional.
 
-- The changes of each turn are uploaded before the output gate opens: results, `fetch()` requests and `ctx.storage.sync()` wait for them, so every acknowledged write is in the replica. Turns committed while an upload is in progress are uploaded together by the next one.
+- The changes of each turn are uploaded before the output gate opens: results, `fetch()` requests, calls to other objects and service bindings, and `ctx.storage.sync()` wait for them, so every acknowledged write is in the replica. Turns committed while an upload is in progress are uploaded together by the next one.
 - When an object is activated, the database is restored from the replica unless the local copy is current.
 - The lease token of the owner is the generation of the replica. A new owner registers it before restoring the object, and the uploads of a former owner fail afterwards: the former owner is reset, and nothing it did after losing the lease is acknowledged. Postgres rejects them; S3 hides them from restores and the former owner learns it right after uploading.
 - The WAL is checkpointed once it is larger than 4 MiB, after a replication covering all of it. The next uploads continue from the new WAL, so they only hold the changes.
@@ -232,7 +232,7 @@ All the `replication` options are optional.
 ## Execution model
 
 - **Input gates**: no other call is delivered to the object while a storage operation, a `blockConcurrencyWhile()` callback or a `transaction()` is in progress. Calls can still interleave at other `await` points, such as `fetch()`.
-- **Output gates**: results, `fetch()` requests and WebSocket messages sent by the object are released only after the preceding writes are committed, and replicated when the objects are replicated.
+- **Output gates**: results, `fetch()` requests, calls to other objects (RPC and `stub.fetch()`), calls through service bindings and WebSocket messages sent by the object are released only after the preceding writes are committed, and replicated when the objects are replicated. Calls made on stubs that a call returned, after awaiting it, are not held.
 - An object is evicted after `idleTimeout` milliseconds with no calls in flight, no pending `ctx.waitUntil()` promises, no running alarm and no open WebSocket accepted with `ws.accept()`.
 - When `blockConcurrencyWhile()` throws, a write fails or `ctx.abort()` is called, the instance is reset: pending writes are discarded and the next call activates a new instance.
 - When the application stops, calls in flight are allowed to complete for up to `placement.leaseTtl` milliseconds.

@@ -1,8 +1,10 @@
 import { ensureLoggableError } from '@platformatic/foundation'
 import { getMessaging } from '@platformatic/globals'
-import { newMessagePortRpcSession } from 'capnweb'
+import { newMessagePortRpcSession, RpcPromise } from 'capnweb'
 import { MessageChannel } from 'node:worker_threads'
+import { outputGate } from './durable/gate.js'
 import { toApplicationUrl, toFetchInit } from './http.js'
+import { pipelined } from './pipelining.js'
 import { PortAdapter } from './port.js'
 
 export const kRpcMessage = 'plt:lavoratore:rpc'
@@ -12,6 +14,39 @@ const serviceBindings = new WeakMap()
 // Returns the fetch and RPC stub getter of a service binding created by createBinding, if the value is one
 export function getServiceBinding (value) {
   return value && typeof value === 'object' ? serviceBindings.get(value) : undefined
+}
+
+// Output gate: the calls a Durable Object makes through a service binding wait until the writes it made before them are
+// durable. When nothing waits for replication, the call is the call of Cap'n Web, with its pipelining. Otherwise it is
+// issued once the writes are replicated, and its result is pipelined like the results of Durable Object stubs.
+function gated (stub) {
+  return new Proxy(stub, {
+    get (target, property) {
+      const value = Reflect.get(target, property)
+
+      // Properties of the RPC stub itself, e.g. then, rather than of the remote object
+      if (typeof property !== 'string' || property in RpcPromise.prototype || typeof value !== 'function') {
+        return value
+      }
+
+      return gated(value)
+    },
+    apply (target, thisArg, args) {
+      let gate
+
+      try {
+        gate = outputGate()
+      } catch (err) {
+        return Promise.reject(err)
+      }
+
+      if (gate === null) {
+        return Reflect.apply(target, thisArg, args)
+      }
+
+      return pipelined(gate.then(() => Reflect.apply(target, thisArg, args)))
+    }
+  })
 }
 
 export class RpcManager {
@@ -103,7 +138,7 @@ export class RpcManager {
             return undefined
           }
 
-          return connect()[property]
+          return gated(connect()[property])
         }
       }
     )
