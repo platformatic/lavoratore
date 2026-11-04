@@ -18,8 +18,9 @@ async function createObject (t) {
     hooks: { onAlarmChange: time => alarms.push(time) }
   })
 
-  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10 }))
+  // After hooks run in order, so the database is closed before its folder is removed
   t.after(() => storage.close())
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10 }))
 
   const pending = []
   const ctx = {
