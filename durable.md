@@ -290,7 +290,7 @@ Each application gets its own key prefix, so members, destinations and load metr
 
 Since claims are atomic and Lavoratore never adds a pod to a destination it doesn't own, a destination never has more than one pod. The lease ([§7.2](#72-exclusive-ownership-leases-and-fencing)) still provides safety: routing decides where an object should run, and only the lease holder can activate it.
 
-**Phase 2:** the coordinator runs the allocation strategy also when a destination already has its single live pod, which advanced `round-robin` on every lookup and could keep new objects away from some pods. Lavoratore wraps the strategy to return a single candidate directly. platformatic/coordinator#55 fixed it in 0.5.2, and the wrapper goes away in phase 3.
+**Phase 2:** the coordinator runs the allocation strategy also when a destination already has its single live pod, which advanced `round-robin` on every lookup and could keep new objects away from some pods. Lavoratore wraps the strategy to return a single candidate directly. platformatic/coordinator#55 fixed it in 0.5.2, and phase 3 removed the wrapper (#7).
 
 ### 7.2 Exclusive ownership: leases and fencing
 
@@ -345,7 +345,7 @@ The caller resolves the owner thread with `getWorkerForAffinity`, then sends the
 
 ### 7.4 Pod member: lavoratore-caposquadra
 
-Proposed for phase 3. Running a `Member` on every thread works, but it has three costs: each thread reports its own load estimate, so the record flips between estimates; a pod with several Lavoratore applications and many workers sends one heartbeat per thread; and the alarm scheduler is elected per application among the workers. Phase 3 moves the pod's members and the alarm scheduler to lavoratore-caposquadra, a Watt application of its own.
+Implemented in phase 3 (#7). Running a `Member` on every thread works, but it has three costs: each thread reports its own load estimate, so the record flips between estimates; a pod with several Lavoratore applications and many workers sends one heartbeat per thread; and the alarm scheduler is elected per application among the workers. Phase 3 moves the pod's members and the alarm scheduler to lavoratore-caposquadra, a Watt application of its own.
 
 - It runs `@platformatic/lavoratore-caposquadra`, a separate package of the Lavoratore repository. Users declare it once per Watt instance, with one worker, no HTTP server and the `management` grant, which gives it a `ManagementClient` over ITC:
 
@@ -688,7 +688,7 @@ Done in 0.5 (platformatic/coordinator#51), used by phase 2:
 
 Done in 0.5.2:
 
-- **Strategies on lookups** (platformatic/coordinator#55): destinations with a single live pod are returned without running the strategy, so lookups do not advance `round-robin`. Lavoratore's wrapper goes away in phase 3.
+- **Strategies on lookups** (platformatic/coordinator#55): destinations with a single live pod are returned without running the strategy, so lookups do not advance `round-robin`. Phase 3 removed Lavoratore's wrapper (#7).
 
 Leases with fencing on `Member` remain an option, but nothing depends on them: Lavoratore's lease scripts share the coordinator's client and key prefix.
 
@@ -714,8 +714,8 @@ Still needed. Phase 4 works without it, but uploads a full copy of the database 
 | **0. Prerequisites** (done) | Messaging affinity and worker-set notifications in `@platformatic/runtime` | Released in Watt 3.75.0 |
 | **1. Single node** (done) | Namespaces, IDs, stubs (`fetch` and RPC), `DurableObject`/`ctx`, SQLite storage (SQL plus both key-value APIs), write coalescing, gates, `blockConcurrencyWhile`, local leases and fencing, idle eviction, graceful shutdown, alarms with the local index, migrations, cross-application namespaces, metrics | Conformance tests: uniqueness under concurrency across `workers: 4`, survival across worker restarts, alarm retries, transaction rollback, gate ordering, objects moving when workers are added or removed |
 | **2. Multiple pods** (done) | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
-| **3. Pod member and limits** (in progress, #7, #8) | lavoratore-caposquadra, the pod's coordinator members with summed load and the alarm scheduler ([§7.4](#74-pod-member-lavoratore-caposquadra)), per-object limits on by default ([§9.7](#97-limits)), removal of the round-robin workaround now that platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per application per pod with the load of all its workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
-| **4. Replicated storage** (in progress, #6) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
+| **3. Pod member and limits** (done, #7, #8) | lavoratore-caposquadra, the pod's coordinator members with summed load and the alarm scheduler ([§7.4](#74-pod-member-lavoratore-caposquadra)), per-object limits on by default ([§9.7](#97-limits)), removal of the round-robin workaround now that platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per application per pod with the load of all its workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
+| **4. Replicated storage** (Postgres done, #6; S3 and incremental checkpoints waiting on sqlite-js-stream) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
 | **5. WebSockets** | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
 Phase 1 also left a few items for later: the output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)), the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below.
