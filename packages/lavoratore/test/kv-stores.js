@@ -33,17 +33,43 @@ export const kvStores = [
   }
 ]
 
-// Returns the environment variables of the fixtures for the store. The data is removed after the test, unless the
-// options of a previous call are given.
-export async function isolateKVStore (t, store) {
+const cleanups = new WeakMap()
+
+// Returns the environment variables of the fixtures for a store whose data is not shared with other tests. Call
+// retainKVStore() after opening the store, every time: the data is removed once the last user is closed, since Windows
+// cannot delete the files of open SQLite databases, and the hooks of a test run in the order they are registered.
+export async function isolateKVStore (store) {
   const id = randomUUID().replaceAll('-', '').slice(0, 12)
+  let cleanup
+  let environment
 
   if (store.name === 'sqlite') {
     const folder = await mkdtemp(join(tmpdir(), 'lavoratore-kv-'))
-    t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 10 }))
-    return { PLT_TESTS_KV_STORE: '', PLT_TESTS_KV_STORAGE: folder, PLT_TESTS_KV_BLOBS: '' }
+    cleanup = () => rm(folder, { recursive: true, force: true, maxRetries: 10 })
+    environment = { PLT_TESTS_KV_STORE: '', PLT_TESTS_KV_STORAGE: folder, PLT_TESTS_KV_BLOBS: '' }
+  } else {
+    environment = await isolateServer(store, id, fn => {
+      cleanup = fn
+    })
   }
 
+  cleanups.set(environment, { users: 0, cleanup })
+  return environment
+}
+
+// Removes the data of the store after the hooks registered until now, i.e. the ones closing the store
+export function retainKVStore (t, environment) {
+  const state = cleanups.get(environment)
+  state.users++
+
+  t.after(async () => {
+    if (--state.users === 0) {
+      await state.cleanup()
+    }
+  })
+}
+
+async function isolateServer (store, id, setCleanup) {
   let blobs = ''
 
   if (store.blobs) {
@@ -58,7 +84,7 @@ export async function isolateKVStore (t, store) {
     const url = new URL(valkeyUrl)
     url.searchParams.set('keyPrefix', `kv-test-${id}`)
 
-    t.after(async () => {
+    setCleanup(async () => {
       const { connection, keyPrefix } = parseValkeyUrl(url.toString())
       const client = new Redis(connection)
       const keys = await client.keys(`${keyPrefix}:*`)
@@ -77,7 +103,7 @@ export async function isolateKVStore (t, store) {
   const url = new URL(postgresUrl)
   url.searchParams.set('tablePrefix', tablePrefix)
 
-  t.after(async () => {
+  setCleanup(async () => {
     const { connection, schema } = parsePostgresUrl(url.toString())
     const sql = postgres(connection, { onnotice () {} })
 

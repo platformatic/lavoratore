@@ -2,7 +2,7 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert'
 import { test } from 'node:test'
 import { request } from 'undici'
 import { createCluster, getJSON, waitFor } from './cluster.js'
-import { isolateKVStore, kvStores } from './kv-stores.js'
+import { isolateKVStore, kvStores, retainKVStore } from './kv-stores.js'
 
 async function put (member, key, value) {
   const { statusCode, body } = await request(`${member.url}/put?key=${encodeURIComponent(key)}`, { method: 'POST', body: value })
@@ -28,9 +28,11 @@ async function listAll (member, prefix, limit) {
 // Watt instances sharing a Postgres store, with no coordination between them
 for (const store of kvStores.filter(({ shared }) => shared)) {
   test(`KV namespaces are shared by the Watt instances using the same store (${store.name})`, { skip: store.skip }, async t => {
-    Object.assign(process.env, await isolateKVStore(t, store))
+    const environment = await isolateKVStore(store)
+    Object.assign(process.env, environment)
 
     const cluster = await createCluster(t, 'kv-cluster')
+    retainKVStore(t, environment)
     const members = await Promise.all([cluster.start(), cluster.start(), cluster.start()])
     const keys = Array.from({ length: 30 }, (_, i) => `key-${String(i).padStart(2, '0')}`)
 

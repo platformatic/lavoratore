@@ -11,7 +11,7 @@ import { SqliteKVStore } from '../lib/kv/stores/sqlite.js'
 import { parseValkeyUrl, ValkeyKVStore } from '../lib/kv/stores/valkey.js'
 import { Redis } from 'iovalkey'
 import { waitFor } from './cluster.js'
-import { isolateKVStore, kvStores } from './kv-stores.js'
+import { isolateKVStore, kvStores, retainKVStore } from './kv-stores.js'
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -29,10 +29,11 @@ function openStore (store, environment) {
 }
 
 async function createStore (t, store) {
-  const environment = await isolateKVStore(t, store)
+  const environment = await isolateKVStore(store)
   const instance = openStore(store, environment)
 
   t.after(() => instance.close())
+  retainKVStore(t, environment)
   return { instance, environment }
 }
 
@@ -254,12 +255,13 @@ async function listBlobs (url) {
 }
 
 test('With SQLite, writes are announced to the caches of the other threads', async t => {
-  const environment = await isolateKVStore(t, kvStores[0])
+  const environment = await isolateKVStore(kvStores[0])
 
   // Two stores on the same folder stand for two threads
   const writer = new KVBackend({ store: new SqliteKVStore({ path: environment.PLT_TESTS_KV_STORAGE }), cache: { ttl: 60 } })
   const reader = new KVBackend({ store: new SqliteKVStore({ path: environment.PLT_TESTS_KV_STORAGE }), cache: { ttl: 60 } })
   t.after(() => Promise.all([writer.close(), reader.close()]))
+  retainKVStore(t, environment)
 
   await writer.put('ns', 'key', encoder.encode('one'), null, null)
   strictEqual(decoder.decode((await reader.getMany('ns', ['key']))[0].value), 'one')
@@ -301,12 +303,13 @@ for (const store of kvStores.filter(({ valkey }) => valkey)) {
   })
 
   test(`Valkey tracks the keys each thread read, and invalidates them in its cache (${store.name})`, { skip: store.skip }, async t => {
-    const environment = await isolateKVStore(t, store)
+    const environment = await isolateKVStore(store)
 
     // Two stores on the same server stand for two threads, or two Watt instances
     const writer = new KVBackend({ store: openStore(store, environment), cache: { ttl: 60 } })
     const reader = new KVBackend({ store: openStore(store, environment), cache: { ttl: 60 } })
     t.after(() => Promise.all([writer.close(), reader.close()]))
+    retainKVStore(t, environment)
 
     // The cache is used once the tracking is enabled
     await writer.put('ns', 'key', encoder.encode('one'), null, null)

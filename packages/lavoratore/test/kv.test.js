@@ -3,14 +3,16 @@ import { test } from 'node:test'
 import { request } from 'undici'
 import { waitFor } from './cluster.js'
 import { createRuntime } from './helper.js'
-import { isolateKVStore, kvStores } from './kv-stores.js'
+import { isolateKVStore, kvStores, retainKVStore } from './kv-stores.js'
 
-// The data of the store is removed after the test, unless the environment of a previous runtime is given
+// A new store, unless the environment of a previous runtime is given. Its data is removed after the runtimes using it
+// are closed.
 async function createKVRuntime (t, store, environment) {
-  environment ??= await isolateKVStore(t, store)
+  environment ??= await isolateKVStore(store)
   Object.assign(process.env, environment)
 
   const result = await createRuntime(t, 'kv')
+  retainKVStore(t, environment)
 
   // Calls a method of a binding in the Worker. Bytes are sent as { $bytes: base64 }, streams as { $stream: text }.
   const call = async (binding, method, ...args) => {
