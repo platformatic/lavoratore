@@ -95,6 +95,8 @@ test('Durable Object stubs support fetch and RPC', async t => {
   const { metrics } = await runtime.getMetrics('text')
   ok(/lavoratore_do_activations_total\{[^}]*namespace="Counter"[^}]*\} 1\b/.test(metrics), 'Missing activations metric')
   ok(/lavoratore_do_calls_total\{[^}]*namespace="Counter",result="error"[^}]*\} 2\b/.test(metrics), 'Missing calls metric')
+  ok(/lavoratore_do_event_cpu_seconds_count\{[^}]*namespace="Counter"[^}]*\} [1-9]/.test(metrics), 'Missing event CPU metric')
+  ok(/# TYPE lavoratore_do_overloaded_total counter/.test(metrics), 'Missing overloaded metric')
 })
 
 test('Durable Objects support SQL storage, transactions and renamed classes', async t => {

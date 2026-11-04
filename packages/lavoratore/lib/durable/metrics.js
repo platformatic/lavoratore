@@ -9,6 +9,8 @@ export const noopMetrics = {
   alarmLag: noop,
   replicated: noop,
   restored: noop,
+  eventCpu: noop,
+  overloaded: noop,
   setInstancesProvider: noop
 }
 
@@ -101,6 +103,19 @@ export function createMetrics (prometheus) {
     labelNames: ['namespace']
   })
 
+  const eventCpu = metric(client.Histogram, {
+    name: 'lavoratore_do_event_cpu_seconds',
+    help: 'CPU time of the synchronous part of the events (calls, fetches and alarms) delivered to Durable Objects.',
+    labelNames: ['namespace'],
+    buckets: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30]
+  })
+
+  const overloads = metric(client.Counter, {
+    name: 'lavoratore_do_overloaded_total',
+    help: 'Number of events rejected because a Durable Object was overloaded.',
+    labelNames: ['namespace', 'reason']
+  })
+
   return {
     activated (namespace) {
       activations.inc({ namespace })
@@ -126,6 +141,12 @@ export function createMetrics (prometheus) {
     },
     restored (namespace) {
       restores.inc({ namespace })
+    },
+    eventCpu (namespace, seconds) {
+      eventCpu.observe({ namespace }, seconds)
+    },
+    overloaded (namespace, reason) {
+      overloads.inc({ namespace, reason })
     },
     setInstancesProvider (provider) {
       getInstances = provider

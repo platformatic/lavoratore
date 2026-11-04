@@ -403,6 +403,7 @@ export class DurableObjectHost {
       exports: this.#exports,
       idleTimeout: this.#config.idleTimeout,
       limits: this.#config.limits,
+      metrics: this.#metrics,
       logger: this.#logger,
       onIdle: instance => this.#evict(instance, instance.draining ? 'rebalance' : 'idle'),
       onReset: (instance, reason, err) => {
