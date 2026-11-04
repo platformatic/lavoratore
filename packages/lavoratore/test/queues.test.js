@@ -7,17 +7,28 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { createRuntime } from './helper.js'
 
-async function createStorage (t) {
-  const storage = await mkdtemp(join(tmpdir(), 'lavoratore-queues-'))
-
-  // After hooks run in order, so the folder is removed after the runtimes are closed
-  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
-  return storage
+function createStorage () {
+  return mkdtemp(join(tmpdir(), 'lavoratore-queues-'))
 }
 
+// After hooks run in the order they are registered, and Windows cannot remove the databases of a running runtime: the
+// folder must be removed by a hook registered after the ones closing the runtimes using it
+function removeStorage (t, storage) {
+  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
+}
+
+// The folder is removed by the caller when it is given
 async function createQueuesRuntime (t, storage) {
-  process.env.PLT_TESTS_DO_STORAGE = storage ?? (await createStorage(t))
-  return createRuntime(t, 'queues')
+  const folder = storage ?? (await createStorage())
+  process.env.PLT_TESTS_DO_STORAGE = folder
+
+  const result = await createRuntime(t, 'queues')
+
+  if (!storage) {
+    removeStorage(t, folder)
+  }
+
+  return result
 }
 
 async function post (url, path, payload) {
@@ -177,7 +188,7 @@ test('Paused queues keep accepting messages', async t => {
 })
 
 test('Queues survive restarts', async t => {
-  const storage = await createStorage(t)
+  const storage = await createStorage()
 
   {
     const { runtime, url } = await createQueuesRuntime(t, storage)
@@ -188,6 +199,8 @@ test('Queues survive restarts', async t => {
   }
 
   const { url } = await createQueuesRuntime(t, storage)
+  removeStorage(t, storage)
+
   const deliveries = await waitForDeliveries(url, 'local', 3)
 
   deepStrictEqual(deliveries.map(delivery => delivery.body.key).sort(), ['local-0', 'local-1', 'local-2'])
