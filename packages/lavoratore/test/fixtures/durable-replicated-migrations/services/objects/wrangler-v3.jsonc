@@ -1,0 +1,16 @@
+{
+  "name": "objects",
+  "main": "src/index.js",
+  "durable_objects": {
+    "bindings": [
+      { "name": "COUNTER", "class_name": "Counter" },
+      { "name": "NOTE", "class_name": "Note" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Counter", "Note"] },
+    { "tag": "v2", "deleted_classes": ["Note"] },
+    // The class is created again, with the same storage paths and replica prefixes
+    { "tag": "v3", "new_sqlite_classes": ["Note"] }
+  ]
+}

@@ -27,7 +27,7 @@ export class Replication {
         throw error
       }
 
-      throw this.#unavailable(objectKey, err, 'restore', true)
+      throw this.#unavailable(err, `Cannot restore the Durable Object "${objectKey}"`, true)
     }
   }
 
@@ -39,7 +39,7 @@ export class Replication {
         throw ownershipLost(objectKey)
       }
 
-      throw this.#unavailable(objectKey, err, 'replicate')
+      throw this.#unavailable(err, `Cannot replicate the Durable Object "${objectKey}"`)
     }
   }
 
@@ -47,7 +47,18 @@ export class Replication {
     try {
       await this.#send('release', { path })
     } catch (err) {
-      throw this.#unavailable(objectKey, err, 'replicate')
+      throw this.#unavailable(err, `Cannot replicate the Durable Object "${objectKey}"`)
+    }
+  }
+
+  // Deletes the replicas of a namespace deleted by a migration, once for all the threads and Watt instances. Returns
+  // the number of deleted replicas, or null if the deletion already happened.
+  async deleteNamespace ({ application, keyId, tag }) {
+    try {
+      const result = await this.#send('deleteNamespace', { url: this.#url, prefix: `${application}/${keyId}/`, tag })
+      return result?.deleted ?? null
+    } catch (err) {
+      throw this.#unavailable(err, `Cannot delete the replicas of the Durable Object namespace "${application}/${keyId}"`)
     }
   }
 
@@ -55,11 +66,11 @@ export class Replication {
     return getMessaging().send(this.#application, name, message)
   }
 
-  #unavailable (objectKey, err, action, notStarted = false) {
+  #unavailable (err, message, notStarted = false) {
     const cause = err.message?.includes('No workers available')
       ? `the application "${this.#application}" is not running. Add @platformatic/lavoratore-replication to the applications of the Watt instance`
       : err.message
 
-    return unavailable(`Cannot ${action} the Durable Object "${objectKey}": ${cause}`, notStarted)
+    return unavailable(`${message}: ${cause}`, notStarted)
   }
 }

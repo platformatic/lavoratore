@@ -34,6 +34,7 @@
     "postgres": "^3.4.9"
   },
   "devDependencies": {
+    "@platformatic/prom-client": "^1.0.0",
     "cleaner-spec-reporter": "^2.0.0"
   },
   "engines": {

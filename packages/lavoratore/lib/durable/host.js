@@ -172,8 +172,12 @@ export class DurableObjectHost {
     }
 
     this.#local = new LocalRegistry(join(this.#config.storagePath, 'registry.db'))
-    applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
+    const applied = applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
     this.#registry = this.#local
+
+    if (this.#replication) {
+      await this.#deleteReplicas(applied)
+    }
 
     if (placement.type === 'coordinator') {
       const commandTimeout = Math.max(Math.floor(leaseTtl / 5), 200)
@@ -537,6 +541,25 @@ export class DurableObjectHost {
       this.#logger.warn({ objectKey }, 'The fencing token of a Durable Object was behind its replica. The registry might have lost data.')
       instance.token = raised
       return this.#activateReplica(instance, path, raised)
+    }
+  }
+
+  // Deletes the replicas of the namespaces deleted by the applied migrations. Unlike local data, replicas are shared by
+  // all the Watt instances, so the replication application records the deletions in the replica: each happens once,
+  // whichever thread or Watt instance gets there first, and is retried at the next start if it failed. Checking them at
+  // every start is cheap, since the replication application remembers the deletions it saw.
+  async #deleteReplicas (applied) {
+    const { application, steps } = this.#config
+    const last = steps.findIndex(step => step.tag === applied)
+
+    for (const { tag, deleted } of steps.slice(0, last + 1)) {
+      for (const record of deleted) {
+        const count = await this.#replication.deleteNamespace({ application, keyId: record.keyId, tag })
+
+        if (count !== null) {
+          this.#logger.warn(`Deleted the replicas of the Durable Object class "${record.className}" (migration "${tag}", ${count} objects).`)
+        }
+      }
     }
   }
 

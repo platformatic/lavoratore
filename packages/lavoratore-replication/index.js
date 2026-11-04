@@ -25,5 +25,6 @@ export async function create (configOrRoot, sourceOrConfig, context) {
 }
 
 export { ReplicationCapability } from './lib/capability.js'
+export { createMetrics } from './lib/metrics.js'
 export { parseReplicaUrl, Replicator } from './lib/replicator.js'
 export { packageJson, schema, schemaComponents, version } from './lib/schema.js'
