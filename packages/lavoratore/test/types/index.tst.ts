@@ -4,7 +4,9 @@ import { expect, test } from 'tstyche'
 import {
   LavoratoreCapability,
   type PlatformaticLavoratoreConfig,
+  type LavoratoreCommandDefinition,
   create,
+  createCommands,
   loadConfiguration,
   loadWranglerConfig,
   packageJson,
@@ -24,6 +26,7 @@ test('Lavoratore public types', () => {
   expect(schemaComponents).type.toBe<{ lavoratore: JSONSchemaType<object>, durableObjects: JSONSchemaType<object> }>()
   expect(packageJson).type.toBe<Record<string, unknown>>()
   expect(version).type.toBe<string>()
+  expect(createCommands('objects')).type.toBe<LavoratoreCommandDefinition>()
   expect(new LavoratoreCapability('/tmp', config)).type.toBe<LavoratoreCapability>()
   expect(env).type.toBe<Record<string, unknown>>()
   expect(WorkerEntrypoint).type.toBeConstructableWith({ props: {}, exports: {}, waitUntil () {}, passThroughOnException () {} }, {})

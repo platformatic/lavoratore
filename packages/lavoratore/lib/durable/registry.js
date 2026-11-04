@@ -141,6 +141,24 @@ export class LocalRegistry {
     })
   }
 
+  // Adds the alarm unless the object already has an entry, which the host keeps current. Returns true when added.
+  addAlarm ({ objectKey, application, namespace, id }, time) {
+    return this.#transaction(() => {
+      const { changes } = this.#run(
+        `INSERT INTO alarms (object_key, application, namespace, id, time, due, retry, claimed_until) VALUES (?, ?, ?, ?, ?, ?, 0, NULL)
+          ON CONFLICT (object_key) DO NOTHING`,
+        objectKey,
+        application,
+        namespace,
+        id,
+        time,
+        time
+      )
+
+      return changes > 0
+    })
+  }
+
   deleteAlarm (objectKey) {
     this.#transaction(() => this.#run('DELETE FROM alarms WHERE object_key = ?', objectKey))
   }

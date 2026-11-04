@@ -53,8 +53,8 @@ export class Counter extends DurableObject {
 }
 
 export class Alarmed extends DurableObject {
-  async schedule () {
-    await this.ctx.storage.setAlarm(Date.now() + 200)
+  async schedule (delay = 200) {
+    await this.ctx.storage.setAlarm(Date.now() + delay)
     return { member }
   }
 
