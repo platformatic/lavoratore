@@ -157,7 +157,7 @@ Everything can also be set in the application configuration file, which takes pr
 | --- | --- | --- |
 | `bindings` | from Wrangler | Binding name → class name, or `{ className, application }`. |
 | `storage.path` | `.lavoratore/durable-objects` | Root folder for object databases and the local registry. Must be on a persistent volume in production, unless `storage.replica` is set. |
-| `storage.replica` | — | Replicates every object to Postgres (`postgres://…`), see [§9.6](#96-replicated-storage); S3-compatible storage later. Phase 4. |
+| `storage.replica` | — | Replicates every object to Postgres (`postgres://…`) or S3-compatible storage (`s3://bucket/prefix`), see [§9.6](#96-replicated-storage). Phase 4. |
 | `storage.replication` | `lavoratore-replication` | ID of the Watt application running `@platformatic/lavoratore-replication`. Phase 4. |
 | `placement.type` | `local` | `local` or `coordinator`. |
 | `placement.redis` | — | Valkey URL (`coordinator` only). |
@@ -479,9 +479,9 @@ Each instance has a context tracked with `AsyncLocalStorage`.
 | Backend | Phase | Durability | Survives loss of the pod |
 | --- | --- | --- | --- |
 | `local` | 1 | fsync on the pod's volume | Only if the volume survives (for example a StatefulSet PVC re-attached to the pod with the same `memberId`) |
-| `replicated` | 4 | Each turn's changes are uploaded to Postgres (first) or S3-compatible storage before the output gate opens; periodic snapshots | Yes. A new owner restores the object before activating it. |
+| `replicated` | 4 | Each turn's changes are uploaded to Postgres or S3-compatible storage before the output gate opens; periodic snapshots | Yes. A new owner restores the object before activating it. |
 
-The `replicated` backend is enabled by `storage.replica`. It builds on [`@platformatic/sqlite-js-stream`](https://github.com/platformatic/sqlite-js-stream), the Node.js port of Litestream, instead of a shipper written for Lavoratore. It is a later phase because it is the largest piece of work, and the other phases are useful without it.
+The `replicated` backend is enabled by `storage.replica`, a `postgres://` or an `s3://bucket/prefix` URL. With S3, the `endpoint`, `region` and `forcePathStyle` query parameters configure S3-compatible stores (path-style by default with an endpoint), and credentials come from the standard AWS chain: URLs with credentials are rejected. The replication thread keeps one Postgres pool or one S3 client per URL. It builds on [`@platformatic/sqlite-js-stream`](https://github.com/platformatic/sqlite-js-stream), the Node.js port of Litestream, instead of a shipper written for Lavoratore. It is a later phase because it is the largest piece of work, and the other phases are useful without it.
 
 ### 9.6 Replicated storage
 
@@ -507,7 +507,11 @@ At most one `sync()` per object is in flight. Turns that commit meanwhile wait f
 - A single thread caps the replication CPU of the pod. Group commit keeps the per-turn work small, so this should not matter except on pods with many busy objects; `lavoratore_do_replication_queue_seconds`, registered in the Prometheus registry of the replication application, shows it, and the thread count can become an option later.
 - If the thread exits, Watt restarts it. The syncs in flight fail, and so do their turns, with an `Unavailable` error: their uploads might or might not have landed, so the instances are reset and restored from the replica on the next call.
 
-**Checkpoints.** The host disables `wal_autocheckpoint` and checkpoints itself (`checkpoint('TRUNCATE')`) between turns, only after a `sync()` uploaded everything in the WAL and once the WAL is larger than 4 MiB. sqlite-js-stream then continues incrementally from the restarted WAL. Today a reset WAL makes the next `sync()` upload a full snapshot, so this needs the change listed in [§15.3](#153-platformaticsqlite-js-stream).
+**Checkpoints.** The host disables `wal_autocheckpoint` and checkpoints itself between turns, only after a `sync()` uploaded everything in the WAL and once the WAL is larger than 4 MiB. sqlite-js-stream then continues incrementally from the restarted WAL ([§15.3](#153-platformaticsqlite-js-stream)). The checkpoint is split across the two threads:
+
+1. When the WAL is larger than 4 MiB as a replication starts, the host sends `sync({ path, checkpoint: true })`. The replication thread runs `prepareCheckpoint()` instead of `sync()`: it uploads the WAL and returns a JSON checkpoint token. It does not queue the snapshot this sync makes due, so that the snapshot's read transaction does not keep the checkpoint from completing; the next sync queues it.
+2. When the reply arrives, if no commit happened since the replication started and no transaction is open, the host calls `runCheckpoint(db, token, 'TRUNCATE')` synchronously on the object's `DatabaseSync`, its only writer, with `busy_timeout` set to 0. Since at most one replication per object is in flight and the call is synchronous, no `sync()` runs between the two steps.
+3. `runCheckpoint` returns false when the checkpoint was busy or a commit landed in between. That is not an error: the next sync resumes in the old WAL, or uploads a snapshot if the WAL was reset. The host never runs `PRAGMA wal_checkpoint` itself.
 
 **Fencing.** The lease token of [§7.2](#72-exclusive-ownership-leases-and-fencing) is also the replica's *generation*:
 
@@ -517,7 +521,7 @@ At most one `sync()` per object is in flight. Turns that commit meanwhile wait f
 
 sqlite-js-stream's own `Leaser` elects a primary with a time-based lease, which is the right model for a standby database but not for this: Lavoratore already has a lease, and needs every write to be fenced. This is the second change listed in [§15.3](#153-platformaticsqlite-js-stream).
 
-**Postgres first.** A Postgres `ReplicaClient` makes fencing a transaction instead of a protocol:
+**Postgres.** A Postgres `ReplicaClient` makes fencing a transaction instead of a protocol:
 
 ```sql
 CREATE TABLE plt_ltx_generations (prefix TEXT PRIMARY KEY, generation BIGINT NOT NULL);
@@ -540,7 +544,15 @@ CREATE TABLE plt_ltx_chunks (
 - Registering a generation is an upsert that only raises it: `INSERT … ON CONFLICT (prefix) DO UPDATE SET generation = EXCLUDED.generation WHERE plt_ltx_generations.generation <= EXCLUDED.generation`, failing when no row is affected.
 - An upload runs in one transaction: `SELECT generation … FOR SHARE`, compare with the writer's token, insert the file row (the primary key rejects a duplicate TXID) and its chunks. A generation registered by a new owner waits for the uploads in flight, and the following ones fail.
 - Files are split into chunks of 1 MiB, so level-9 snapshots of large objects stay within comfortable row sizes and are streamed in both directions.
-- Deployments that already run Postgres need no new service, and the database is often closer to the pods than object storage, which keeps the output gate short. The S3 client follows, using `If-None-Match` on LTX keys and a conditional `If-Match` on a per-object generation object; since S3 cannot check the generation and write the file in one step, a stale owner is rejected by the TXID uniqueness rather than by the generation in a narrow window, which the restore-after-register order above keeps safe.
+- Deployments that already run Postgres need no new service, and the database is often closer to the pods than object storage, which keeps the output gate short.
+- Deletions (retention, compaction) are fenced in the same way since sqlite-js-stream 0.3.0, so retention is enabled by default.
+
+**S3.** `@platformatic/sqlite-js-stream-s3` 0.3.0 fences with a per-replica `generation.json` updated with `If-Match`, uploads with `If-None-Match: *` that carry their generation as metadata, and a check of the generation right after each upload:
+
+- `registerGeneration(token)` raises the generation, then records a fence `(token, T)` at the replica's latest TXID before it resolves. Lavoratore restores only after that, as with Postgres. Listings ignore the files of lower generations that end above a later fence, so an upload that lands after the takeover is never restored.
+- A former owner learns that it was superseded right after its upload, and its turn fails with `OwnershipLost` as with Postgres. Once superseded, the sqlite-js-stream `Replica` fails every later operation without reaching S3.
+- Deletions are best effort: the generation is checked right before each `DeleteObjects` request, but a former owner that pauses between the check and the request can still delete files after the takeover, for example level-0 files covered by a compacted file that the new fence hides, which leaves a gap for a later restore. Retention is therefore off by default with S3 (the `retention` option of the replication application): snapshots still run, and restores read the latest snapshot and the files after it, but nothing is deleted, so storage grows with every change. Users who prefer bounded storage can enable it and accept the window, which needs a pause longer than the lease at that exact point.
+- The store must honor conditional writes. AWS S3 and RustFS do. The MinIO release tested (2025-05-24) accepts `If-Match` on a missing object, and MinIO no longer publishes container images, so the CI uses RustFS.
 
 **Restore.** During activation, after acquiring the lease and registering the generation:
 
@@ -548,13 +560,15 @@ CREATE TABLE plt_ltx_chunks (
 - Otherwise the object is restored to a temporary file and renamed into place before the database is opened. An object with no replica files starts empty.
 - The fencing check of [§7.2](#72-exclusive-ownership-leases-and-fencing) then runs as usual.
 
-**Compaction, snapshots and retention** run in the replication thread for active objects (sqlite-js-stream's compaction levels, a level-9 snapshot every 24 hours or every 1,000 TXIDs, whichever comes first), and once more when an instance is evicted, so idle objects need no background work. Retention keeps the files needed to restore the latest snapshot; point-in-time recovery (`getBookmarkForTime`) can later be built on longer retention.
+**Compaction, snapshots and retention** run in the replication thread for active objects (sqlite-js-stream's compaction levels, a level-9 snapshot every 24 hours or every 1,000 TXIDs, whichever comes first), and once more when an instance is evicted, so idle objects need no background work. Retention keeps the files needed to restore the latest snapshot (by default only with Postgres, see S3 above); point-in-time recovery (`getBookmarkForTime`) can later be built on longer retention.
 
 **Phase 4:** on eviction, `release` uploads the last changes and returns, so the host releases the lease without waiting for the snapshot. If the object changed since its last snapshot, the snapshot and the retention are queued with the other maintenance work, and the replication thread keeps the object's sqlite-js-stream `DB` open until they are done. The snapshot is a fenced upload: if a new owner registered its token in the meantime, it is rejected and the new owner is in charge of the replica. If the object is activated again on the same pod first, the activation closes the `DB` and the snapshot is skipped. The replication application, which stops after the Lavoratore applications, finishes the queued snapshots before stopping, so the snapshots of the objects evicted at shutdown are taken too.
 
 **Failover.** With a replica, the safe `orphanPolicy` is `restore` ([§10.3](#103-local-storage-and-pod-failure)), which becomes the default: objects of a dead pod are reassigned, and the new owner restores them. `wait` and `reassign` keep their meaning.
 
 **Deleted classes.** `deleted_classes` migrations also delete the replica prefixes of the namespace ([§12](#12-migrations)). **Phase 4:** the host sends `deleteNamespace` with the prefix `<application>/<namespaceKeyId>/` and the migration tag. The replication thread inserts `(prefix, tag)` into `<tablePrefix>_deletions` and, in the same Postgres transaction, lists the replicas under the prefix (sqlite-js-stream has no listing API, so it reads `plt_ltx_files` and `plt_ltx_generations`), deletes each one with the client's `deleteAll()`, and deletes their generations. A concurrent deletion waits on the primary key and finds it done, so each deletion happens once for all the pods, and never again for a class created again later with the same name, even by a pod that starts with empty storage and replays every migration.
+
+With S3, the replication thread first checks for a marker object, `<prefix>/.lavoratore/deletions/<application>/<namespaceKeyId>/<tag>`. If it is missing, it lists the replicas under the namespace with `ListObjectsV2` and a `/` delimiter, deletes each one with `deleteAll()` and then its `generation.json`, which `deleteAll()` keeps and which would make a new object with the same ID fail to register a lower lease token, and finally writes the marker with `If-None-Match: *`. Only the writer of the marker reports the deletion. S3 cannot check the marker and delete in one step, so some races remain: pods starting at the same time can all delete (harmless, the deletion is idempotent), and a pod that finds no marker and then pauses until the class was created again and replicated by other pods deletes the new replicas too, which needs the migration creating the class again to be deployed while the one deleting it is still starting.
 
 ### 9.7 Limits
 
@@ -708,13 +722,14 @@ Done in 0.2.1, required by phase 4:
 
 - **Continue replicating after a restore:** restoring a database into its own path left the local position at zero, so the writes made after the restore were numbered with TXIDs the replica already had and were never uploaded; a restore over an existing database could also replay a leftover WAL. Restore now resets the local state and records the restored TXID, and `sync()` fails with `ERR_REPLICA_AHEAD` instead of skipping uploads (platformatic/sqlite-js-stream#24, platformatic/sqlite-js-stream#25).
 
-Still needed. Phase 4 works without it, but uploads a full copy of the database after every checkpoint:
+Done in 0.3.0, used by phase 4:
 
-- **Incremental sync across checkpoints:** a `DB.checkpoint(mode)` that syncs, checkpoints and records the new WAL header, so the next `sync()` continues from the restarted WAL instead of uploading a full snapshot. Any other WAL reset still produces a snapshot. Tracked in platformatic/sqlite-js-stream#19.
+- **Incremental sync across checkpoints** (platformatic/sqlite-js-stream#28, closes #19): `Replica.prepareCheckpoint()` syncs and returns a JSON token, and `runCheckpoint(conn, token, mode)` checkpoints through the writing connection and records that the next WAL continues from the synced position, so the next `sync()` is incremental. Any other WAL reset still produces a snapshot.
+- **Fenced writes for S3 and fenced deletions** (platformatic/sqlite-js-stream#29): `S3ReplicaClient.registerGeneration()`, fenced uploads and listings, deletions fenced in Postgres and best effort in S3, and `Replica.superseded`, which makes a superseded replica fail every later operation. The file backend is not fenced yet (platformatic/sqlite-js-stream#18).
 
 Would be welcome:
 
-- **Listing or deleting the replicas under a prefix:** `ReplicaClient` only works on one prefix, so the deletion of a namespace ([§9.6](#96-replicated-storage)) lists the replicas from the tables of the Postgres client, then deletes each one with `deleteAll()`. A client method to delete every replica under a prefix would keep Lavoratore off those tables, and S3 replicas will need one.
+- **Listing or deleting the replicas under a prefix:** `ReplicaClient` only works on one prefix, so the deletion of a namespace ([§9.6](#96-replicated-storage)) lists the replicas itself, from the tables of the Postgres client or with `ListObjectsV2` on S3, then deletes each one with `deleteAll()` and its generation. A client method to delete every replica under a prefix, generation included, would keep Lavoratore off the storage layout of the clients.
 
 ## 16. Phased plan
 
@@ -724,7 +739,7 @@ Would be welcome:
 | **1. Single node** (done) | Namespaces, IDs, stubs (`fetch` and RPC), `DurableObject`/`ctx`, SQLite storage (SQL plus both key-value APIs), write coalescing, gates, `blockConcurrencyWhile`, local leases and fencing, idle eviction, graceful shutdown, alarms with the local index, migrations, cross-application namespaces, metrics | Conformance tests: uniqueness under concurrency across `workers: 4`, survival across worker restarts, alarm retries, transaction rollback, gate ordering, objects moving when workers are added or removed |
 | **2. Multiple pods** (done) | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
 | **3. Pod member and limits** (done, #7, #8, #25) | lavoratore-caposquadra, the pod's coordinator members with summed load and the alarm scheduler ([§7.4](#74-pod-member-lavoratore-caposquadra)), per-object limits on by default ([§9.7](#97-limits)) with the CPU time and overload metrics ([§14](#14-observability)), removal of the round-robin workaround now that platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per application per pod with the load of all its workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
-| **4. Replicated storage** (Postgres done, #6; S3 and incremental checkpoints waiting on sqlite-js-stream) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication; Postgres first, then S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
+| **4. Replicated storage** (done, #6, #28, #29) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream) (all released in 0.3.0), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication, incremental checkpoints, `deleted_classes` on replicas; Postgres and S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
 | **5. WebSockets** | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
 Phase 1 also left a few items for later: the output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)), the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below.
@@ -758,6 +773,6 @@ Phase 1 also left a few items for later: the output gate on calls to other objec
 ### Decided
 
 - **Pod leader:** lavoratore-caposquadra, a Watt application with the `management` grant, runs the coordinator members and the alarm scheduler of the pod, in phase 3 ([§7.4](#74-pod-member-lavoratore-caposquadra)).
-- **Replicated backend target:** Postgres first, then S3-compatible storage, both through sqlite-js-stream ([§9.6](#96-replicated-storage)).
+- **Replicated backend target:** Postgres and S3-compatible storage, both through sqlite-js-stream ([§9.6](#96-replicated-storage)). Retention defaults to on with Postgres and off with S3, whose deletions are not fenced.
 - **Limits:** Cloudflare's limits are enforced by default, and can be changed or disabled ([§9.7](#97-limits)).
 - **Registration:** Lavoratore registers pods with the coordinator from the `placement` options, which lavoratore-caposquadra reads itself from phase 3; no separate registration step is needed ([§7.1](#71-level-1-pod-placement-with-the-coordinator)).

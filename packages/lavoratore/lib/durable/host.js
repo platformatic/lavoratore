@@ -420,7 +420,7 @@ export class DurableObjectHost {
       onAlarmChange: (instance, time) =>
         this.#background(() => this.#updateAlarmIndex(instance, time), 'Cannot update the alarm index of a Durable Object.', instance.objectKey),
       renewLease: instance => this.#renewLease(instance),
-      replicate: this.#replication ? instance => this.#replicate(instance) : null
+      replicate: this.#replication ? (instance, options) => this.#replicate(instance, options) : null
     })
 
     this.#instances.set(key, instance)
@@ -563,10 +563,13 @@ export class DurableObjectHost {
     }
   }
 
-  async #replicate (instance) {
+  // Resolves to a checkpoint token when requested
+  async #replicate (instance, { checkpoint = false } = {}) {
     const start = process.hrtime.bigint()
-    await this.#replication.sync({ objectKey: instance.objectKey, path: this.#databasePath(instance.record, instance.id.toString()) })
+    const path = this.#databasePath(instance.record, instance.id.toString())
+    const token = await this.#replication.sync({ objectKey: instance.objectKey, path, checkpoint })
     this.#metrics.replicated(instance.record.className, start)
+    return token
   }
 
   // Replicates the last writes of an evicted instance, then releases its lease

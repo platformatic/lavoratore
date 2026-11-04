@@ -20,6 +20,11 @@ export const replication = {
       type: 'integer',
       minimum: 1000,
       default: 86400000
+    },
+    retention: {
+      description:
+        'Whether to delete the files which are not needed to restore the latest snapshot. Defaults to true with Postgres replicas and false with S3 replicas, whose deletions are not fenced: a former owner pausing at the wrong time could delete files which the current owner needs.',
+      type: 'boolean'
     }
   },
   default: {},

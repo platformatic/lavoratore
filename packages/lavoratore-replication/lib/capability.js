@@ -36,10 +36,11 @@ export class ReplicationCapability extends BaseCapability {
 
     await super._start({ listen: false })
 
-    const { snapshotTxids, snapshotInterval } = this.config.replication
+    const { snapshotTxids, snapshotInterval, retention } = this.config.replication
     const replicator = new Replicator({
       snapshotTxids,
       snapshotInterval,
+      retention,
       logger: this.logger,
       metrics: createMetrics(getPrometheus({ throwOnMissing: false }))
     })

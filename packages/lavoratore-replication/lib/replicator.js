@@ -1,12 +1,11 @@
 import { Replica } from '@platformatic/sqlite-js-stream'
-import { PgReplicaClient } from '@platformatic/sqlite-js-stream-pg'
 import { existsSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import postgres from 'postgres'
 import { noopMetrics } from './metrics.js'
+import { createTarget } from './targets.js'
 
+export { defaultTablePrefix, parseReplicaUrl } from './targets.js'
 export const kGenerationSuperseded = 'ERR_GENERATION_SUPERSEDED'
-export const defaultTablePrefix = 'plt_ltx'
 
 function inactive (path) {
   const error = new Error(`The database "${path}" is not being replicated.`)
@@ -14,26 +13,12 @@ function inactive (path) {
   return error
 }
 
-// Replica URLs are Postgres connection URLs, plus the schema and the prefix of the tables storing the LTX files
-export function parseReplicaUrl (url) {
-  const parsed = new URL(url)
-
-  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
-    throw new Error(`Unsupported replica URL "${parsed.protocol}//…": only Postgres replicas are supported.`)
-  }
-
-  const schema = parsed.searchParams.get('schema') ?? 'public'
-  const tablePrefix = parsed.searchParams.get('tablePrefix') ?? defaultTablePrefix
-
-  parsed.searchParams.delete('schema')
-  parsed.searchParams.delete('tablePrefix')
-
-  return { connection: parsed.toString(), schema, tablePrefix }
-}
-
 // Replicates the databases of Durable Objects with sqlite-js-stream. Each database has its own replica, under its own
 // prefix, and the lease token of its owner is the generation of the replica, so that uploads of a former owner are
 // rejected once a new owner took over.
+//
+// Postgres and S3 replicas are supported. Each replica URL has one client (a Postgres pool or an S3 client) shared by
+// all the databases.
 //
 // Operations on the same database are serialized. Snapshots and retention run after the syncs that make them due,
 // one database at a time, so that a sync waits for at most one of them. They run once more when a database which
@@ -46,10 +31,12 @@ export class Replicator {
   #deletions
   #snapshotTxids
   #snapshotInterval
+  #retention
   #logger
   #metrics
 
-  constructor ({ snapshotTxids = 1000, snapshotInterval = 86400000, logger, metrics = noopMetrics }) {
+  // retention is a boolean, or undefined to enforce it only where deletions are fenced (Postgres, not S3)
+  constructor ({ snapshotTxids = 1000, snapshotInterval = 86400000, retention, logger, metrics = noopMetrics }) {
     this.#targets = new Map()
     this.#databases = new Map()
     this.#chains = new Map()
@@ -57,6 +44,7 @@ export class Replicator {
     this.#deletions = new Map()
     this.#snapshotTxids = BigInt(snapshotTxids)
     this.#snapshotInterval = snapshotInterval
+    this.#retention = retention
     this.#logger = logger
     this.#metrics = metrics
   }
@@ -71,15 +59,10 @@ export class Replicator {
       }
 
       const target = await this.#getTarget(url)
-      const client = new PgReplicaClient({
-        sql: target.sql,
-        prefix,
-        schema: target.schema,
-        tablePrefix: target.tablePrefix,
-        createTables: false
-      })
+      const client = target.createClient(prefix)
 
-      // Registering first means that no former owner can upload anything the restore below would miss
+      // Registering first means that no former owner can upload anything the restore below would miss. With S3, it
+      // also records the fence which hides the later uploads of former owners, before resolving.
       await client.registerGeneration(BigInt(token))
 
       const replica = new Replica(path, client)
@@ -105,6 +88,7 @@ export class Replicator {
         replica,
         url,
         prefix,
+        retention: this.#retention ?? target.defaultRetention,
         snapshotTxid: snapshot?.maxTXID ?? 0n,
         snapshotAt: snapshot?.createdAt ?? 0,
         maintaining: false,
@@ -116,7 +100,13 @@ export class Replicator {
   }
 
   // Uploads the changes committed so far. Returns the TXID of the replica.
-  sync ({ path }) {
+  //
+  // With checkpoint, it also returns a checkpoint token, which the owner passes to runCheckpoint() on its own
+  // connection, between transactions, so that the next sync continues incrementally from the restarted WAL instead of
+  // uploading a snapshot. No sync of the database may run in between: the owner has at most one sync in flight, and
+  // the maintenance it would make due is postponed to the next sync, so that its read transaction does not keep the
+  // checkpoint from completing.
+  sync ({ path, checkpoint = false }) {
     const start = process.hrtime.bigint()
 
     return this.#run(path, async database => {
@@ -126,14 +116,14 @@ export class Replicator {
         throw inactive(path)
       }
 
-      await database.replica.sync()
+      const token = checkpoint ? await database.replica.prepareCheckpoint() : (await database.replica.sync(), null)
       const txid = await database.replica.pos()
 
-      if (this.#snapshotDue(database, txid)) {
+      if (!checkpoint && this.#snapshotDue(database, txid)) {
         this.#scheduleMaintenance(path, database)
       }
 
-      return { txid: txid.toString() }
+      return token ? { txid: txid.toString(), checkpoint: token } : { txid: txid.toString() }
     })
   }
 
@@ -205,9 +195,9 @@ export class Replicator {
 
     this.#databases.clear()
 
-    for (const target of this.#targets.values()) {
-      const { sql } = await target.ready.catch(() => ({}))
-      await sql?.end({ timeout: 1 })
+    for (const ready of this.#targets.values()) {
+      const target = await ready.catch(() => null)
+      await target?.close()
     }
 
     this.#targets.clear()
@@ -228,33 +218,29 @@ export class Replicator {
     return result
   }
 
-  async #getTarget (url) {
-    let target = this.#targets.get(url)
+  #getTarget (url) {
+    let ready = this.#targets.get(url)
 
-    if (!target) {
-      const { connection, schema, tablePrefix } = parseReplicaUrl(url)
-      const sql = postgres(connection, { onnotice () {} })
+    if (!ready) {
+      ready = Promise.resolve()
+        .then(async () => {
+          const target = createTarget(url)
 
-      target = { sql, schema, tablePrefix, ready: null }
+          try {
+            await target.init()
+          } catch (err) {
+            await target.close()
+            throw err
+          }
 
-      // The tables are created once per replica, by a client which is only used for that. Lavoratore records the
-      // deleted namespaces in a table of its own.
-      target.ready = new PgReplicaClient({ sql, schema, tablePrefix })
-        .init()
-        .then(() => sql`
-          CREATE TABLE IF NOT EXISTS ${sql(`${schema}.${tablePrefix}_deletions`)} (
-            prefix TEXT NOT NULL,
-            tag TEXT NOT NULL,
-            deleted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-            PRIMARY KEY (prefix, tag)
-          )
-        `)
-        .then(() => target)
-      target.ready.catch(() => this.#targets.delete(url))
-      this.#targets.set(url, target)
+          return target
+        })
+
+      ready.catch(() => this.#targets.delete(url))
+      this.#targets.set(url, ready)
     }
 
-    return target.ready
+    return ready
   }
 
   #snapshotDue (database, txid) {
@@ -296,7 +282,9 @@ export class Replicator {
             database.snapshotAt = Date.now()
 
             // Keep the latest snapshot and the files after the previous one
-            await database.replica.enforceRetention({ snapshotRetain: 1 })
+            if (database.retention) {
+              await database.replica.enforceRetention({ snapshotRetain: 1 })
+            }
           }
         } catch (err) {
           // A new owner took over after the release: it is in charge of the replica now
@@ -315,37 +303,7 @@ export class Replicator {
 
   async #deleteNamespace (url, prefix, tag) {
     const target = await this.#getTarget(url)
-    const { sql, schema, tablePrefix } = target
-    const table = name => sql(`${schema}.${tablePrefix}_${name}`)
-
-    return sql.begin(async tx => {
-      // Concurrent deletions wait for this one on the primary key, then find it done
-      const [marker] = await tx`
-        INSERT INTO ${table('deletions')} (prefix, tag) VALUES (${prefix}, ${tag})
-        ON CONFLICT DO NOTHING
-        RETURNING prefix
-      `
-
-      if (!marker) {
-        return null
-      }
-
-      // sqlite-js-stream has no API to list the replicas, so they are listed from the tables of the Postgres client
-      const rows = await tx`
-        SELECT prefix FROM ${table('files')} WHERE starts_with(prefix, ${prefix})
-        UNION
-        SELECT prefix FROM ${table('generations')} WHERE starts_with(prefix, ${prefix})
-      `
-
-      for (const { prefix: replica } of rows) {
-        const client = new PgReplicaClient({ sql, prefix: replica, schema, tablePrefix, createTables: false })
-        await client.deleteAll()
-      }
-
-      // The generations are not files, so deleteAll keeps them
-      await tx`DELETE FROM ${table('generations')} WHERE starts_with(prefix, ${prefix})`
-
-      return { deleted: rows.length }
-    })
+    const deleted = await target.deleteNamespace(prefix, tag)
+    return deleted === null ? null : { deleted }
   }
 }

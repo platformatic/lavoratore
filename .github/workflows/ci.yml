@@ -36,6 +36,16 @@ jobs:
           docker run -d --name postgres -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16
           until docker exec postgres pg_isready -U postgres; do sleep 1; done
           echo "PLT_TESTS_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
+      # RustFS rather than MinIO: MinIO no longer publishes images, and it does not reject If-Match on missing objects.
+      # RustFS honors If-None-Match and If-Match on PutObject and CompleteMultipartUpload, which S3 fencing relies on.
+      - name: Start an S3-compatible store
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name s3 -p 9000:9000 -e RUSTFS_ACCESS_KEY=lavoratore -e RUSTFS_SECRET_KEY=lavoratore-secret rustfs/rustfs:1.0.1
+          until curl -s -o /dev/null http://127.0.0.1:9000; do sleep 1; done
+          echo "PLT_TESTS_S3_URL=s3://lavoratore-tests/replicas?endpoint=http://127.0.0.1:9000&region=us-east-1" >> "$GITHUB_ENV"
+          echo "AWS_ACCESS_KEY_ID=lavoratore" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=lavoratore-secret" >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm test

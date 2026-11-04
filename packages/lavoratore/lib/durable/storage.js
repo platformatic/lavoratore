@@ -1,3 +1,4 @@
+import { runCheckpoint } from '@platformatic/sqlite-js-stream'
 import { mkdirSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -340,22 +341,21 @@ export class ObjectStorage {
     }
   }
 
-  // Checkpoints the WAL into the database when it is larger than threshold bytes and no transaction is open. With
-  // replicated storage, this must only be called once everything in the WAL was replicated.
-  checkpoint (threshold) {
-    if (this.#open || this.#explicitDepth > 0 || this.#failure) {
-      return false
-    }
-
-    let size
-
+  // Size of the WAL, in bytes
+  get walSize () {
     try {
-      size = statSync(`${this.#path}-wal`).size
+      return statSync(`${this.#path}-wal`).size
     } catch {
-      return false
+      return 0
     }
+  }
 
-    if (size <= threshold) {
+  // With replicated storage, checkpoints the WAL into the database with the token returned by the replication of all
+  // the commits so far, when no transaction is open. sqlite-js-stream records that the next WAL continues from the
+  // replicated position, so the next replication is incremental. Returns false if the checkpoint did not run or could
+  // not be recorded, in which case the next replication may upload a snapshot.
+  checkpoint (token) {
+    if (this.#open || this.#explicitDepth > 0 || this.#failure) {
       return false
     }
 
@@ -364,12 +364,10 @@ export class ObjectStorage {
     this.#exec('PRAGMA busy_timeout = 0')
 
     try {
-      this.#exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      return runCheckpoint(this.#db, token, 'TRUNCATE')
     } finally {
       this.#exec('PRAGMA busy_timeout = 1000')
     }
-
-    return true
   }
 
   // Discards the implicit transaction and rejects any further operation, used when the instance is reset

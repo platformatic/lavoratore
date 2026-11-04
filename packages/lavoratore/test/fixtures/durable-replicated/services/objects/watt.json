@@ -4,7 +4,7 @@
     "durableObjects": {
       "storage": {
         "path": "{PLT_TESTS_DO_STORAGE}",
-        "replica": "{PLT_TESTS_POSTGRES_URL}"
+        "replica": "{PLT_TESTS_REPLICA_URL}"
       },
       "placement": {
         "type": "coordinator",

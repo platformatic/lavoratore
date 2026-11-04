@@ -146,7 +146,8 @@ export class Instance {
   draining = false
   alarmRunning = false
 
-  // replicate uploads the writes committed so far, or is null with local storage
+  // replicate uploads the writes committed so far, or is null with local storage. With { checkpoint: true }, it
+  // resolves to a checkpoint token for the storage, or null.
   constructor ({
     record,
     objectKey,
@@ -544,13 +545,19 @@ export class Instance {
       if (this.#replicating === null) {
         const upTo = this.#commits
 
-        this.#replicating = this.#replicate(this)
+        // The WAL is checkpointed after a replication which covered it all, so the replication asks for a token when
+        // the WAL is large enough
+        const checkpoint = this.#storage.walSize > checkpointThreshold
+
+        this.#replicating = this.#replicate(this, { checkpoint })
           .then(
-            () => {
+            token => {
               this.#replicated = Math.max(this.#replicated, upTo)
 
-              if (this.#replicated === this.#commits) {
-                this.#checkpoint()
+              // Commits made meanwhile are in the WAL but not in the replica: the checkpoint waits for a later
+              // replication. The checkpoint runs synchronously, so no other replication can start before it.
+              if (token && this.#replicated === this.#commits) {
+                this.#checkpoint(token)
               }
             },
             err => {
@@ -567,9 +574,11 @@ export class Instance {
     }
   }
 
-  #checkpoint () {
+  #checkpoint (token) {
     try {
-      this.#storage.checkpoint(checkpointThreshold)
+      if (!this.#storage.checkpoint(token)) {
+        this.#logger.debug({ objectKey: this.#objectKey }, 'The checkpoint of a Durable Object database was not recorded, the next replication may upload a snapshot.')
+      }
     } catch (err) {
       this.#logger.debug({ err: ensureLoggableError(err), objectKey: this.#objectKey }, 'Cannot checkpoint a Durable Object database.')
     }

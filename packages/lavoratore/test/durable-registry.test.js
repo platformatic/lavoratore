@@ -77,6 +77,19 @@ test('migrations are replayed to find the hosted classes', () => {
   throws(() => resolveMigrations('app', [{ tag: 'v1', transferred_classes: [{ from: 'A' }] }]), /not supported/)
 })
 
+test('replicas are stored in Postgres or S3', () => {
+  const replica = url =>
+    resolveDurableObjectsConfig({ application: 'app', root: '/root', wrangler: {}, options: { storage: { path: 'data', replica: url } } }).replication
+
+  deepStrictEqual(replica('postgres://user:pass@host/db'), { url: 'postgres://user:pass@host/db', application: 'lavoratore-replication' })
+  deepStrictEqual(replica('s3://bucket/prefix?region=eu-west-1'), { url: 's3://bucket/prefix?region=eu-west-1', application: 'lavoratore-replication' })
+
+  throws(() => replica('s3://key:secret@bucket/prefix'), /cannot contain credentials/)
+  throws(() => replica('s3:///prefix'), /must contain the bucket/)
+  throws(() => replica('file:///tmp/replica'), /must be a Postgres or S3 URL/)
+  throws(() => replica('not a url'), /must be a Postgres URL or an s3:\/\/bucket\/prefix URL/)
+})
+
 test('the configuration merges Wrangler and the application configuration', () => {
   const config = resolveDurableObjectsConfig({
     application: 'app',
