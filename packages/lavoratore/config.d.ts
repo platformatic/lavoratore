@@ -1070,7 +1070,7 @@ export interface PlatformaticLavoratoreConfig {
          */
         memberId?: string;
         /**
-         * The URL other Watt instances use to reach this one, i.e. "ws://pod-0.objects:3043". Defaults to the hostname and the listening port.
+         * The URL other Watt instances use to reach this one, i.e. "ws://pod-0.objects:3043". Defaults to the first external IPv4 address, the pod IP in Kubernetes, and the listening port.
          */
         address?: string;
         /**
