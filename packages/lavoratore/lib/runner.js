@@ -115,6 +115,7 @@ export class WorkerRunner {
 
       this.#router.setHost(this.#host)
       this.#metrics.setInstancesProvider(() => this.#host.instances)
+      this.#metrics.setHibernatedProvider(() => this.#host.hibernated)
       await this.#host.start()
     }
 

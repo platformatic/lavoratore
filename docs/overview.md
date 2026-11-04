@@ -278,7 +278,7 @@ Upgrade requests reach the HTTP server of the application. The entrypoint of the
 }
 ```
 
-WebSockets are not supported through service bindings, whose `fetch()` rejects upgrade requests, and through [dynamic Workers](#dynamic-workers). [Durable Objects](durable-objects.md#websockets) accept WebSockets through their stubs.
+WebSockets are not supported through service bindings, whose `fetch()` rejects upgrade requests, and through [dynamic Workers](#dynamic-workers). [Durable Objects](durable-objects.md#websockets) accept WebSockets through their stubs, and support the WebSocket Hibernation API.
 
 ## Durable Objects
 

@@ -45,6 +45,8 @@ export interface WebSocket extends EventTarget {
   accept (): void
   send (message: string | ArrayBuffer | ArrayBufferView): void
   close (code?: number, reason?: string): void
+  serializeAttachment (value: unknown): void
+  deserializeAttachment (): unknown
   addEventListener<K extends keyof WebSocketEventMap> (type: K, listener: (event: WebSocketEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void
   addEventListener (type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions): void
 }
@@ -55,6 +57,13 @@ export declare class WebSocketPair {
   readonly 0: WebSocket
   readonly 1: WebSocket
   [Symbol.iterator] (): IterableIterator<WebSocket>
+}
+
+// Also available as a global in the Worker thread
+export declare class WebSocketRequestResponsePair {
+  constructor (request: string, response: string)
+  readonly request: string
+  readonly response: string
 }
 
 // The ResponseInit accepted by the Response constructor of the Worker thread
@@ -130,6 +139,14 @@ export interface DurableObjectState {
   blockConcurrencyWhile<T> (fn: () => Promise<T>): Promise<T>
   waitUntil (promise: Promise<unknown>): void
   abort (reason?: string): never
+  acceptWebSocket (ws: WebSocket, tags?: string[]): void
+  getWebSockets (tag?: string): WebSocket[]
+  getTags (ws: WebSocket): string[]
+  setWebSocketAutoResponse (pair?: WebSocketRequestResponsePair | null): void
+  getWebSocketAutoResponse (): WebSocketRequestResponsePair | null
+  getWebSocketAutoResponseTimestamp (ws: WebSocket): Date | null
+  setHibernatableWebSocketEventTimeout (timeoutMs?: number | null): void
+  getHibernatableWebSocketEventTimeout (): number | null
 }
 
 export interface AlarmInvocationInfo {
@@ -143,6 +160,9 @@ export declare class DurableObject<Env = Record<string, unknown>> extends RpcTar
   env: Env
   fetch? (request: Request): Response | Promise<Response>
   alarm? (info: AlarmInvocationInfo): void | Promise<void>
+  webSocketMessage? (ws: WebSocket, message: string | ArrayBuffer): void | Promise<void>
+  webSocketClose? (ws: WebSocket, code: number, reason: string, wasClean: boolean): void | Promise<void>
+  webSocketError? (ws: WebSocket, error: unknown): void | Promise<void>
 }
 
 export interface DurableObjectNamespace {
