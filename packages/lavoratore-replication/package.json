@@ -33,7 +33,7 @@
     "@platformatic/sqlite-js-stream": "^0.3.0",
     "@platformatic/sqlite-js-stream-pg": "^0.3.0",
     "@platformatic/sqlite-js-stream-s3": "^0.3.0",
-    "postgres": "^3.4.9"
+    "postgres": "^4.0.0"
   },
   "devDependencies": {
     "@platformatic/prom-client": "^1.0.0",

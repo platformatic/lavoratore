@@ -59,7 +59,7 @@
     "@platformatic/runtime": "^3.75.0",
     "cleaner-spec-reporter": "^2.0.0",
     "json-schema-to-typescript": "^16.0.0",
-    "postgres": "^3.4.9",
+    "postgres": "^4.0.0",
     "tstyche": "^7.0.0",
     "typescript": "~6.0.3",
     "undici": "^7.27.2"
