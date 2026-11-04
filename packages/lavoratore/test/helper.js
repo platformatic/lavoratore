@@ -80,3 +80,27 @@ export async function connectWebSocket (t, url, protocols) {
     }
   }
 }
+
+// Joins a room of the chat fixture, the chat room of cloudflare/workers-chat-demo, and returns the messages received
+// before it is ready
+export async function joinChat (t, url, room, name) {
+  const client = await connectWebSocket(t, `${url}/api/room/${room}/websocket`)
+  client.ws.send(JSON.stringify({ name }))
+
+  const backlog = []
+
+  while (true) {
+    const message = JSON.parse(await client.next())
+
+    if (message.ready) {
+      break
+    }
+
+    backlog.push(message)
+  }
+
+  client.backlog = backlog
+  client.receive = async () => JSON.parse(await client.next())
+  client.say = message => client.ws.send(JSON.stringify({ message }))
+  return client
+}

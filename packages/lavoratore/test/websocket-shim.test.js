@@ -1,7 +1,17 @@
 import { deepStrictEqual, ok, strictEqual, throws } from 'node:assert'
 import { once } from 'node:events'
 import { test } from 'node:test'
-import { createWebSocketResponse, getWebSocket, installWebSocketGlobals, setWebSocketHooks, WebSocket, WebSocketPair } from '../lib/shims/websocket.js'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { WebSocketServer } from 'ws'
+import {
+  createWebSocketResponse,
+  GatedWebSocket,
+  getWebSocket,
+  installWebSocketGlobals,
+  setWebSocketHooks,
+  WebSocket,
+  WebSocketPair
+} from '../lib/shims/websocket.js'
 
 test('WebSocketPair ends deliver messages after accept()', async () => {
   const pair = new WebSocketPair()
@@ -93,4 +103,41 @@ test('Responses carry WebSockets only with status 101', () => {
 
   class Custom extends Response {}
   ok(new Custom('x') instanceof Custom)
+})
+
+test('Messages of the WebSocket client of Node.js wait for the output gate, in order', async t => {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(wss, 'listening')
+  t.after(() => wss.close())
+
+  const received = []
+  const closed = Promise.withResolvers()
+  wss.on('connection', ws => {
+    ws.on('message', data => received.push(data.toString()))
+    ws.on('close', code => closed.resolve(code))
+  })
+
+  const ws = new GatedWebSocket(`ws://127.0.0.1:${wss.address().port}`)
+  ok(ws instanceof globalThis[Symbol.for('plt.lavoratore.OriginalWebSocket')])
+  await once(ws, 'open')
+
+  // The first message waits for the gate, and the following ones wait for it
+  const gate = Promise.withResolvers()
+  let gated = true
+  setWebSocketHooks({ outputGate: () => (gated ? gate.promise : null) })
+  t.after(() => setWebSocketHooks({ outputGate: null }))
+
+  const buffer = new Uint8Array([97])
+  ws.send(buffer)
+  buffer[0] = 98
+  gated = false
+  ws.send('second')
+  ws.close(4000)
+
+  await sleep(100)
+  deepStrictEqual(received, [])
+
+  gate.resolve()
+  strictEqual(await closed.promise, 4000)
+  deepStrictEqual(received, ['a', 'second'])
 })
