@@ -488,14 +488,77 @@ function Response (body, init) {
 Response.prototype = OriginalResponse.prototype
 Object.setPrototypeOf(Response, OriginalResponse)
 
-// Installs WebSocketPair and the Response constructor in the current thread. The global
-// WebSocket, the client of Node.js, is not replaced.
+// The WebSocket client of Node.js, whose messages wait for the output gate of the Durable Object sending them, in order,
+// like those of the ends of a pair and fetch() requests
+const OriginalWebSocket = globalThis[Symbol.for('plt.lavoratore.OriginalWebSocket')] ?? globalThis.WebSocket
+
+function copyMessage (data) {
+  if (data instanceof ArrayBuffer) {
+    return data.slice(0)
+  }
+
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
+  }
+
+  return data
+}
+
+export class GatedWebSocket extends OriginalWebSocket {
+  #outgoing = null
+
+  send (data) {
+    // Sending while connecting throws, as usual
+    if (this.readyState === OriginalWebSocket.CONNECTING) {
+      return super.send(data)
+    }
+
+    const gate = hooks.outputGate?.()
+
+    if (!gate && !this.#outgoing) {
+      return super.send(data)
+    }
+
+    // The caller might change the buffer after send() returns
+    const message = copyMessage(data)
+    this.#queue(gate, () => super.send(message))
+  }
+
+  close (code, reason) {
+    if (!this.#outgoing) {
+      return super.close(code, reason)
+    }
+
+    this.#queue(null, () => super.close(code, reason))
+  }
+
+  #queue (gate, fn) {
+    const outgoing = (this.#outgoing ?? Promise.resolve())
+      .then(() => gate)
+      .then(fn)
+      .catch(reportError)
+      .finally(() => {
+        if (this.#outgoing === outgoing) {
+          this.#outgoing = null
+        }
+      })
+
+    this.#outgoing = outgoing
+  }
+}
+
+Object.defineProperty(GatedWebSocket, 'name', { value: 'WebSocket' })
+
+// Installs WebSocketPair and the Response constructor in the current thread. The global WebSocket stays the client of
+// Node.js: it is replaced by a subclass whose messages wait for the output gate of Durable Objects.
 export function installWebSocketGlobals () {
   if (globalThis[kOriginalResponse]) {
     return
   }
 
   globalThis[kOriginalResponse] = OriginalResponse
+  globalThis[Symbol.for('plt.lavoratore.OriginalWebSocket')] = OriginalWebSocket
+  globalThis.WebSocket = GatedWebSocket
 
   Object.defineProperty(OriginalResponse.prototype, 'webSocket', {
     configurable: true,

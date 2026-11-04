@@ -255,3 +255,30 @@ test('Durable Objects close their WebSockets with 1012 when their application re
   await runtime.restartApplication('objects')
   deepStrictEqual(await socket.closed, { code: 1012, reason: 'Durable Object reset', wasClean: true })
 })
+
+test('Workers and Durable Objects connect with the WebSocket client of Node.js', async t => {
+  const { url } = await createWebSocketRuntime(t)
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(wss, 'listening')
+  t.after(() => wss.close())
+
+  const received = []
+  wss.on('connection', ws => {
+    ws.on('message', (data, isBinary) => {
+      received.push(isBinary ? Array.from(data) : data.toString())
+      ws.send(isBinary ? Buffer.from(data).reverse() : `pong:${data}`)
+    })
+  })
+
+  const target = encodeURIComponent(`ws://127.0.0.1:${wss.address().port}`)
+
+  deepStrictEqual(await getJSON(url, `/node-client?url=${target}`), { replies: ['pong:one', [2, 1]], code: 1000 })
+  deepStrictEqual(received, ['one', [1, 2]])
+
+  // From a Durable Object, each message follows a write
+  received.length = 0
+  const { replies } = await getJSON(url, `/do/client/client?url=${target}`)
+  deepStrictEqual(replies, ['pong:{"data":"one","count":1}', 'pong:{"data":"two","count":2}'])
+  strictEqual((await getJSON(url, '/do/client/status')).count, 2)
+})

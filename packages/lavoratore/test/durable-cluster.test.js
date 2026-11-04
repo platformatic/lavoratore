@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { createServer, connect } from 'node:net'
 import { test } from 'node:test'
 import { call, createCluster, getJSON, valkeyUrl, waitFor } from './cluster.js'
-import { connectWebSocket } from './helper.js'
+import { connectWebSocket, joinChat } from './helper.js'
 
 // Members listen on the same port from all their threads, which requires SO_REUSEPORT
 const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : process.platform !== 'linux' ? 'Linux only' : false
@@ -230,4 +230,46 @@ test('Durable Object WebSockets are forwarded between members', { skip }, async 
 
   await b.kill()
   strictEqual((await viaA.closed).code, 1006)
+})
+
+test('The chat room example of Cloudflare runs unchanged across members', { skip }, async t => {
+  const cluster = await createCluster(t, 'chat-cluster')
+  const members = await Promise.all([cluster.start(), cluster.start(), cluster.start()])
+
+  // Users connected to different members join the same room, owned by one of them
+  const [alice, bob, carol] = await Promise.all(['alice', 'bob', 'carol'].map((name, i) => joinChat(t, members[i].url, 'lobby', name)))
+  const clients = { alice, bob, carol }
+
+  // Joins happen in parallel, so each user is told about the users who joined after it
+  const joined = {}
+
+  for (const [name, client] of Object.entries(clients)) {
+    joined[name] = new Set(client.backlog.map(message => message.joined))
+  }
+
+  for (const [name, client] of Object.entries(clients)) {
+    for (const other of Object.keys(clients)) {
+      while (!joined[name].has(other)) {
+        joined[name].add((await client.receive()).joined)
+      }
+    }
+  }
+
+  // Everybody sees the messages of everybody
+  for (const [name, client] of Object.entries(clients)) {
+    client.say(`hello from ${name}`)
+
+    for (const receiver of Object.values(clients)) {
+      deepStrictEqual(
+        (({ name, message }) => ({ name, message }))(await receiver.receive()),
+        { name, message: `hello from ${name}` }
+      )
+    }
+  }
+
+  // A user leaving is reported to the others, on the other members
+  bob.ws.close(1000)
+  await bob.closed
+  deepStrictEqual(await alice.receive(), { quit: 'bob' })
+  deepStrictEqual(await carol.receive(), { quit: 'bob' })
 })

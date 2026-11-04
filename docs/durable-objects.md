@@ -232,7 +232,7 @@ All the `replication` options are optional.
 ## Execution model
 
 - **Input gates**: no other call is delivered to the object while a storage operation, a `blockConcurrencyWhile()` callback or a `transaction()` is in progress. Calls can still interleave at other `await` points, such as `fetch()`.
-- **Output gates**: results and `fetch()` requests made by the object are released only after the preceding writes are committed, and replicated when the objects are replicated.
+- **Output gates**: results, `fetch()` requests and WebSocket messages sent by the object are released only after the preceding writes are committed, and replicated when the objects are replicated.
 - An object is evicted after `idleTimeout` milliseconds with no calls in flight, no pending `ctx.waitUntil()` promises and no running alarm.
 - When `blockConcurrencyWhile()` throws, a write fails or `ctx.abort()` is called, the instance is reset: pending writes are discarded and the next call activates a new instance.
 - When the application stops, calls in flight are allowed to complete for up to `placement.leaseTtl` milliseconds.
@@ -262,11 +262,14 @@ export default {
 }
 ```
 
+The [chat room fixture](../packages/lavoratore/test/fixtures/chat/services/chat/src/chat.mjs) of the tests is the chat room of [cloudflare/workers-chat-demo](https://github.com/cloudflare/workers-chat-demo), without the HTML page and the rate limiter, and otherwise unchanged. It runs on a single Watt instance and across several with the `coordinator` placement: the room keeps its sessions in memory, and users connected to different instances see each other's messages.
+
 - The network connection stays on the thread, and the Watt instance, which received the upgrade. Messages, closes and errors travel over the [Cap'n Web](https://github.com/cloudflare/capnweb) sessions which carry the calls to the object, through every thread and member forwarding them.
 - `stub.fetch()` returns a 101 response whose `webSocket` is connected to the object. The Worker can return it, or accept it and use it as a client.
 - An object with open WebSockets is not evicted when idle.
 - When an object is reset or evicted, because the application stops, its owner changes, its lease is lost, `ctx.abort()` is called or it fails, its WebSockets are closed with code 1012, as on Cloudflare.
 - When the thread or the member at the other side goes away, both ends receive a `close` event with code 1006 and `wasClean` set to `false`.
+- Objects can also connect to other servers, with `fetch()` and `Upgrade: websocket` or with `new WebSocket(url)`, as Workers do.
 - Listeners run inside the object, so the messages they send wait for the output gate, like results: they are sent once the writes made before them are committed, and replicated when the objects are replicated. Unlike on Cloudflare, the events of the WebSocket are not held by the input gate.
 - Between members, Cap'n Web encodes binary messages in base64 and limits each message to 32 MiB of text, so binary messages larger than about 24 MiB cannot cross members.
 

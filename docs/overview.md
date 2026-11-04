@@ -267,6 +267,17 @@ ws.send('hello')
 
 If the server does not upgrade the connection, its response is returned as is.
 
+The WebSocket client of Node.js, the global `WebSocket`, works too:
+
+```js
+const ws = new WebSocket('wss://example.com/socket')
+
+ws.addEventListener('open', () => ws.send('hello'))
+ws.addEventListener('message', ({ data }) => console.log(data))
+```
+
+In the Worker thread the global `WebSocket` is a subclass of the client of Node.js, which behaves the same except inside [Durable Objects](durable-objects.md#execution-model): there, its messages wait for the output gate of the object, in order, like `fetch()` requests.
+
 Upgrade requests reach the HTTP server of the application. The entrypoint of the Watt runtime always has one. Other applications only receive upgrades if they set `websocket: true` in the runtime configuration, which binds a TCP server for them and lets the gateway forward upgrades to it, while other requests from the mesh network keep being served in the thread:
 
 ```json
