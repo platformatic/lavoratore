@@ -1120,7 +1120,7 @@ export interface PlatformaticLavoratoreConfig {
      */
     kv?: {
       /**
-       * A Postgres URL, i.e. "postgres://user:password@host/database", storing the namespaces of every Watt instance. Its "schema" and "tablePrefix" query parameters set where the tables are created ("public" and "plt_kv" by default). When missing, the namespaces are stored in SQLite databases in "path", for a single Watt instance.
+       * The store of the namespaces of every Watt instance: a Postgres URL, i.e. "postgres://user:password@host/database", whose "schema" and "tablePrefix" query parameters set where the tables are created ("public" and "plt_kv" by default), or a Valkey URL, i.e. "redis://host:6379" or "rediss://…", whose "keyPrefix" query parameter sets the prefix of the keys ("plt:kv" by default). Valkey must not be a cluster, and should run with "maxmemory-policy noeviction" and "appendonly yes". When missing, the namespaces are stored in SQLite databases in "path", for a single Watt instance.
        */
       store?: string;
       /**
@@ -1128,15 +1128,15 @@ export interface PlatformaticLavoratoreConfig {
        */
       path?: string;
       /**
-       * An S3 URL, i.e. "s3://bucket/prefix", storing the values larger than "blobThreshold", with the "region", "endpoint" and "forcePathStyle" query parameters of the S3 replicas of Durable Objects. Requires a Postgres store. When missing, every value is stored in Postgres.
+       * An S3 URL, i.e. "s3://bucket/prefix", storing the values larger than "blobThreshold", with the "region", "endpoint" and "forcePathStyle" query parameters of the S3 replicas of Durable Objects. Requires a Postgres or Valkey store. When missing, every value is stored in the store.
        */
       blobs?: string;
       /**
-       * The size in bytes above which values are stored in "blobs".
+       * The size in bytes above which values are stored in "blobs". Defaults to 1 MiB with Postgres, and 64 KiB with Valkey.
        */
       blobThreshold?: number;
       /**
-       * The cache of the entries read by each thread. Writes drop the keys from the caches of every thread. Enabled by default with Postgres, disabled with SQLite.
+       * The cache of the entries read by each thread. Writes drop the keys from the caches of every thread. Enabled by default with Postgres and Valkey, disabled with SQLite.
        */
       cache?:
         | boolean

@@ -2,6 +2,7 @@ import { S3BlobStore } from './blobs.js'
 import { KVCache } from './cache.js'
 import { PostgresKVStore } from './stores/postgres.js'
 import { SqliteKVStore } from './stores/sqlite.js'
+import { ValkeyKVStore } from './stores/valkey.js'
 
 // The store of the KV namespaces of a thread, plus its cache. It is shared by all the bindings of the thread using the
 // same store.
@@ -120,14 +121,25 @@ function storeId ({ url, path }) {
   return url ? `url:${url}` : `path:${path}`
 }
 
+function createStore ({ type, url, path, blobs, blobThreshold, sweepInterval }, logger) {
+  const blobStore = blobs ? new S3BlobStore(blobs) : null
+
+  switch (type) {
+    case 'postgres':
+      return new PostgresKVStore({ url, blobs: blobStore, blobThreshold })
+    case 'valkey':
+      return new ValkeyKVStore({ url, blobs: blobStore, blobThreshold, sweepInterval, logger })
+    default:
+      return new SqliteKVStore({ path })
+  }
+}
+
 export function acquireBackend (config, logger) {
   const id = storeId(config)
   let shared = backends.get(id)
 
   if (!shared) {
-    const store = config.url
-      ? new PostgresKVStore({ url: config.url, blobs: config.blobs ? new S3BlobStore(config.blobs) : null, blobThreshold: config.blobThreshold })
-      : new SqliteKVStore({ path: config.path })
+    const store = createStore(config, logger)
 
     shared = { backend: new KVBackend({ store, cache: config.cache, sweepInterval: config.sweepInterval, logger }), references: 0 }
     backends.set(id, shared)

@@ -5,7 +5,7 @@ Lavoratore implements the [Workers KV](https://developers.cloudflare.com/kv/) bi
 KV bindings hold no state. Every thread of every Watt instance reads and writes the store directly, without routing calls to an owner:
 
 - On a single Watt instance, the store is a SQLite database per namespace, shared by all the threads of the process.
-- On several Watt instances, the store is a Postgres table shared by all of them, optionally with the large values in S3, and each thread caches what it reads.
+- On several Watt instances, the store is a Postgres table or a Valkey server shared by all of them, optionally with the large values in S3, and each thread caches what it reads.
 
 KV does not use [Durable Objects](durable-objects.md), and needs no `durableObjects` configuration.
 
@@ -69,7 +69,7 @@ The default. Each namespace is a SQLite database in `kv.path` (`.lavoratore/kv` 
 
 - Every thread opens the databases it uses. Reads run in parallel on every thread, and writes are serialized by SQLite, each in its own short transaction.
 - Applications of the same Watt instance share a namespace when they use the same `kv.path`.
-- The folder must be on a persistent volume in production. SQLite serves a single Watt instance: use Postgres for more.
+- The folder must be on a persistent volume in production. SQLite serves a single Watt instance: use Postgres or Valkey for more.
 
 ### Postgres
 
@@ -90,9 +90,31 @@ Set `kv.store` to a Postgres URL to share the namespaces between Watt instances:
 - Each thread opens up to 5 connections, plus one listening for the notifications of the [cache](#caching).
 - Throughput, availability and backups are those of the Postgres server: add read replicas, connection pooling or partitioning there as needed.
 
+### Valkey
+
+Set `kv.store` to a Valkey URL (`redis://` or `rediss://`, Valkey or Redis 6 or later) to share the namespaces between Watt instances with the lowest latency, for example the Valkey server of the [`coordinator` placement](durable-objects.md#running-on-multiple-instances):
+
+```json
+{
+  "lavoratore": {
+    "kvNamespaces": { "CACHE": "cache" },
+    "kv": { "store": "{PLT_VALKEY_URL}" }
+  }
+}
+```
+
+- Each entry is a hash with its value, metadata and expiration, which Valkey expires with `EXPIREAT`. Each namespace has a sorted set of its keys, which `list()` reads with `ZRANGEBYLEX`, in UTF-8 byte order. Writes update both in a Lua script, atomically.
+- Keys start with the `keyPrefix` query parameter of the URL (`plt:kv` by default), followed by the namespace as a hash tag, i.e. `plt:kv:{cache}:e:user:1`.
+- Each thread opens three connections: one for reads, with client tracking (see [caching](#caching)), one for writes and lists, and one receiving the invalidations. They are named `<keyPrefix>:reader`, `<keyPrefix>:writer` and `<keyPrefix>:subscriber`.
+- Valkey Cluster is not supported.
+
+KV is a store, not a cache: its data must survive restarts and memory pressure. Run Valkey with `maxmemory-policy noeviction`, so that it rejects writes when it is full instead of evicting entries, and with `appendonly yes`. With `appendfsync everysec`, the default, a crash of Valkey can lose the writes of the last second; `appendfsync always` makes every acknowledged write durable, at the cost of most of the write throughput. Lavoratore logs a warning at startup when the eviction policy or the append only file are not set, if `CONFIG GET` is allowed. When the Valkey server of the `coordinator` placement evicts keys, use a different server for KV.
+
+The whole dataset is in memory, and Valkey runs the commands on one thread, so large values delay every other command, including the leases of Durable Objects when the server is shared. Use [S3 for large values](#s3-for-large-values): with Valkey, values larger than 64 KiB are stored there by default.
+
 ### S3 for large values
 
-Values are stored in Postgres, up to the 25 MiB limit of KV. Optionally, set `kv.blobs` to an S3 URL to store the values larger than `kv.blobThreshold` (1 MiB by default) as S3 objects, keeping only a reference in the table:
+Values are stored in Postgres or Valkey, up to the 25 MiB limit of KV. Optionally, set `kv.blobs` to an S3 URL to store the values larger than `kv.blobThreshold` (1 MiB with Postgres, 64 KiB with Valkey) as S3 objects, keeping only a reference in the store:
 
 ```json
 {
@@ -109,15 +131,22 @@ Values are stored in Postgres, up to the 25 MiB limit of KV. Optionally, set `kv
 - The URL accepts the `region`, `endpoint` and `forcePathStyle` query parameters, as the [S3 replicas](durable-objects.md#replication) of Durable Objects, and the credentials come from the standard AWS environment variables, files and roles.
 - Each write of a large value uploads a new object, under `<prefix>/<namespace>/`, which is never changed. The object is uploaded before the entry is written, so readers never see an entry whose value is missing.
 - Objects which no entry references any more, because their entry was overwritten, deleted or expired, are deleted by the [sweep](#expiration) after one hour, so that reads which started before the change can complete.
-- Without `kv.blobs`, every value is stored in Postgres.
+- Without `kv.blobs`, every value is stored in Postgres or Valkey.
 
 ## Caching
 
-With Postgres, each thread caches the entries it reads, missing keys included, for the `cacheTtl` of the read (60 seconds by default, at least 30 as on Cloudflare). Hot keys are served from memory on every thread, without a query.
+With Postgres and Valkey, each thread caches the entries it reads, missing keys included, for the `cacheTtl` of the read (60 seconds by default, at least 30 as on Cloudflare). Hot keys are served from memory on every thread, without a query.
 
-- Every write and delete notifies all the threads of all the Watt instances with Postgres `NOTIFY`, and the threads drop the key from their caches. A thread drops the keys it writes before the write returns, so it always reads its own writes.
+The threads drop the keys written or deleted by any thread of any Watt instance from their caches when they are notified:
+
+- With Valkey, by [client side caching](https://valkey.io/topics/client-side-caching/). The connection reading the entries has `CLIENT TRACKING` enabled, so the server remembers the keys each thread read, missing ones included, and notifies the thread when one of them changes or expires, on its subscriber connection (`REDIRECT`). A thread is only notified of the keys it read, and each key once, until it reads it again.
+- With Postgres, every write and delete sends a `NOTIFY` to all the threads.
+
+Then:
+
+- A thread drops the keys it writes before the write returns, so it always reads its own writes.
 - A read fills the cache only if no write to its key was notified while it was in progress, so an older value never replaces a newer one.
-- Until a thread is listening for notifications, and whenever its listening connection reconnects, its cache is emptied and not used, since notifications might have been lost.
+- Until a thread is listening for notifications, and whenever one of its connections is lost, its cache is emptied and not used, since notifications might have been lost. With Valkey, tracking is enabled again on the new connections before the cache is used.
 - `list()` is never cached.
 
 Configure it with `kv.cache`:
@@ -149,7 +178,7 @@ Applications written for Cloudflare are not affected, since they cannot rely on 
 Keys expire at their `expiration`, in seconds since the epoch:
 
 - Expired keys are never returned: reads and lists skip them as soon as they expire, and the cache drops them.
-- Every `kv.sweepInterval` milliseconds (60 seconds by default), the expired entries are deleted in batches. With SQLite each thread sweeps the namespaces it opened. With Postgres, the threads take turns with an advisory lock, so only one of them sweeps at a time, and the same sweep deletes the unreferenced S3 objects.
+- Every `kv.sweepInterval` milliseconds (60 seconds by default), the expired entries are deleted in batches. With SQLite each thread sweeps the namespaces it opened. With Postgres, the threads take turns with an advisory lock, so only one of them sweeps at a time, and the same sweep deletes the unreferenced S3 objects. With Valkey, the server deletes the entries when they expire, and the sweep removes them from the sorted sets of the namespaces the thread used, under a lock per namespace, and deletes the unreferenced S3 objects.
 
 Expired keys use storage until they are swept. Set `kv.sweepInterval` to `0` to disable the sweep.
 
@@ -231,4 +260,5 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" --data-binary @cache.json h
 - `cacheStatus` is always `null`.
 - Values are buffered in memory: `ReadableStream` values are read completely before they are written, and `stream` reads return a stream over the value.
 - With SQLite, a namespace is served by a single Watt instance, and writes to it are serialized by its database.
-- With Postgres, a namespace is unavailable when Postgres is.
+- With Postgres or Valkey, a namespace is unavailable when the server is.
+- With Valkey, the namespaces must fit in memory, and their durability is that of the persistence of the server.

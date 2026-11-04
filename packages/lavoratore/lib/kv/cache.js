@@ -97,13 +97,13 @@ export class KVCache {
     }
   }
 
-  // ns is null when notifications might have been lost, and when they are delivered again
+  // ns is null when notifications might have been lost (key is false), and when they are delivered again
   invalidate (ns, key) {
     if (ns === null) {
       this.#entries.clear()
       this.#pending.clear()
       this.#bytes = 0
-      this.#live = true
+      this.#live = key !== false
       return
     }
 

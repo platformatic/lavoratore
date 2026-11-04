@@ -23,6 +23,7 @@ test('KV namespaces are read from Wrangler and from the application configuratio
 
 test('The KV store defaults to SQLite, without a cache', () => {
   deepStrictEqual(resolveKVConfig({ root: '/app' }), {
+    type: 'sqlite',
     url: null,
     path: resolve('/app', '.lavoratore/kv'),
     blobs: null,
@@ -39,6 +40,7 @@ test('The Postgres KV store is cached by default, and can use S3 for large value
   deepStrictEqual(
     resolveKVConfig({ root: '/app', options: { store: 'postgres://localhost/db', blobs: 's3://bucket/kv', blobThreshold: 4096 } }),
     {
+      type: 'postgres',
       url: 'postgres://localhost/db',
       path: null,
       blobs: 's3://bucket/kv',
@@ -52,10 +54,24 @@ test('The Postgres KV store is cached by default, and can use S3 for large value
   deepStrictEqual(resolveKVConfig({ root: '/app', options: { cache: { ttl: 300 } } }).cache, { ttl: 300, maxBytes: 67108864 })
 
   throws(() => resolveKVConfig({ root: '/app', options: { store: 'mysql://localhost/db' } }), {
-    message: 'Unsupported KV store URL "mysql://…": only Postgres URLs are supported.'
+    message: 'Unsupported KV store URL "mysql://…": only Postgres and Valkey (redis:// or rediss://) URLs are supported.'
   })
-  throws(() => resolveKVConfig({ root: '/app', options: { blobs: 's3://bucket/kv' } }), { message: 'The KV blob store requires a Postgres store.' })
+  throws(() => resolveKVConfig({ root: '/app', options: { blobs: 's3://bucket/kv' } }), { message: 'The KV blob store requires a Postgres or Valkey store.' })
   throws(() => resolveKVConfig({ root: '/app', options: { store: 'postgres://localhost/db', blobs: 'https://bucket' } }), {
     message: 'Unsupported KV blob store URL "https://…": only S3 URLs are supported.'
   })
+})
+
+test('The Valkey KV store is cached by default, with a lower threshold for S3', () => {
+  deepStrictEqual(resolveKVConfig({ root: '/app', options: { store: 'redis://localhost:6379?keyPrefix=kv', blobs: 's3://bucket/kv' } }), {
+    type: 'valkey',
+    url: 'redis://localhost:6379?keyPrefix=kv',
+    path: null,
+    blobs: 's3://bucket/kv',
+    blobThreshold: 65536,
+    cache: { ttl: 60, maxBytes: 67108864 },
+    sweepInterval: 60000
+  })
+
+  deepStrictEqual(resolveKVConfig({ root: '/app', options: { store: 'rediss://localhost:6379' } }).type, 'valkey')
 })

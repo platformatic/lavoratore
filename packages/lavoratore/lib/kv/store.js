@@ -7,8 +7,9 @@
 // - put(ns, key, value, expiration, metadata), putMany(ns, entries), delete(ns, key).
 // - list(ns, prefix, after, limit, values): { keys: [{ name, expiration?, metadata?, value? }], more }, the keys after
 //   the cursor, in UTF-8 byte order.
-// - subscribe(listener): calls listener(ns, key) when a key is written or deleted by any thread of any instance, and
-//   listener(null) when notifications might have been lost. Returns a function to unsubscribe.
+// - subscribe(listener): calls listener(ns, key) when a key is written or deleted by any thread of any instance,
+//   listener(null, false) when notifications might be lost from now on, and listener(null) once they are delivered,
+//   which empties the caches and enables them. Returns a function to unsubscribe.
 // - sweep(): deletes the expired entries.
 // - close()
 

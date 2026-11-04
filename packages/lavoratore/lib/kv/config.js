@@ -21,17 +21,22 @@ export function resolveKVNamespaces ({ wrangler, options = {} }) {
   return namespaces
 }
 
-// Resolves the "kv" options: the store, either SQLite in a folder or a Postgres URL, the blob store and the cache.
-// The cache is enabled by default only with Postgres, since SQLite reads are local.
+const storeTypes = { 'postgres:': 'postgres', 'postgresql:': 'postgres', 'redis:': 'valkey', 'rediss:': 'valkey' }
+
+// Resolves the "kv" options: the store, either SQLite in a folder, a Postgres URL or a Valkey URL, the blob store and
+// the cache. The cache is enabled by default only with Postgres and Valkey, since SQLite reads are local.
 export function resolveKVConfig ({ root, options = {} }) {
   // Empty values, i.e. from missing environment variables, mean the option is not set
   const url = options.store || null
 
+  let type = 'sqlite'
+
   if (url !== null) {
     const { protocol } = new URL(url)
+    type = storeTypes[protocol]
 
-    if (protocol !== 'postgres:' && protocol !== 'postgresql:') {
-      throw new Error(`Unsupported KV store URL "${protocol}//…": only Postgres URLs are supported.`)
+    if (!type) {
+      throw new Error(`Unsupported KV store URL "${protocol}//…": only Postgres and Valkey (redis:// or rediss://) URLs are supported.`)
     }
   }
 
@@ -39,7 +44,7 @@ export function resolveKVConfig ({ root, options = {} }) {
 
   if (blobs) {
     if (url === null) {
-      throw new Error('The KV blob store requires a Postgres store.')
+      throw new Error('The KV blob store requires a Postgres or Valkey store.')
     }
 
     parseS3Url(blobs)
@@ -48,10 +53,12 @@ export function resolveKVConfig ({ root, options = {} }) {
   const cache = options.cache ?? url !== null
 
   return {
+    type,
     url,
     path: url === null ? resolve(root, options.path ?? defaultKVStoragePath) : null,
     blobs,
-    blobThreshold: options.blobThreshold ?? 1024 * 1024,
+    // Large values block Valkey, which runs the commands on one thread
+    blobThreshold: options.blobThreshold ?? (type === 'valkey' ? 64 * 1024 : 1024 * 1024),
     cache: cache === false ? null : { ttl: cache.ttl ?? 60, maxBytes: cache.maxBytes ?? 64 * 1024 * 1024 },
     sweepInterval: options.sweepInterval ?? 60000
   }
