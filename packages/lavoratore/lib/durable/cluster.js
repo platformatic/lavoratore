@@ -14,6 +14,10 @@ const kMemberHeader = 'x-lavoratore-member'
 const tokenValidity = 60000
 const keepAliveInterval = 5000
 
+// Cap'n Web encodes bytes in base64 and limits messages to 32 MiB of text by default, which is less than the values
+// of KV namespaces (25 MiB) once encoded
+const sessionOptions = { limits: { maxMessageSize: 64 * 1024 * 1024 } }
+
 // Errors are serialized across Cap'n Web sessions, so they only carry the message of their cause, whose properties
 // might not be serializable
 function connectionError (member, cause) {
@@ -329,7 +333,7 @@ export class ClusterNode {
       ws.close(1001, 'Closing')
     }
 
-    const gateway = newWebSocketRpcSession(ws)
+    const gateway = newWebSocketRpcSession(ws, undefined, sessionOptions)
     gateway.onRpcBroken(markBroken)
 
     session.ready = new Promise((resolve, reject) => {
@@ -375,7 +379,7 @@ export class ClusterNode {
     this.#accepted.add(session)
 
     ws.on('close', () => this.#accepted.delete(session))
-    newWebSocketRpcSession(ws, new MemberGateway(this, session))
+    newWebSocketRpcSession(ws, new MemberGateway(this, session), sessionOptions)
   }
 
   #sign (timestamp, memberId = this.memberId) {

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "services": { "OTHER": "other" },
+    "kvNamespaces": {
+      "SHARDED": { "shards": 4 }
+    },
+    "durableObjects": {
+      "storage": { "path": "{PLT_TESTS_DO_STORAGE}" },
+      "placement": { "leaseTtl": 2000 },
+      "idleTimeout": 500
+    }
+  }
+}

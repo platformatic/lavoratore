@@ -3330,6 +3330,38 @@
             "type": "string"
           }
         },
+        "kvNamespaces": {
+          "description": "KV namespace bindings, mapping the binding name to the ID of the namespace, or to an object with the ID, the number of shards and the ID of the application hosting it. Merged with the \"kv_namespaces\" property of the Wrangler configuration file. Namespaces are stored in Durable Objects, configured by the \"durableObjects\" options.",
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "description": "The ID of the namespace. Defaults to the \"id\" in the Wrangler configuration file, or to the binding name.",
+                    "type": "string"
+                  },
+                  "shards": {
+                    "description": "The number of Durable Objects storing the namespace. Keys are spread across them by their hash. It cannot be changed once the namespace has data.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 256,
+                    "default": 1
+                  },
+                  "application": {
+                    "description": "The ID of the application which hosts the namespace. Defaults to the current application.",
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
         "durableObjects": {
           "description": "Durable Objects bindings, hosted classes and storage.",
           "type": "object",

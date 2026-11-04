@@ -18,6 +18,7 @@ import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
 import { toRequest, writeResponse } from './http.js'
+import { kvInternalClass, resolveKVNamespaces } from './kv/config.js'
 import { WorkerRunner } from './runner.js'
 import { version } from './schema.js'
 import { UpgradeHandler, writeRawError, writeRawResponse } from './websocket.js'
@@ -138,15 +139,24 @@ export class LavoratoreCapability extends BaseCapability {
 
     const loaders = new Set([...(wrangler.worker_loaders ?? []).map(({ binding }) => binding), ...(options.workerLoaders ?? [])])
 
+    const kvNamespaces = resolveKVNamespaces({ application: this.applicationId, wrangler, options: options.kvNamespaces })
+    const internal = []
+
+    // KV namespaces are stored in Durable Objects of an internal class, registered by the applications hosting them
+    if (Object.values(kvNamespaces).some(({ application }) => application === this.applicationId)) {
+      internal.push(kvInternalClass)
+    }
+
     let durableObjects = null
 
-    if (wrangler.durable_objects || wrangler.migrations || options.durableObjects) {
+    if (wrangler.durable_objects || wrangler.migrations || options.durableObjects || Object.keys(kvNamespaces).length > 0) {
       durableObjects = resolveDurableObjectsConfig({
         application: this.applicationId,
         applications: this.#applications(),
         root: this.root,
         wrangler,
-        options: options.durableObjects
+        options: options.durableObjects,
+        internal
       })
     }
 
@@ -165,6 +175,7 @@ export class LavoratoreCapability extends BaseCapability {
       loaders,
       dynamicWorkerIdleTimeout: options.dynamicWorkerIdleTimeout,
       durableObjects,
+      kvNamespaces,
       prometheus: getPrometheus({ throwOnMissing: false }),
       logger: this.logger
     })

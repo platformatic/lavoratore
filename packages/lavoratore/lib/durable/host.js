@@ -167,8 +167,8 @@ export class DurableObjectHost {
   }
 
   async start () {
-    for (const { className } of this.#config.classes.values()) {
-      if (typeof this.#module[className] !== 'function') {
+    for (const { className, internal } of this.#config.classes.values()) {
+      if (!internal && typeof this.#module[className] !== 'function') {
         throw new Error(`The Durable Object class "${className}" is not exported by the Worker.`)
       }
     }
@@ -426,11 +426,11 @@ export class DurableObjectHost {
       record,
       objectKey: key,
       id: new DurableObjectId(id, name),
-      Class: this.#module[record.className],
+      Class: record.Class ?? this.#module[record.className],
       env: this.#env,
       exports: this.#exports,
       idleTimeout: this.#config.idleTimeout,
-      limits: this.#config.limits,
+      limits: record.limits ?? this.#config.limits,
       metrics: this.#metrics,
       logger: this.#logger,
       onIdle: instance => this.#evict(instance, instance.draining ? 'rebalance' : 'idle'),

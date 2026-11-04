@@ -188,6 +188,39 @@ export const durableObjects = {
   additionalProperties: false
 }
 
+export const kvNamespaces = {
+  description:
+    'KV namespace bindings, mapping the binding name to the ID of the namespace, or to an object with the ID, the number of shards and the ID of the application hosting it. Merged with the "kv_namespaces" property of the Wrangler configuration file. Namespaces are stored in Durable Objects, configured by the "durableObjects" options.',
+  type: 'object',
+  additionalProperties: {
+    anyOf: [
+      { type: 'string' },
+      {
+        type: 'object',
+        properties: {
+          id: {
+            description: 'The ID of the namespace. Defaults to the "id" in the Wrangler configuration file, or to the binding name.',
+            type: 'string'
+          },
+          shards: {
+            description:
+              'The number of Durable Objects storing the namespace. Keys are spread across them by their hash. It cannot be changed once the namespace has data.',
+            type: 'integer',
+            minimum: 1,
+            maximum: 256,
+            default: 1
+          },
+          application: {
+            description: 'The ID of the application which hosts the namespace. Defaults to the current application.',
+            type: 'string'
+          }
+        },
+        additionalProperties: false
+      }
+    ]
+  }
+}
+
 export const lavoratore = {
   type: 'object',
   properties: {
@@ -248,6 +281,7 @@ export const lavoratore = {
       type: 'array',
       items: { type: 'string' }
     },
+    kvNamespaces,
     durableObjects
   },
   default: {},
@@ -257,7 +291,7 @@ export const lavoratore = {
 const server = structuredClone(utilsSchemaComponents.server)
 delete server.properties.http2
 
-export const schemaComponents = { lavoratore, durableObjects }
+export const schemaComponents = { lavoratore, durableObjects, kvNamespaces }
 
 export const schema = {
   $id: `https://schemas.platformatic.dev/@platformatic/lavoratore/${version}.json`,

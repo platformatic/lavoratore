@@ -1,0 +1,8 @@
+{
+  "name": "worker",
+  "main": "src/index.js",
+  "kv_namespaces": [
+    { "binding": "KV", "id": "0f2ac74b498b48028cb68387c421e279" },
+    { "binding": "SHARDED", "id": "sharded" }
+  ]
+}

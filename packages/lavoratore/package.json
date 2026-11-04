@@ -16,6 +16,11 @@
       "import": "./lib/shims/workers.js",
       "default": "./lib/shims/workers.js"
     },
+    "./kv": {
+      "types": "./lib/kv/index.d.ts",
+      "import": "./lib/kv/index.js",
+      "default": "./lib/kv/index.js"
+    },
     "./*": "./*"
   },
   "scripts": {

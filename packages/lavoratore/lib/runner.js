@@ -6,6 +6,7 @@ import { DurableObjectNamespace } from './durable/namespace.js'
 import { DurableObjectRouter } from './durable/router.js'
 import { createExports, instantiateEntrypoint, isEntrypointClass } from './entrypoints.js'
 import { registerWorkersModule } from './hooks.js'
+import { KVNamespace } from './kv/namespace.js'
 import { WorkerLoader } from './loader.js'
 import { RpcManager } from './rpc.js'
 import { installWebSocketGlobals, setWebSocketHooks } from './shims/websocket.js'
@@ -13,7 +14,7 @@ import { createExecutionContext, drainWaitUntil, env } from './shims/workers.js'
 import { wrapFetchForWebSockets } from './websocket.js'
 
 // Bindings which are not supported
-const unsupportedBindings = ['kv_namespaces', 'd1_databases', 'r2_buckets', 'queues']
+const unsupportedBindings = ['d1_databases', 'r2_buckets', 'queues']
 
 export class WorkerRunner {
   #entrypoint
@@ -28,11 +29,12 @@ export class WorkerRunner {
   #rpc
   #loader
   #durableObjects
+  #kvNamespaces
   #metrics
   #router
   #host
 
-  constructor ({ entrypoint, wrangler, vars, services, loaders, dynamicWorkerIdleTimeout, durableObjects, prometheus, logger }) {
+  constructor ({ entrypoint, wrangler, vars, services, loaders, dynamicWorkerIdleTimeout, durableObjects, kvNamespaces = {}, prometheus, logger }) {
     this.#entrypoint = entrypoint
     this.#wrangler = wrangler
     this.#vars = vars
@@ -42,6 +44,7 @@ export class WorkerRunner {
     this.#rpc = new RpcManager(logger)
     this.#loader = new WorkerLoader({ logger, idleTimeout: dynamicWorkerIdleTimeout })
     this.#durableObjects = durableObjects
+    this.#kvNamespaces = kvNamespaces
     this.#metrics = createMetrics(prometheus)
   }
 
@@ -87,6 +90,16 @@ export class WorkerRunner {
           application,
           className,
           key: durableObjects.getApplicationKey(application)
+        })
+      }
+
+      for (const [binding, { id, shards, application }] of Object.entries(this.#kvNamespaces)) {
+        env[binding] = new KVNamespace({
+          router: this.#router,
+          application,
+          key: durableObjects.getApplicationKey(application),
+          id,
+          shards
         })
       }
     }
