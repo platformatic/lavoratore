@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { resolveDurableObjectsConfig, resolveMigrations } from '../lib/durable/config.js'
+import { defaultMemberHost, resolveDurableObjectsConfig, resolveMigrations } from '../lib/durable/config.js'
 import { applyMigrations } from '../lib/durable/host.js'
 import { createApplicationKey, defaultSecret, idFromName, isValidId, newUniqueId } from '../lib/durable/ids.js'
 import { LocalRegistry } from '../lib/durable/registry.js'
@@ -148,6 +148,29 @@ test('the coordinator placement uses lavoratore-caposquadra when the Watt instan
 
   // An application set explicitly must exist
   throws(() => placement(['app'], 'squad'), /has no such application/)
+})
+
+test('members are reached at the first external IPv4 address by default', () => {
+  const lo = { family: 'IPv4', internal: true, address: '127.0.0.1' }
+  const v6 = { family: 'IPv6', internal: false, address: 'fd00::5' }
+  const pod = { family: 'IPv4', internal: false, address: '10.42.0.7' }
+
+  strictEqual(defaultMemberHost({ lo: [lo], eth0: [v6, pod] }, 'objects-0'), '10.42.0.7')
+
+  // Without an external IPv4 address, the hostname, i.e. the DNS name of a StatefulSet pod
+  strictEqual(defaultMemberHost({ lo: [lo], eth0: [v6] }, 'objects-0'), 'objects-0')
+  strictEqual(defaultMemberHost({}, 'objects-0'), 'objects-0')
+
+  // placement.address wins, and HTTP URLs are converted
+  const address = (placement) => resolveDurableObjectsConfig({
+    application: 'app',
+    root: '/root',
+    wrangler: {},
+    options: { placement: { type: 'coordinator', redis: 'redis://localhost', ...placement } }
+  }).placement.address
+
+  strictEqual(address({ address: 'http://objects-0.objects:3043' }), 'ws://objects-0.objects:3043')
+  strictEqual(address({ listen: { port: 4000 } }), `ws://${defaultMemberHost()}:4000`)
 })
 
 test('leases are exclusive and fenced', async t => {

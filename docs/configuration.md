@@ -42,7 +42,7 @@ Supported object properties:
   - **`placement.redis`**: The URL of the Valkey (or Redis) server. Required by the `coordinator` placement.
   - **`placement.keyPrefix`**: The prefix of the Valkey keys. The application ID is appended to it. Default: `lavoratore`.
   - **`placement.memberId`**: The stable identity of this Watt instance. With local storage it must not change across restarts, i.e. the name of a StatefulSet pod. Default: the hostname.
-  - **`placement.address`**: The URL other Watt instances use to reach this one, i.e. `ws://objects-0.objects:3043`. HTTP URLs are accepted. Default: the hostname and `placement.listen.port`.
+  - **`placement.address`**: The URL other Watt instances use to reach this one, i.e. `ws://objects-0.objects:3043`. HTTP URLs are accepted. Default: the first external IPv4 address of the host, the pod IP in Kubernetes, and `placement.listen.port`; the hostname when there is no such address. Set it on hosts with several network interfaces or on IPv6-only clusters.
   - **`placement.listen`**: The `host` and `port` of the internal listener for the traffic between Watt instances, which every worker of the application binds. It must not be exposed publicly. Default: `{ "host": "0.0.0.0", "port": 3043 }`.
   - **`placement.strategy`**: How the Watt instance hosting a new object is chosen: `least-loaded`, `round-robin` or `random`. Default: `least-loaded`.
   - **`placement.caposquadra`**: The ID of the application running `@platformatic/lavoratore-caposquadra` (see [lavoratore-caposquadra](durable-objects.md#lavoratore-caposquadra)). When set, the application must exist. Default: `lavoratore-caposquadra`, used when the Watt instance has it.
