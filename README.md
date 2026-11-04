@@ -36,15 +36,24 @@ The multi-instance tests run when `PLT_TESTS_VALKEY_URL` points to a Valkey serv
 
 ## Release
 
-The packages are published on npm as restricted packages of the `@platformatic` organization, by the
-[Publish](.github/workflows/publish.yml) workflow. Run it from the Actions tab with the version bump to apply
-(`patch`, `minor` or `major`): it runs the CI, bumps every package to the same version, regenerates the schemas
-and the types, commits and tags `v<version>` on `main`, and publishes with `pnpm -r publish`.
+The packages are published on npm as restricted packages of the `@platformatic` organization, all with the same
+version, by the [Publish release](.github/workflows/publish.yml) workflow. Run it from the Actions tab on `main`,
+with the version to release (a version number, or `patch`, `minor` or `major`) and whether it is a prerelease. It:
 
-The workflow authenticates to npm with [trusted publishing](https://docs.npmjs.com/trusted-publishers), so each
-package must have this repository and the `publish.yml` workflow configured as its trusted publisher on npm. The
-first version of a package has to be published by hand, since trusted publishers can only be configured on an
-existing package: `pnpm -r publish --access restricted` from a checkout of the tag.
+1. Checks that the `CI` workflow passed on the commit being released.
+2. Runs [`scripts/bump-version.js`](scripts/bump-version.js), which bumps the root `package.json` and every package to
+   the new version, updates the `$schema` URLs in the READMEs and the docs, regenerates the schemas and the types, and
+   commits `chore: Bumped vX.Y.Z.`. The commit is pushed to the branch.
+3. Stages the packages on npm with `pnpm -r stage publish`, with the `latest` tag, or `next` for prereleases. Staged
+   versions go live once a maintainer approves them on npm. `workspace:*` dependencies are published as the exact
+   version, so `@platformatic/lavoratore-caposquadra` always depends on the `@platformatic/lavoratore` it was released
+   with.
+4. Drafts the release notes with [`@matteo.collina/release-notes`](https://www.npmjs.com/package/@matteo.collina/release-notes),
+   which creates the `vX.Y.Z` tag, and publishes the GitHub release.
+
+The workflow runs in the `main` environment and authenticates to npm with
+[trusted publishing](https://docs.npmjs.com/trusted-publishers), so each package must have this repository and the
+`publish.yml` workflow configured as its trusted publisher on npm.
 
 ## License
 
