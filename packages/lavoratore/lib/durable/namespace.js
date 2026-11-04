@@ -1,4 +1,5 @@
 import { idFromName, isValidId, newUniqueId } from './ids.js'
+import { fromRpcResult } from './websocket.js'
 
 export class DurableObjectId {
   #id
@@ -94,8 +95,9 @@ function createStub (router, application, className, id) {
           return undefined
         }
 
+        // A WebSocket returned by the object is connected to a local one, see fromRpcResult
         if (property === 'fetch') {
-          return (input, init) => call('fetch', [new Request(input, init)])
+          return async (input, init) => fromRpcResult(await router.invoke(application, className, hex, id.name, 'fetch', [new Request(input, init)]))
         }
 
         return (...args) => call(property, args)

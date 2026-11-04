@@ -17,6 +17,7 @@ import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
 import { ValkeyRegistry } from './valkey.js'
+import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
 
@@ -256,7 +257,9 @@ export class DurableObjectHost {
     try {
       const result = await instance.call(method, args)
       this.#metrics.called(namespace, 'success', start)
-      return result
+
+      // A 101 Response with a webSocket cannot cross Cap'n Web sessions
+      return method === 'fetch' ? toRpcResult(result) : result
     } catch (err) {
       this.#metrics.called(namespace, 'error', start)
       throw err
@@ -320,6 +323,9 @@ export class DurableObjectHost {
     const idle = [...instances.map(instance => instance.idle()), this.#cluster?.idle()]
     await Promise.race([Promise.all(idle), timeout])
     await Promise.all(instances.map(instance => this.#evict(instance, 'shutdown')))
+
+    // The WebSockets of the instances were closed with 1012: let the callers receive the close
+    await Promise.race([flushWebSocketCloses(), sleep(1000, null, { ref: false })])
 
     // The last writes are replicated, and the leases released, before the registry is closed
     await Promise.race([Promise.allSettled(this.#releasing), sleep(this.#config.leaseTtl, null, { ref: false })])

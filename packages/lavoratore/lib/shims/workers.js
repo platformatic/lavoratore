@@ -1,8 +1,9 @@
 // Minimal implementation of the "cloudflare:workers" module, provided to Workers running inside a Watt thread.
 
 import { RpcTarget } from 'capnweb'
+import { WebSocketPair } from './websocket.js'
 
-export { RpcTarget }
+export { RpcTarget, WebSocketPair }
 
 const pending = new Set()
 

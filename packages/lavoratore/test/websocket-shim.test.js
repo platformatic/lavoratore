@@ -1,0 +1,96 @@
+import { deepStrictEqual, ok, strictEqual, throws } from 'node:assert'
+import { once } from 'node:events'
+import { test } from 'node:test'
+import { createWebSocketResponse, getWebSocket, installWebSocketGlobals, setWebSocketHooks, WebSocket, WebSocketPair } from '../lib/shims/websocket.js'
+
+test('WebSocketPair ends deliver messages after accept()', async () => {
+  const pair = new WebSocketPair()
+  const [client, server] = pair
+
+  strictEqual(pair[0], client)
+  strictEqual(pair[1], server)
+  deepStrictEqual(Object.values(pair), [client, server])
+  ok(client instanceof WebSocket)
+  strictEqual(server.readyState, WebSocket.OPEN)
+  throws(() => new WebSocket(), TypeError)
+
+  // Sending requires accept(), and events received before it are buffered
+  throws(() => client.send('x'), { message: 'You must call accept() on this WebSocket before sending messages.' })
+  client.accept()
+  client.send('early')
+  client.send(new Uint8Array([1, 2]))
+
+  const received = []
+  server.onmessage = ({ data }) => received.push(data)
+  await new Promise(resolve => setImmediate(resolve))
+  deepStrictEqual(received, [])
+
+  server.accept()
+  await new Promise(resolve => setImmediate(resolve))
+  strictEqual(received[0], 'early')
+  ok(received[1] instanceof ArrayBuffer)
+  deepStrictEqual(Array.from(new Uint8Array(received[1])), [1, 2])
+  throws(() => server.accept(), TypeError)
+  throws(() => server.send({}), TypeError)
+})
+
+test('WebSocket close codes are validated and closes are answered', async t => {
+  const [client, server] = new WebSocketPair()
+  client.accept()
+  server.accept()
+
+  for (const code of [999, 1004, 1005, 1006, 1015, 5000, 1000.5]) {
+    throws(() => server.close(code), { name: 'TypeError', message: `Invalid WebSocket close code: ${code}.` })
+  }
+
+  throws(() => server.close(1000, 'x'.repeat(124)), TypeError)
+
+  // Errors thrown by listeners do not become uncaught exceptions
+  client.addEventListener('close', () => {
+    throw new Error('ignored')
+  })
+
+  const reported = Promise.withResolvers()
+  setWebSocketHooks({ reportError: reported.resolve })
+  t.after(() => setWebSocketHooks({ reportError: null }))
+
+  const clientClosed = once(client, 'close')
+  const serverClosed = once(server, 'close')
+  server.close(4000, 'bye')
+  throws(() => server.send('x'), { message: "Can't call WebSocket send() after close()." })
+
+  const [clientEvent] = await clientClosed
+  const [serverEvent] = await serverClosed
+  deepStrictEqual([clientEvent.code, clientEvent.reason, clientEvent.wasClean], [4000, 'bye', true])
+  deepStrictEqual([serverEvent.code, serverEvent.reason], [4000, 'bye'])
+  strictEqual(client.readyState, WebSocket.CLOSED)
+  strictEqual(server.readyState, WebSocket.CLOSED)
+  strictEqual((await reported.promise).message, 'ignored')
+
+  // Closing again is a no-op
+  server.close()
+})
+
+test('Responses carry WebSockets only with status 101', () => {
+  installWebSocketGlobals()
+
+  const [client] = new WebSocketPair()
+  const response = new Response(null, { status: 101, webSocket: client, headers: { 'x-a': 'b' } })
+
+  strictEqual(response.status, 101)
+  strictEqual(response.ok, false)
+  strictEqual(response.webSocket, client)
+  strictEqual(getWebSocket(response), client)
+  strictEqual(response.headers.get('x-a'), 'b')
+  strictEqual(Object.getPrototypeOf(response), Response.prototype)
+  strictEqual(new Response('x').webSocket, null)
+  strictEqual(Response.json({}).webSocket, null)
+
+  throws(() => new Response(null, { status: 101 }), RangeError)
+  throws(() => new Response(null, { status: 200, webSocket: client }), RangeError)
+  throws(() => new Response('body', { status: 101, webSocket: client }), TypeError)
+  throws(() => createWebSocketResponse({}, { status: 101 }), TypeError)
+
+  class Custom extends Response {}
+  ok(new Custom('x') instanceof Custom)
+})

@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { createServer, connect } from 'node:net'
 import { test } from 'node:test'
 import { call, createCluster, getJSON, valkeyUrl, waitFor } from './cluster.js'
+import { connectWebSocket } from './helper.js'
 
 // Members listen on the same port from all their threads, which requires SO_REUSEPORT
 const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : process.platform !== 'linux' ? 'Linux only' : false
@@ -191,4 +192,42 @@ test('Durable Objects stop before their lease expires when Valkey is unreachable
 
   ok(result, 'The object did not recover')
   deepStrictEqual({ value: result.value, member: result.member }, { value: 3, member: a.memberId })
+})
+
+test('Durable Object WebSockets are forwarded between members', { skip }, async t => {
+  const cluster = await createCluster(t)
+  const [a, b, c] = await Promise.all([cluster.start(), cluster.start(), cluster.start()])
+
+  // Find two objects owned by b
+  const names = []
+
+  for (let i = 0; i < 40 && names.length < 2; i++) {
+    if ((await getJSON(a, `/counter/socket-${i}/increment`)).member === b.memberId) {
+      names.push(`socket-${i}`)
+    }
+  }
+
+  ok(names.length === 2, 'The objects were not spread across the members')
+  const [dropped, lost] = names
+
+  // A socket received by c is served by the object on b
+  const viaC = await connectWebSocket(t, `${c.url}/socket/${dropped}`)
+  deepStrictEqual(await viaC.json('hello'), { data: 'hello', member: b.memberId, activation: (await getJSON(a, `/counter/${dropped}/read`)).activation })
+
+  // When the member which received the socket dies, the object sees an abnormal close
+  await c.kill()
+
+  const closes = await waitFor(async () => {
+    const { closes } = await getJSON(a, `/counter/${dropped}/closes`)
+    return closes.length > 0 ? closes : null
+  })
+
+  deepStrictEqual(closes, [{ code: 1006, wasClean: false }])
+
+  // When the member owning the object dies, the client sees an abnormal close
+  const viaA = await connectWebSocket(t, `${a.url}/socket/${lost}`)
+  strictEqual((await viaA.json('x')).member, b.memberId)
+
+  await b.kill()
+  strictEqual((await viaA.closed).code, 1006)
 })

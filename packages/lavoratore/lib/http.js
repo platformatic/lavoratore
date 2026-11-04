@@ -3,8 +3,9 @@ import { pipeline } from 'node:stream/promises'
 
 const bodylessMethods = new Set(['GET', 'HEAD'])
 
-// Converts a Node.js IncomingMessage (or a light-my-request one) to a Fetch API Request
-export function toRequest (req, res) {
+// Converts a Node.js IncomingMessage (or a light-my-request one) to a Fetch API Request. res can also be the socket of an
+// upgrade request, which has no body.
+export function toRequest (req, res, withBody = true) {
   const protocol = req.socket?.encrypted ? 'https' : 'http'
   const url = new URL(req.url, `${protocol}://${req.headers.host ?? 'localhost'}`)
   const headers = new Headers()
@@ -34,7 +35,7 @@ export function toRequest (req, res) {
 
   const init = { method: req.method, headers, signal: controller.signal }
 
-  if (!bodylessMethods.has(req.method)) {
+  if (withBody && !bodylessMethods.has(req.method)) {
     init.body = Readable.toWeb(req)
     init.duplex = 'half'
   }

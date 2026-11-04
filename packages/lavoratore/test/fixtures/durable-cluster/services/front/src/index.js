@@ -4,10 +4,16 @@ export default {
     const url = new URL(request.url)
     const [, kind, name, action] = url.pathname.split('/')
 
+    if (kind === 'socket') {
+      return env.COUNTER.getByName(name).fetch(request)
+    }
+
     try {
       switch (`${kind}/${action}`) {
         case 'counter/increment':
           return Response.json(await env.COUNTER.getByName(name).increment())
+        case 'counter/closes':
+          return Response.json(await env.COUNTER.getByName(name).closes())
         case 'counter/read':
           return Response.json(await env.COUNTER.getByName(name).read())
         case 'counter/stall-before':

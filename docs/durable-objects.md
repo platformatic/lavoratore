@@ -1,6 +1,6 @@
 # Durable Objects
 
-Lavoratore implements the [Durable Objects](https://developers.cloudflare.com/durable-objects/) API of Cloudflare Workers: namespaces, IDs and stubs, `fetch` and RPC calls, the SQLite storage API, alarms, `blockConcurrencyWhile` and migrations.
+Lavoratore implements the [Durable Objects](https://developers.cloudflare.com/durable-objects/) API of Cloudflare Workers: namespaces, IDs and stubs, `fetch` and RPC calls, the SQLite storage API, alarms, `blockConcurrencyWhile`, migrations and WebSockets.
 
 Each object is a single instance running on one worker thread of the application, with private, transactional storage in its own SQLite database. All calls for the same ID reach the same instance, from every thread and every application of the Watt runtime.
 
@@ -237,6 +237,39 @@ All the `replication` options are optional.
 - When `blockConcurrencyWhile()` throws, a write fails or `ctx.abort()` is called, the instance is reset: pending writes are discarded and the next call activates a new instance.
 - When the application stops, calls in flight are allowed to complete for up to `placement.leaseTtl` milliseconds.
 
+## WebSockets
+
+The `fetch` handler of an object can accept a WebSocket, as a [Worker](overview.md#websockets) does, and the Worker returns the response of the stub:
+
+```js
+import { DurableObject } from 'cloudflare:workers'
+
+export class Room extends DurableObject {
+  fetch (request) {
+    const [client, server] = Object.values(new WebSocketPair())
+
+    server.accept()
+    server.addEventListener('message', ({ data }) => server.send(`echo: ${data}`))
+
+    return new Response(null, { status: 101, webSocket: client })
+  }
+}
+
+export default {
+  fetch (request, env) {
+    return env.ROOMS.getByName('lobby').fetch(request)
+  }
+}
+```
+
+- The network connection stays on the thread, and the Watt instance, which received the upgrade. Messages, closes and errors travel over the [Cap'n Web](https://github.com/cloudflare/capnweb) sessions which carry the calls to the object, through every thread and member forwarding them.
+- `stub.fetch()` returns a 101 response whose `webSocket` is connected to the object. The Worker can return it, or accept it and use it as a client.
+- An object with open WebSockets is not evicted when idle.
+- When an object is reset or evicted, because the application stops, its owner changes, its lease is lost, `ctx.abort()` is called or it fails, its WebSockets are closed with code 1012, as on Cloudflare.
+- When the thread or the member at the other side goes away, both ends receive a `close` event with code 1006 and `wasClean` set to `false`.
+- Listeners run inside the object, so the messages they send wait for the output gate, like results: they are sent once the writes made before them are committed, and replicated when the objects are replicated. Unlike on Cloudflare, the events of the WebSocket are not held by the input gate.
+- Between members, Cap'n Web encodes binary messages in base64 and limits each message to 32 MiB of text, so binary messages larger than about 24 MiB cannot cross members.
+
 ## Alarms
 
 `ctx.storage.setAlarm()` schedules a call to the `alarm({ retryCount, isRetry })` handler of the object, even if the object is not active at that time. Alarms are indexed in the registry and delivered by the worker of the application with the lowest index, or by [lavoratore-caposquadra](#lavoratore-caposquadra) with the `coordinator` placement.
@@ -306,7 +339,7 @@ The following metrics are added to the application metrics:
 
 - Without a replica, the data of an object is stored only on the volume of its member. Losing the volume loses the data.
 - The `coordinator` placement requires Linux.
-- WebSockets and the WebSocket Hibernation API are not supported.
+- The WebSocket Hibernation API (`ctx.acceptWebSocket()` and the related methods) is not supported.
 - Point in time recovery (`getBookmarkForTime()` and related methods) is not supported.
 - `jurisdiction()` and `locationHint` are accepted and ignored.
 - Stubs support method calls, and calling methods on returned stubs (`stub.getCounter().increment()`), but not reading properties.

@@ -20,6 +20,49 @@ export declare class WorkerEntrypoint<Env = Record<string, unknown>> extends Rpc
   env: Env
 }
 
+export interface WebSocketErrorEvent extends Event {
+  readonly message: string
+  readonly error: unknown
+}
+
+export interface WebSocketEventMap {
+  open: Event
+  message: MessageEvent<string | ArrayBuffer>
+  close: CloseEvent
+  error: WebSocketErrorEvent
+}
+
+// A server-side WebSocket, an end of a WebSocketPair
+export interface WebSocket extends EventTarget {
+  readonly readyState: number
+  readonly url: string | null
+  readonly protocol: string
+  readonly extensions: string
+  onopen: ((event: Event) => void) | null
+  onmessage: ((event: MessageEvent<string | ArrayBuffer>) => void) | null
+  onclose: ((event: CloseEvent) => void) | null
+  onerror: ((event: WebSocketErrorEvent) => void) | null
+  accept (): void
+  send (message: string | ArrayBuffer | ArrayBufferView): void
+  close (code?: number, reason?: string): void
+  addEventListener<K extends keyof WebSocketEventMap> (type: K, listener: (event: WebSocketEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void
+  addEventListener (type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions): void
+}
+
+// Also available as a global in the Worker thread
+export declare class WebSocketPair {
+  constructor ()
+  readonly 0: WebSocket
+  readonly 1: WebSocket
+  [Symbol.iterator] (): IterableIterator<WebSocket>
+}
+
+// The ResponseInit accepted by the Response constructor of the Worker thread
+export interface WebSocketResponseInit extends ResponseInit {
+  status: 101
+  webSocket: WebSocket
+}
+
 export interface DurableObjectId {
   readonly name?: string
   toString (): string

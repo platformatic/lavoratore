@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "main": "src/index.js",
+    "services": { "OBJECTS": "objects" },
+    "durableObjects": {
+      "bindings": {
+        "ECHO": { "className": "Echo", "application": "objects" }
+      }
+    }
+  }
+}
