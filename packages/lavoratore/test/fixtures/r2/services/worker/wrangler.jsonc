@@ -1,0 +1,6 @@
+{
+  "name": "r2",
+  "main": "src/index.js",
+  // The bucket is mapped to the S3-compatible store of the tests in watt.json
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "assets" }]
+}
