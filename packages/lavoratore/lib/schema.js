@@ -188,6 +188,76 @@ export const durableObjects = {
   additionalProperties: false
 }
 
+export const queues = {
+  description: 'Queue producers and consumers. Merged with the "queues" property of the Wrangler configuration file.',
+  type: 'object',
+  properties: {
+    producers: {
+      description: 'Producer bindings, mapping the binding name to the name of the queue, or to an object with the name of the queue and its delivery delay.',
+      type: 'object',
+      additionalProperties: {
+        anyOf: [
+          { type: 'string' },
+          {
+            type: 'object',
+            properties: {
+              queue: { type: 'string' },
+              deliveryDelay: {
+                description: 'Seconds by which the delivery of the messages is delayed, unless they set delaySeconds.',
+                type: 'number',
+                minimum: 0,
+                maximum: 43200
+              }
+            },
+            required: ['queue'],
+            additionalProperties: false
+          }
+        ]
+      }
+    },
+    consumers: {
+      description: 'The queues consumed by the queue handler of the Worker. Each queue is stored by the application consuming it.',
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          queue: { type: 'string' },
+          maxBatchSize: { description: 'The maximum number of messages of a batch. Default: 10.', type: 'integer', minimum: 1, maximum: 100 },
+          maxBatchTimeout: {
+            description: 'The maximum number of seconds to wait for a batch to fill up. Default: 5.',
+            type: 'number',
+            minimum: 0,
+            maximum: 60
+          },
+          maxRetries: { description: 'The maximum number of retries of a message. Default: 3.', type: 'integer', minimum: 0, maximum: 100 },
+          retryDelay: { description: 'Seconds after which a message is retried, unless the retry sets delaySeconds. Default: 0.', type: 'number', minimum: 0, maximum: 43200 },
+          maxConcurrency: { description: 'The maximum number of batches delivered at the same time. Default: 250.', type: 'integer', minimum: 1, maximum: 250 },
+          deadLetterQueue: { description: 'The queue receiving the messages which exhausted their retries.', type: 'string' },
+          paused: {
+            description: 'Pauses the delivery of the messages, which the queue keeps accepting. Delivery resumes when the application starts without it.',
+            type: 'boolean'
+          }
+        },
+        required: ['queue'],
+        additionalProperties: false
+      }
+    },
+    applications: {
+      description: 'Maps the name of a queue to the ID of the application consuming it, which stores it. Queues not listed are stored by this application.',
+      type: 'object',
+      additionalProperties: { type: 'string' }
+    },
+    messageRetentionPeriod: {
+      description: 'Seconds after which the messages of the queues stored by this application are deleted, even if they were not delivered.',
+      type: 'integer',
+      minimum: 60,
+      maximum: 1209600,
+      default: 345600
+    }
+  },
+  additionalProperties: false
+}
+
 export const kvNamespaces = {
   description:
     'KV namespace bindings, mapping the binding name to the ID of the namespace, or to an object with the ID. Merged with the "kv_namespaces" property of the Wrangler configuration file. Bindings with the same ID use the same data, in every application using the same store.',
@@ -326,7 +396,8 @@ export const lavoratore = {
     },
     kvNamespaces,
     kv,
-    durableObjects
+    durableObjects,
+    queues
   },
   default: {},
   additionalProperties: false
@@ -335,7 +406,7 @@ export const lavoratore = {
 const server = structuredClone(utilsSchemaComponents.server)
 delete server.properties.http2
 
-export const schemaComponents = { lavoratore, durableObjects, kvNamespaces, kv }
+export const schemaComponents = { lavoratore, durableObjects, kvNamespaces, kv, queues }
 
 export const schema = {
   $id: `https://schemas.platformatic.dev/@platformatic/lavoratore/${version}.json`,

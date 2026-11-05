@@ -40,7 +40,7 @@ export declare class Generator extends BaseGenerator {}
 
 export declare const packageJson: Record<string, unknown>
 export declare const schema: JSONSchemaType<PlatformaticLavoratoreConfig>
-export declare const schemaComponents: { lavoratore: JSONSchemaType<object>, durableObjects: JSONSchemaType<object>, kvNamespaces: JSONSchemaType<object>, kv: JSONSchemaType<object> }
+export declare const schemaComponents: { lavoratore: JSONSchemaType<object>, durableObjects: JSONSchemaType<object>, kvNamespaces: JSONSchemaType<object>, kv: JSONSchemaType<object>, queues: JSONSchemaType<object> }
 export declare const version: string
 
 export declare class LavoratoreCapability extends BaseCapability<

@@ -122,9 +122,11 @@ export class DurableObjectHost {
   #renewing
   #lastRenewal
   #hibernations
+  #internalClasses
 
-  constructor ({ config, module, env, exports, logger, metrics, router }) {
+  constructor ({ config, module, env, exports, logger, metrics, router, internalClasses = new Map() }) {
     this.#config = config
+    this.#internalClasses = internalClasses
     this.#application = config.application
     this.#module = module
     this.#env = env
@@ -155,8 +157,8 @@ export class DurableObjectHost {
   }
 
   async start () {
-    for (const { className } of this.#config.classes.values()) {
-      if (typeof this.#module[className] !== 'function') {
+    for (const { className, internal } of this.#config.classes.values()) {
+      if (internal ? !this.#internalClasses.has(className) : typeof this.#module[className] !== 'function') {
         throw new Error(`The Durable Object class "${className}" is not exported by the Worker.`)
       }
     }
@@ -414,7 +416,7 @@ export class DurableObjectHost {
       record,
       objectKey: key,
       id: new DurableObjectId(id, name),
-      Class: this.#module[record.className],
+      Class: record.internal ? this.#internalClasses.get(record.className) : this.#module[record.className],
       env: this.#env,
       exports: this.#exports,
       idleTimeout: this.#config.idleTimeout,

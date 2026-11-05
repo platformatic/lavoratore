@@ -1311,5 +1311,68 @@ export interface PlatformaticLavoratoreConfig {
        */
       secret?: string;
     };
+    /**
+     * Queue producers and consumers. Merged with the "queues" property of the Wrangler configuration file.
+     */
+    queues?: {
+      /**
+       * Producer bindings, mapping the binding name to the name of the queue, or to an object with the name of the queue and its delivery delay.
+       */
+      producers?: {
+        [k: string]:
+          | string
+          | {
+              queue: string;
+              /**
+               * Seconds by which the delivery of the messages is delayed, unless they set delaySeconds.
+               */
+              deliveryDelay?: number;
+            };
+      };
+      /**
+       * The queues consumed by the queue handler of the Worker. Each queue is stored by the application consuming it.
+       */
+      consumers?: {
+        queue: string;
+        /**
+         * The maximum number of messages of a batch. Default: 10.
+         */
+        maxBatchSize?: number;
+        /**
+         * The maximum number of seconds to wait for a batch to fill up. Default: 5.
+         */
+        maxBatchTimeout?: number;
+        /**
+         * The maximum number of retries of a message. Default: 3.
+         */
+        maxRetries?: number;
+        /**
+         * Seconds after which a message is retried, unless the retry sets delaySeconds. Default: 0.
+         */
+        retryDelay?: number;
+        /**
+         * The maximum number of batches delivered at the same time. Default: 250.
+         */
+        maxConcurrency?: number;
+        /**
+         * The queue receiving the messages which exhausted their retries.
+         */
+        deadLetterQueue?: string;
+        /**
+         * Pauses the delivery of the messages, which the queue keeps accepting. Delivery resumes when the application starts without it.
+         */
+        paused?: boolean;
+      }[];
+      /**
+       * Maps the name of a queue to the ID of the application consuming it, which stores it. Queues not listed are stored by this application.
+       */
+      applications?: {
+        [k: string]: string;
+      };
+      /**
+       * Seconds after which the messages of the queues stored by this application are deleted, even if they were not delivered.
+       */
+      messageRetentionPeriod?: number;
+    };
   };
 }

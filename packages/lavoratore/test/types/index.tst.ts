@@ -17,8 +17,13 @@ import {
   DurableObject,
   type DurableObjectNamespace,
   type DurableObjectState,
+  type ExecutionContext,
+  type ExportedHandler,
   type KVNamespace,
   type KVNamespaceListResult,
+  type Message,
+  type MessageBatch,
+  type Queue,
   type R2Bucket,
   type R2MultipartUpload,
   type R2Object,
@@ -39,7 +44,7 @@ test('Lavoratore public types', () => {
   expect(create('/tmp', config)).type.toBe<Promise<LavoratoreCapability>>()
   expect(loadWranglerConfig('/tmp')).type.toBe<Promise<{ path: string | null, config: Record<string, unknown> }>>()
   expect(schema).type.toBe<JSONSchemaType<PlatformaticLavoratoreConfig>>()
-  expect(schemaComponents).type.toBe<{ lavoratore: JSONSchemaType<object>, durableObjects: JSONSchemaType<object>, kvNamespaces: JSONSchemaType<object>, kv: JSONSchemaType<object> }>()
+  expect(schemaComponents).type.toBe<{ lavoratore: JSONSchemaType<object>, durableObjects: JSONSchemaType<object>, kvNamespaces: JSONSchemaType<object>, kv: JSONSchemaType<object>, queues: JSONSchemaType<object> }>()
   expect(packageJson).type.toBe<Record<string, unknown>>()
   expect(version).type.toBe<string>()
   expect(new LavoratoreCapability('/tmp', config)).type.toBe<LavoratoreCapability>()
@@ -124,6 +129,43 @@ test('WebSocket Hibernation API types', () => {
   expect(ctx.setHibernatableWebSocketEventTimeout(1000)).type.toBe<void>()
   expect(ctx.acceptWebSocket).type.not.toBeCallableWith({} as WebSocket, 'tag')
   expect(new WebSocketRequestResponsePair('a', 'b').response).type.toBe<string>()
+})
+
+test('Queues types', () => {
+  const queue = {} as Queue<{ key: string }>
+
+  expect(queue.send({ key: 'a' })).type.toBe<Promise<void>>()
+  expect(queue.send({ key: 'a' }, { contentType: 'json', delaySeconds: 10 })).type.toBe<Promise<void>>()
+  expect(queue.sendBatch([{ body: { key: 'a' }, delaySeconds: 1 }], { delaySeconds: 2 })).type.toBe<Promise<void>>()
+  expect(queue.send).type.not.toBeCallableWith({ key: 'a' }, { contentType: 'xml' })
+
+  const handler = {
+    async queue (batch, env, ctx) {
+      expect(batch.queue).type.toBe<string>()
+      expect(ctx.waitUntil).type.toBe<(promise: Promise<unknown>) => void>()
+
+      for (const message of batch.messages) {
+        expect(message.body).type.toBe<{ key: string }>()
+        expect(message.timestamp).type.toBe<Date>()
+        expect(message.attempts).type.toBe<number>()
+        message.retry({ delaySeconds: 5 })
+        message.ack()
+      }
+
+      batch.ackAll()
+      batch.retryAll({ delaySeconds: 1 })
+    }
+  } satisfies ExportedHandler<Record<string, unknown>, { key: string }>
+
+  expect(handler.queue).type.toBeCallableWith({} as MessageBatch<{ key: string }>, {}, {} as ExecutionContext)
+
+  class Consumer extends WorkerEntrypoint {
+    queue (batch: MessageBatch): void {
+      expect(batch.messages).type.toBe<readonly Message[]>()
+    }
+  }
+
+  expect(Consumer).type.toBeConstructableWith({ props: {}, exports: {}, waitUntil () {}, passThroughOnException () {} }, {})
 })
 
 test('KV types', async () => {

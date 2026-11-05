@@ -10,6 +10,8 @@ R2 bindings are supported, backed by S3 or S3-compatible buckets, with ranges, c
 
 Workers KV namespaces are supported, stored in SQLite on a single Watt instance, or in Postgres or Valkey (optionally with large values in S3) across several, with a per-thread read cache invalidated on every write, by client side caching with Valkey. See [Workers KV](docs/kv.md).
 
+Queues are supported, with batching, retries, delays and dead letter queues, stored by Durable Objects so they inherit their placement, replication and failover. See [Queues](docs/queues.md).
+
 ## Install
 
 Lavoratore requires Node.js 24.15 or later.
@@ -20,7 +22,7 @@ npm install @platformatic/lavoratore
 
 ## Configuration
 
-See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md), [Workers KV](docs/kv.md), [R2](docs/r2.md) and the [configuration reference](docs/configuration.md).
+See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md), [Workers KV](docs/kv.md), [R2](docs/r2.md), [Queues](docs/queues.md) and the [configuration reference](docs/configuration.md).
 
 ## Development
 

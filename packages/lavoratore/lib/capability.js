@@ -20,6 +20,7 @@ import { resolveCaposquadra, resolveDurableObjectsConfig } from './durable/confi
 import { toRequest, writeResponse } from './http.js'
 import { resolveKVConfig, resolveKVNamespaces } from './kv/config.js'
 import { resolveR2Buckets } from './r2/config.js'
+import { hasQueues, kQueueClass, resolveQueuesConfig } from './queues/config.js'
 import { WorkerRunner } from './runner.js'
 import { version } from './schema.js'
 import { UpgradeHandler, writeRawError, writeRawResponse } from './websocket.js'
@@ -144,15 +145,23 @@ export class LavoratoreCapability extends BaseCapability {
     const kv = Object.keys(kvNamespaces).length > 0 ? resolveKVConfig({ root: this.root, options: options.kv }) : null
     const r2Buckets = resolveR2Buckets(wrangler.r2_buckets, options.r2Buckets)
 
+    // Queues are stored by internal Durable Objects
+    let queues = null
+
+    if (hasQueues(wrangler, options.queues)) {
+      queues = resolveQueuesConfig({ application: this.applicationId, wrangler, options: options.queues, logger: this.logger })
+    }
+
     let durableObjects = null
 
-    if (wrangler.durable_objects || wrangler.migrations || options.durableObjects) {
+    if (wrangler.durable_objects || wrangler.migrations || options.durableObjects || queues) {
       durableObjects = resolveDurableObjectsConfig({
         application: this.applicationId,
         applications: this.#applications(),
         root: this.root,
         wrangler,
-        options: options.durableObjects
+        options: options.durableObjects,
+        internalClasses: queues?.hosted.size > 0 ? [kQueueClass] : []
       })
     }
 
@@ -174,6 +183,7 @@ export class LavoratoreCapability extends BaseCapability {
       durableObjects,
       kvNamespaces,
       kv,
+      queues,
       prometheus: getPrometheus({ throwOnMissing: false }),
       logger: this.logger
     })
