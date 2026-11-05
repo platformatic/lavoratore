@@ -40,7 +40,7 @@ Create a `watt.json` in the root folder of your application with the following c
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/3.74.0.json",
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.3.0.json",
   "lavoratore": {
     "environment": "staging"
   }
