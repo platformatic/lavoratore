@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "main": "src/index.js",
+    "durableObjects": {
+      "bindings": { "ECHO": "Echo" },
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Echo"] }],
+      "storage": { "path": "{PLT_TESTS_DO_STORAGE}" },
+      "placement": { "leaseTtl": 2000 },
+      "idleTimeout": 300
+    }
+  }
+}

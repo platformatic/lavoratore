@@ -5,6 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { MessageChannel, threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
 import { isRetryable, kMisrouted } from './errors.js'
+import { relayResult } from './websocket.js'
 
 export const kDurableObjectMessage = 'plt:lavoratore:do'
 
@@ -77,7 +78,7 @@ export class DurableObjectRouter {
         const gateway = await this.#connect(application, id)
         const result = await fn(gateway)
         this.#metrics.routed('local')
-        return result
+        return relayResult(result)
       } catch (err) {
         if (!isRetryable(err) || (forwarded && err.code === kMisrouted) || Date.now() >= deadline) {
           this.#metrics.routed('unavailable')

@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { WebSocket, WebSocketServer } from 'ws'
 import { kMisrouted, notOwner, unavailable } from './errors.js'
+import { relayResult } from './websocket.js'
 
 const kMemberHeader = 'x-lavoratore-member'
 
@@ -272,7 +273,7 @@ export class ClusterNode {
     this.#inflight++
 
     try {
-      return await fn(gateway)
+      return relayResult(await fn(gateway))
     } catch (err) {
       if (err?.code === kMisrouted || err?.notStarted === true) {
         this.invalidate(objectKey)

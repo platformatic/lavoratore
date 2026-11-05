@@ -3,10 +3,21 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { defaultLimits } from './config.js'
 import { aborted, kOwnershipLost, overloaded } from './errors.js'
 import { noopMetrics } from './metrics.js'
+import { kClose, kOnClosed, setWebSocketHooks } from '../shims/websocket.js'
 import { ObjectStorage } from './storage.js'
 
 // The Durable Object instance running the current code, used by the output gate
 export const instanceStorage = new AsyncLocalStorage()
+
+// As on Cloudflare, the WebSockets of an object are closed with 1012 (service restart) when it is reset or evicted
+const resetCode = 1012
+const resetReason = 'Durable Object reset'
+
+// WebSockets accepted by an object belong to it, and the messages it sends wait for its output gate
+setWebSocketHooks({
+  accepted: ws => instanceStorage.getStore()?.trackWebSocket(ws),
+  outputGate: () => instanceStorage.getStore()?.outputGate() ?? null
+})
 
 const notSupported = feature => () => {
   throw new Error(`${feature} is not supported by Durable Objects in Lavoratore yet.`)
@@ -138,6 +149,7 @@ export class Instance {
   #idleTimer
   #failure
   #closed
+  #sockets
 
   // Set by the host
   ready = null
@@ -191,6 +203,7 @@ export class Instance {
     this.#idleTimer = null
     this.#failure = null
     this.#closed = null
+    this.#sockets = new Set()
   }
 
   get objectKey () {
@@ -215,6 +228,11 @@ export class Instance {
 
   get inflight () {
     return this.#inflight
+  }
+
+  // Open WebSockets accepted with ws.accept()
+  get webSockets () {
+    return this.#sockets.size
   }
 
   get databaseSize () {
@@ -492,6 +510,33 @@ export class Instance {
     this.#storage?.flush()
   }
 
+  // Used by WebSocket messages sent by the object: returns a promise when they must wait for replication
+  outputGate () {
+    this.flush()
+
+    if (this.#replicate !== null && this.#replicated < this.#commits) {
+      return this.#waitReplicated()
+    }
+
+    return null
+  }
+
+  // An open WebSocket keeps the instance active, as an event in progress does
+  trackWebSocket (ws) {
+    if (this.#closed) {
+      ws[kClose](resetCode, resetReason, true)
+      return
+    }
+
+    this.#sockets.add(ws)
+    clearTimeout(this.#idleTimer)
+
+    ws[kOnClosed](() => {
+      this.#sockets.delete(ws)
+      this.#checkIdle()
+    })
+  }
+
   // Resolves when no events are in progress
   idle () {
     if (this.#inflight === 0) {
@@ -508,6 +553,12 @@ export class Instance {
     }
 
     clearTimeout(this.#idleTimer)
+
+    for (const ws of this.#sockets) {
+      ws[kClose](resetCode, resetReason, true)
+    }
+
+    this.#sockets.clear()
 
     this.#closed = (async () => {
       try {
@@ -600,8 +651,13 @@ export class Instance {
       return
     }
 
+    // Drained instances are evicted even with open WebSockets, which are closed
     if (this.draining) {
       this.#onIdle(this)
+      return
+    }
+
+    if (this.#sockets.size > 0) {
       return
     }
 

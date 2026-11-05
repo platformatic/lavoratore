@@ -81,6 +81,12 @@ export class RpcManager {
 
     function fetchViaMesh (input, init) {
       const request = new Request(input, init)
+
+      // The mesh network carries HTTP requests only
+      if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+        return Promise.reject(new TypeError('WebSocket upgrades through service bindings are not supported by Lavoratore.'))
+      }
+
       return fetch(toApplicationUrl(request.url, service), toFetchInit(request))
     }
 

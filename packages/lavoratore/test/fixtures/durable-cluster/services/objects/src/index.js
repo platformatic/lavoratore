@@ -19,6 +19,23 @@ export class Counter extends DurableObject {
     return { value: this.ctx.storage.kv.get('value') ?? 0, member, activation: this.activation }
   }
 
+  // Echoes the messages of a WebSocket with the member owning the object, and records its close
+  fetch () {
+    const [client, server] = Object.values(new WebSocketPair())
+
+    server.accept()
+    server.addEventListener('message', ({ data }) => server.send(JSON.stringify({ data, member, activation: this.activation })))
+    server.addEventListener('close', ({ code, wasClean }) => {
+      this.ctx.storage.kv.put('closes', [...(this.ctx.storage.kv.get('closes') ?? []), { code, wasClean }])
+    })
+
+    return new Response(null, { status: 101, webSocket: client })
+  }
+
+  closes () {
+    return { closes: this.ctx.storage.kv.get('closes') ?? [], member }
+  }
+
   // Blocks the thread past the lease validity, before or after writing
   stall (ms, writeFirst) {
     if (writeFirst) {

@@ -1,4 +1,5 @@
 import { importFile } from '@platformatic/basic'
+import { ensureLoggableError } from '@platformatic/foundation'
 import { DurableObjectHost } from './durable/host.js'
 import { createMetrics } from './durable/metrics.js'
 import { DurableObjectNamespace } from './durable/namespace.js'
@@ -7,7 +8,9 @@ import { createExports, instantiateEntrypoint, isEntrypointClass } from './entry
 import { registerWorkersModule } from './hooks.js'
 import { WorkerLoader } from './loader.js'
 import { RpcManager } from './rpc.js'
+import { installWebSocketGlobals, setWebSocketHooks } from './shims/websocket.js'
 import { createExecutionContext, drainWaitUntil, env } from './shims/workers.js'
+import { wrapFetchForWebSockets } from './websocket.js'
 
 // Bindings which are not supported
 const unsupportedBindings = ['kv_namespaces', 'd1_databases', 'r2_buckets', 'queues']
@@ -43,6 +46,13 @@ export class WorkerRunner {
   }
 
   async start () {
+    // WebSocketPair, Responses with status 101, and fetch() upgrades, as in Workers
+    installWebSocketGlobals()
+    wrapFetchForWebSockets()
+    setWebSocketHooks({
+      reportError: err => this.#logger.error({ err: ensureLoggableError(err) }, 'A WebSocket event listener failed.')
+    })
+
     for (const binding of unsupportedBindings) {
       if (this.#wrangler[binding]) {
         this.#logger.warn(

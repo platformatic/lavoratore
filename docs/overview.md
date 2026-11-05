@@ -18,7 +18,7 @@ Class based Workers extending `WorkerEntrypoint` from `cloudflare:workers` are s
 
 The Worker runs inside the Watt worker thread, on Node.js. Incoming requests are converted to Fetch API `Request` objects and handed to the `fetch` handler, with no additional processes or network hops. Node.js APIs and the Platformatic globals are available to the Worker.
 
-[Durable Objects](durable-objects.md) are supported, on a single Watt instance or across several, with optional replication to Postgres or S3. KV, D1, R2 and Queues bindings, WebSockets and the WebSocket Hibernation API are not supported.
+[Durable Objects](durable-objects.md) are supported, on a single Watt instance or across several, with optional replication to Postgres or S3, and so are [WebSockets](#websockets). KV, D1, R2 and Queues bindings are not supported.
 
 ## Getting Started
 
@@ -222,6 +222,74 @@ Each dynamic Worker runs in its own thread with its own event loop and heap, and
 > Dynamic Workers are not a security sandbox. Unlike on Cloudflare, they can use all Node.js APIs, including the file system and the network modules: `globalOutbound: null` only disables `fetch()`. Do not use them to run untrusted code.
 
 The `compatibilityDate`, `compatibilityFlags`, `allowExperimental`, `tails` and `limits` properties are ignored. Python modules and `getDurableObjectClass()` are not supported.
+
+## WebSockets
+
+Workers accept WebSockets as on Cloudflare: the `fetch` handler receives the upgrade request, creates a `WebSocketPair`, accepts one end and returns the other in a `Response` with status 101:
+
+```js
+export default {
+  async fetch (request) {
+    if (request.headers.get('upgrade') !== 'websocket') {
+      return new Response('Expected a WebSocket', { status: 426 })
+    }
+
+    const [client, server] = Object.values(new WebSocketPair())
+
+    server.accept()
+    server.addEventListener('message', ({ data }) => server.send(`echo: ${data}`))
+    server.addEventListener('close', ({ code, reason }) => console.log('closed', code, reason))
+
+    return new Response(null, { status: 101, webSocket: client })
+  }
+}
+```
+
+- `WebSocketPair` is a global of the Worker thread. The global `WebSocket` is still the client of Node.js.
+- The ends of a pair support `accept()`, `send()` with strings, `ArrayBuffer`s and views, `close(code, reason)`, `addEventListener()` and the `on*` properties for `message`, `close` and `error`, `readyState`, `url`, `protocol` and `extensions`. Events received before `accept()` are delivered when it is called. Binary messages are received as `ArrayBuffer`s.
+- Close codes are validated as in workerd: `close()` accepts 1000 to 4999, except 1004, 1005, 1006 and 1015. Close frames are answered automatically, so both ends receive a `close` event.
+- The `Response` constructor of the Worker thread accepts `{ status: 101, webSocket }`, and only together. `response.webSocket` is `null` for other responses. Responses with a WebSocket are still instances of the `Response` class of Node.js.
+- To select a subprotocol, set the `Sec-WebSocket-Protocol` header of the 101 response to one of the protocols requested by the client. The other headers of the response, such as `Set-Cookie`, are sent with the handshake.
+- If the handler returns any other response, it is sent to the client and the connection is closed. If it throws, the client receives a 500 response.
+- Messages are limited to 32 MiB.
+- When the application stops, open WebSockets are closed with code 1001.
+
+Workers open WebSockets to other servers with `fetch()`, as on Cloudflare: when the request has the `Upgrade: websocket` header, the response has status 101 and its `webSocket` is connected to the server. Accept it before using it:
+
+```js
+const response = await fetch('https://example.com/socket', { headers: { Upgrade: 'websocket' } })
+const ws = response.webSocket
+
+ws.accept()
+ws.addEventListener('message', ({ data }) => console.log(data))
+ws.send('hello')
+```
+
+If the server does not upgrade the connection, its response is returned as is.
+
+The WebSocket client of Node.js, the global `WebSocket`, works too:
+
+```js
+const ws = new WebSocket('wss://example.com/socket')
+
+ws.addEventListener('open', () => ws.send('hello'))
+ws.addEventListener('message', ({ data }) => console.log(data))
+```
+
+In the Worker thread the global `WebSocket` is a subclass of the client of Node.js, which behaves the same except inside [Durable Objects](durable-objects.md#execution-model): there, its messages wait for the output gate of the object, in order, like `fetch()` requests.
+
+Upgrade requests reach the HTTP server of the application. The entrypoint of the Watt runtime always has one. Other applications only receive upgrades if they set `websocket: true` in the runtime configuration, which binds a TCP server for them and lets the gateway forward upgrades to it, while other requests from the mesh network keep being served in the thread:
+
+```json
+{
+  "applications": [
+    { "id": "gateway", "path": "./gateway" },
+    { "id": "chat", "path": "./chat", "websocket": true }
+  ]
+}
+```
+
+WebSockets are not supported through service bindings, whose `fetch()` rejects upgrade requests, and through [dynamic Workers](#dynamic-workers). [Durable Objects](durable-objects.md#websockets) accept WebSockets through their stubs.
 
 ## Durable Objects
 

@@ -1,6 +1,6 @@
 # Durable Objects in Lavoratore: Design
 
-Status: phases 0 to 2 implemented, phases 3 to 5 proposed
+Status: phases 0 to 4 implemented, phase 5 in progress
 Scope: `@platformatic/lavoratore`, plus changes to `@platformatic/runtime`, `@platformatic/coordinator` and `@platformatic/sqlite-js-stream`
 
 Phase 0 shipped in Watt 3.75.0. Phase 1 (single node) is implemented in Lavoratore in #3, and phase 2 (multiple pods) in #4, on top of `@platformatic/coordinator` 0.5. The user documentation is in [`docs/durable-objects.md`](docs/durable-objects.md). This document describes the implementation where it exists, and the proposal for the later phases. Notes marked **Phase 1** or **Phase 2** describe how the implementation differs from the original proposal or narrows it.
@@ -20,7 +20,7 @@ Phase 0 shipped in Watt 3.75.0. Phase 1 (single node) is implemented in Lavorato
 
 ### Non-goals (for the first phases)
 
-- WebSockets and the WebSocket Hibernation API. Lavoratore has no WebSocket support yet; see [§16](#16-phased-plan).
+- WebSockets and the WebSocket Hibernation API. They were added in phase 5, see [§8.4](#84-websockets) and [§16](#16-phased-plan).
 - Point-in-time recovery: `getBookmarkForTime`, `onNextSessionRestoreBookmark`.
 - `jurisdiction()` and `locationHint` beyond accepting them as no-ops.
 - Durable Object facets for dynamic Workers.
@@ -238,7 +238,7 @@ export class ChatRoom extends DurableObject {
 | `abort(reason)` | Evicts the instance immediately. In-flight and queued calls fail with `reason`. |
 | `exports` | Loopback bindings, as for Workers. |
 | `props` | `{}` (Durable Objects have no props). |
-| `acceptWebSocket`, `getWebSockets`, … | Throw "not supported" until the WebSocket phase. |
+| `acceptWebSocket`, `getWebSockets`, … | Throw "not supported" until the Hibernation API of phase 5. |
 
 ## 6. Identity
 
@@ -417,6 +417,16 @@ Retries only happen when the call has provably not started executing on an insta
 The listener between pods must not be exposed publicly. In addition, every WebSocket upgrade must carry `Authorization: Bearer <HMAC(secret, memberId, timestamp)>`, validated with a short clock window. mTLS can be layered on through the standard `server.https` options.
 
 **Phase 2:** the key is derived from `durableObjects.secret` (`HMAC(secret, "cluster/<application>")`), the member ID travels in `x-lavoratore-member`, and tokens are accepted for 60 seconds on either side of the receiver's clock. Sessions send a ping every 5 seconds and are dropped when a pong is missed, so a pod that disappears without closing its connections is detected quickly. Errors that cross a session carry only the message of their cause: Cap'n Web never finishes serializing an error with a cyclic `cause`, which Valkey client errors have.
+
+### 8.4 WebSockets
+
+**Phase 5.** Workers accept WebSockets as in workerd: the upgrade request reaches the `fetch` handler, which returns a 101 `Response` carrying an end of a `WebSocketPair`. The capability handles the `upgrade` event of the HTTP server of the application, and completes the handshake with `ws` once the handler returned such a response.
+
+- **Shim.** `lib/shims/websocket.js` implements `WebSocketPair` and the WebSocket class of its ends, and installs a `Response` constructor in the Worker thread which accepts `{ status: 101, webSocket }`. It is a function sharing the prototype of the original `Response` rather than a subclass, because Cap'n Web recognizes Responses by their exact prototype, and so do `Response.json()` and `fetch()` results: every Response keeps the original prototype, and 101 responses are created with status 200 and an own `status` property.
+- **Durable Objects.** Cap'n Web cannot carry a 101 Response. When the `fetch` handler of an object returns one, the owner sends `{ status, statusText, headers, socket }` instead, where `socket` is an `RpcTarget` around the end of the pair, with `send(data)`, `close(code, reason, wasClean)` and `subscribe(listener)`. The stub on the caller passes an `RpcTarget` listener with `message`, `close` and `error`, and returns a 101 Response whose `webSocket` is the end of a local pair wired to the remote one. The network connection stays on the thread which received the upgrade.
+- **Broken sessions.** When the session of the caller breaks, Cap'n Web disposes the exports of the session, so the owner sees the socket disposed and closes its end with 1006. The reverse does not propagate through intermediaries: a stub proxied by a thread whose session to the owner broke is not reported as broken to the caller. Every thread which forwards the result (the router of the caller and of a forwarding member, and the cluster node) wraps the socket in a relay, which closes the listener with 1006 when its own session to the next hop breaks.
+- **Lifecycle.** Sockets accepted inside an object (`ws.accept()` in the async context of the instance) are tracked by the instance: they keep it from being evicted when idle, and are closed with 1012 when it is evicted or reset. Their listeners run in the async context of `accept()`, so the output gate applies to the messages they send and to their `fetch()` requests. The global `WebSocket` of the Worker thread is a subclass of the client of Node.js whose `send()` and `close()` wait for the output gate of the object running the caller, in order, so the client is gated too.
+- **Not supported:** upgrades through service bindings, which use the mesh network of Watt, and through dynamic Workers, whose responses also cross Cap'n Web.
 
 ## 9. Storage
 
@@ -740,7 +750,7 @@ Would be welcome:
 | **2. Multiple pods** (done) | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
 | **3. Pod member and limits** (done, #7, #8, #25) | lavoratore-caposquadra, the pod's coordinator members with summed load and the alarm scheduler ([§7.4](#74-pod-member-lavoratore-caposquadra)), per-object limits on by default ([§9.7](#97-limits)) with the CPU time and overload metrics ([§14](#14-observability)), removal of the round-robin workaround now that platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per application per pod with the load of all its workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
 | **4. Replicated storage** (done, #6, #28, #29) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream) (all released in 0.3.0), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication, incremental checkpoints, `deleted_classes` on replicas; Postgres and S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
-| **5. WebSockets** | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
+| **5. WebSockets** (in progress) | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
 Phase 1 also left a few items for later: the output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)), the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below.
 

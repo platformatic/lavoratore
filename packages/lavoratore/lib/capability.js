@@ -20,6 +20,7 @@ import { resolveCaposquadra, resolveDurableObjectsConfig } from './durable/confi
 import { toRequest, writeResponse } from './http.js'
 import { WorkerRunner } from './runner.js'
 import { version } from './schema.js'
+import { UpgradeHandler, writeRawError, writeRawResponse } from './websocket.js'
 import { loadDevVars, loadWranglerConfig } from './wrangler.js'
 
 const entrypointCandidates = ['src/index', 'src/worker', 'index', 'worker'].flatMap(base =>
@@ -45,6 +46,7 @@ export class LavoratoreCapability extends BaseCapability {
   #runner
   #server
   #handler
+  #upgrades
   #basePath
   #crons
 
@@ -184,6 +186,9 @@ export class LavoratoreCapability extends BaseCapability {
       return this.stopCommand()
     }
 
+    // Upgraded connections are not tracked by the server
+    await this.#upgrades?.close()
+
     if (this.#server?.listening) {
       await this._closeServer(this.#server)
     }
@@ -277,6 +282,9 @@ export class LavoratoreCapability extends BaseCapability {
       ? createHttpsServer(httpsOptions, this.#handler)
       : createHttpServer(this.#handler)
 
+    this.#upgrades = new UpgradeHandler()
+    this.#server.on('upgrade', (req, socket, head) => this.#upgrade(req, socket, head))
+
     await new Promise((resolve, reject) => {
       this.#server.once('error', reject)
       this.#server.listen({ ...buildListenOptions(serverOptions), backlog }, () => {
@@ -317,6 +325,30 @@ export class LavoratoreCapability extends BaseCapability {
 
       res.writeHead(500, { 'content-type': 'text/plain' })
       res.end('Internal Server Error')
+    }
+  }
+
+  // Upgrade requests are handled by the Worker like any other request, without a body. A 101 Response with a webSocket
+  // completes the upgrade, any other response is sent as is and the connection is closed.
+  async #upgrade (req, socket, head) {
+    socket.on('error', err => {
+      this.logger.debug({ err: ensureLoggableError(err) }, 'An upgraded connection failed.')
+    })
+
+    if (this.closing) {
+      writeRawError(socket, 503)
+      return
+    }
+
+    try {
+      const response = await this.#runner.fetch(toRequest(req, socket, false))
+
+      if (!this.#upgrades.upgrade(req, socket, head, response)) {
+        await writeRawResponse(socket, response)
+      }
+    } catch (err) {
+      this.logger.error({ err: ensureLoggableError(err) }, 'The Worker failed to handle the upgrade request.')
+      writeRawError(socket, 500)
     }
   }
 }

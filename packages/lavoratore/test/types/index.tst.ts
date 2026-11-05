@@ -12,7 +12,7 @@ import {
   schemaComponents,
   version
 } from '../../index.js'
-import { DurableObject, type DurableObjectNamespace, type DurableObjectState, WorkerEntrypoint, env } from '../../lib/shims/workers.js'
+import { DurableObject, type DurableObjectNamespace, type DurableObjectState, type WebSocket, WebSocketPair, WorkerEntrypoint, env } from '../../lib/shims/workers.js'
 
 test('Lavoratore public types', () => {
   const config = {} as PlatformaticLavoratoreConfig
@@ -46,4 +46,28 @@ test('Durable Objects types', () => {
   expect(stub.id.toString()).type.toBe<string>()
   expect(stub.fetch('http://localhost')).type.toBe<Promise<Response>>()
   expect(namespace.idFromName('a').name).type.toBe<string | undefined>()
+})
+
+test('WebSocket types', () => {
+  const pair = new WebSocketPair()
+  const [client, server] = pair
+
+  expect(pair[0]).type.toBe<WebSocket>()
+  expect(client).type.toBe<WebSocket>()
+  expect(server.accept()).type.toBe<void>()
+  expect(server.send('text')).type.toBe<void>()
+  expect(server.send(new Uint8Array(1))).type.toBe<void>()
+  expect(server.close(1000, 'bye')).type.toBe<void>()
+  expect(server.protocol).type.toBe<string>()
+  expect(server.url).type.toBe<string | null>()
+
+  server.addEventListener('message', event => {
+    expect(event.data).type.toBe<string | ArrayBuffer>()
+  })
+
+  server.addEventListener('close', event => {
+    expect(event.code).type.toBe<number>()
+  })
+
+  expect(server.send).type.not.toBeCallableWith({})
 })
