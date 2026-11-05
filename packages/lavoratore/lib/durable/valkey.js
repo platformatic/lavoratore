@@ -63,6 +63,16 @@ const raiseFenceScript = `
   return token
 `
 
+const addAlarmScript = `
+  if redis.call('EXISTS', KEYS[2]) == 1 then
+    return 0
+  end
+
+  redis.call('HSET', KEYS[2], 'namespace', ARGV[2], 'id', ARGV[3], 'time', ARGV[4], 'retry', 0)
+  redis.call('ZADD', KEYS[1], ARGV[4], ARGV[1])
+  return 1
+`
+
 const retryAlarmScript = `
   if redis.call('EXISTS', KEYS[2]) == 1 then
     redis.call('HSET', KEYS[2], 'retry', ARGV[3])
@@ -110,6 +120,7 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doRenewLeases', { lua: renewLeasesScript })
     this.#redis.defineCommand('doReleaseLease', { numberOfKeys: 1, lua: releaseLeaseScript })
     this.#redis.defineCommand('doRaiseFence', { numberOfKeys: 2, lua: raiseFenceScript })
+    this.#redis.defineCommand('doAddAlarm', { numberOfKeys: 2, lua: addAlarmScript })
     this.#redis.defineCommand('doRetryAlarm', { numberOfKeys: 2, lua: retryAlarmScript })
     this.#redis.defineCommand('doClaimDueAlarms', { numberOfKeys: 1, lua: claimDueAlarmsScript })
 
@@ -174,6 +185,11 @@ export class ValkeyRegistry {
       .hset(this.#alarmKey(objectKey), { namespace, id, time, retry: 0 })
       .zadd(this.#alarmsKey(), time, objectKey)
       .exec()
+  }
+
+  // Adds the alarm unless the object already has an entry, which the host keeps current. Returns true when added.
+  async addAlarm ({ objectKey, namespace, id }, time) {
+    return (await this.#redis.doAddAlarm(this.#alarmsKey(), this.#alarmKey(objectKey), objectKey, namespace, id, time)) === 1
   }
 
   async deleteAlarm (objectKey) {

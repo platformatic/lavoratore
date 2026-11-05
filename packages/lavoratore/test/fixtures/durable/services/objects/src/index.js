@@ -192,7 +192,7 @@ export default {
 
         if (action === 'schedule') {
           const failures = Number(url.searchParams.get('failures') ?? 0)
-          return Response.json({ scheduled: await stub.schedule(100, failures) })
+          return Response.json({ scheduled: await stub.schedule(Number(url.searchParams.get('delay') ?? 100), failures) })
         }
 
         return Response.json(await stub.status())

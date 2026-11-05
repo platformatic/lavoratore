@@ -25,6 +25,7 @@ export async function create (configOrRoot, sourceOrConfig, context) {
 }
 
 export * from './lib/capability.js'
+export { createCommands } from './lib/commands.js'
 export { Generator } from './lib/generator.js'
 export { packageJson, schema, schemaComponents, version } from './lib/schema.js'
 export { findWranglerConfigFile, loadWranglerConfig, wranglerConfigFiles } from './lib/wrangler.js'

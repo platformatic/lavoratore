@@ -335,6 +335,25 @@ The complete example is the [hibernating chat room fixture](../packages/lavorato
 
 If the handler throws, the alarm is retried with exponential backoff, starting at 2 seconds, up to 6 times. Delivery is at least once.
 
+### Rebuilding the alarm index
+
+The alarm index is in `registry.db`, in the storage folder, with the `local` placement, and in Valkey with the `coordinator` placement. The alarm itself is stored in the database of each object, so when an object is activated, its index entry is rebuilt if it is missing. If the index is lost (for example when `registry.db` is deleted or Valkey loses its data), the alarms of the objects which are not called anymore would not run. Rebuild the index from the databases of the objects with the command of the application:
+
+```bash
+wattpm <application>:durable-objects:rebuild-alarms
+```
+
+For example `wattpm objects:durable-objects:rebuild-alarms`, from the folder of the Watt runtime, with the same environment variables as the application (the command reads its configuration). It prints how many objects it scanned and how many entries it added:
+
+```
+Scanned 1200 Durable Objects of the application "objects": 35 with an alarm, 35 index entries rebuilt.
+```
+
+- The command only adds the entries which are missing, so it can run while the application runs. Running it again adds nothing.
+- With the `coordinator` placement, each Watt instance stores its own objects: run it on every instance, for example in each pod.
+- It only finds the objects stored in the storage folder. With replicated storage on an `emptyDir`, objects which have no local copy are not found; their alarms are rebuilt when they are activated.
+- wattpm lists the commands of the applications whose configuration file it knows: applications found with `autoload`, or listed in `applications` with their `config` file (for example `{ "id": "objects", "path": "./objects", "config": "watt.json" }`).
+
 ## IDs
 
 IDs are 64 hexadecimal characters, signed with a key derived from `durableObjects.secret` and the ID of the application hosting the class. `idFromString()` rejects malformed IDs and IDs of other applications.

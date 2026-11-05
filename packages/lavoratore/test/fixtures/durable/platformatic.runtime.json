@@ -3,7 +3,7 @@
   "entrypoint": "front",
   "applications": [
     { "id": "front", "path": "./services/front" },
-    { "id": "objects", "path": "./services/objects", "workers": 4 }
+    { "id": "objects", "path": "./services/objects", "config": "watt.json", "workers": 4 }
   ],
   "restartOnError": false
 }

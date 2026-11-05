@@ -21,7 +21,7 @@ export default {
         case 'counter/stall-after':
           return Response.json(await env.COUNTER.getByName(name).stall(6000, true))
         case 'alarm/schedule':
-          return Response.json(await env.ALARM.getByName(name).schedule())
+          return Response.json(await env.ALARM.getByName(name).schedule(Number(url.searchParams.get('delay') ?? 200)))
         case 'alarm/status':
           return Response.json(await env.ALARM.getByName(name).status())
         default:

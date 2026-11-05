@@ -51,3 +51,11 @@ export declare class LavoratoreCapability extends BaseCapability<
   getScheduledTasks (): Promise<Array<{ id: string, cron: string, tasks: string[] }>>
   runScheduledTasks (scheduleId: string, scheduledTime: number): Promise<string[]>
 }
+
+export interface LavoratoreCommandDefinition {
+  commands: Record<string, (...args: unknown[]) => Promise<void> | void>
+  help: Record<string, { usage: string, description: string, footer?: string }>
+}
+
+// The commands run by wattpm, i.e. "wattpm <application>:durable-objects:rebuild-alarms"
+export declare function createCommands (id: string): LavoratoreCommandDefinition
