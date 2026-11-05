@@ -7,17 +7,20 @@ import { DurableObjectNamespace } from './durable/namespace.js'
 import { DurableObjectRouter } from './durable/router.js'
 import { createExports, instantiateEntrypoint, isEntrypointClass } from './entrypoints.js'
 import { registerWorkersModule } from './hooks.js'
+import { acquireBackend } from './kv/backend.js'
+import { KVNamespace } from './kv/namespace.js'
 import { WorkerLoader } from './loader.js'
 import { kQueueClass, queueObjectName } from './queues/config.js'
 import { createQueueClass } from './queues/object.js'
 import { WorkerQueue } from './queues/producer.js'
+import { createR2Bindings } from './r2/config.js'
 import { RpcManager } from './rpc.js'
 import { installWebSocketGlobals, setWebSocketHooks } from './shims/websocket.js'
 import { createExecutionContext, drainWaitUntil, env } from './shims/workers.js'
 import { wrapFetchForWebSockets } from './websocket.js'
 
 // Bindings which are not supported
-const unsupportedBindings = ['kv_namespaces', 'd1_databases', 'r2_buckets']
+const unsupportedBindings = ['d1_databases']
 
 export class WorkerRunner {
   #entrypoint
@@ -32,21 +35,29 @@ export class WorkerRunner {
   #rpc
   #loader
   #durableObjects
+  #kvNamespaces
+  #kv
+  #kvBackend
   #queues
   #metrics
   #router
   #host
+  #r2Buckets
+  #r2
 
-  constructor ({ entrypoint, wrangler, vars, services, loaders, dynamicWorkerIdleTimeout, durableObjects, queues, prometheus, logger }) {
+  constructor ({ entrypoint, wrangler, vars, services, loaders, r2Buckets, dynamicWorkerIdleTimeout, durableObjects, kvNamespaces = {}, kv = null, queues, prometheus, logger }) {
     this.#entrypoint = entrypoint
     this.#wrangler = wrangler
     this.#vars = vars
     this.#services = services
     this.#logger = logger
     this.#loaders = loaders
+    this.#r2Buckets = r2Buckets ?? {}
     this.#rpc = new RpcManager(logger)
     this.#loader = new WorkerLoader({ logger, idleTimeout: dynamicWorkerIdleTimeout })
     this.#durableObjects = durableObjects
+    this.#kvNamespaces = kvNamespaces
+    this.#kv = kv
     this.#queues = queues
     this.#metrics = createMetrics(prometheus)
   }
@@ -77,6 +88,9 @@ export class WorkerRunner {
       env[binding] = this.#loader.createBinding()
     }
 
+    this.#r2 = createR2Bindings(this.#r2Buckets)
+    Object.assign(env, this.#r2.bindings)
+
     const durableObjects = this.#durableObjects
 
     if (durableObjects) {
@@ -104,6 +118,15 @@ export class WorkerRunner {
           deliveryDelay,
           key: durableObjects.getApplicationKey(application)
         })
+      }
+    }
+
+    // KV bindings hold no state: they read and write the store shared by every thread
+    if (this.#kv) {
+      this.#kvBackend = acquireBackend(this.#kv, this.#logger)
+
+      for (const [binding, { id }] of Object.entries(this.#kvNamespaces)) {
+        env[binding] = new KVNamespace({ id, backend: this.#kvBackend.backend })
       }
     }
 
@@ -169,6 +192,8 @@ export class WorkerRunner {
     this.#router?.close()
     await this.#loader.close()
     await drainWaitUntil()
+    this.#r2?.close()
+    await this.#kvBackend?.release()
   }
 
   // Activates the queues consumed by the application, so that the messages sent while no consumer was running, or whose

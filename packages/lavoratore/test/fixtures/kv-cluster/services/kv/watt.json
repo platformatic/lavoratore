@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "kvNamespaces": { "KV": "cluster" },
+    "kv": {
+      "store": "{PLT_TESTS_KV_STORE}",
+      "blobs": "{PLT_TESTS_KV_BLOBS}",
+      "blobThreshold": 1024
+    }
+  }
+}

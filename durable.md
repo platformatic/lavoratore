@@ -483,7 +483,7 @@ Each instance has a context tracked with `AsyncLocalStorage`.
 - **Input gate:** a new event (RPC call, `fetch`, alarm) is not started while a `blockConcurrencyWhile` callback or an explicit `transaction()` is pending, while an implicit transaction is open, or while an asynchronous storage operation (`ctx.storage.get()` and the like) is in progress. Asynchronous storage operations keep the gate closed until the next `setImmediate`, so the continuation of the `await` runs before any other event. Since storage calls are synchronous underneath, this reproduces Cloudflare's guarantee that storage operations never interleave with other events. Events can still interleave at other `await` points, such as `fetch()`.
   - **Phase 1:** waiting events re-check the gate synchronously right before starting, rather than being resumed by a single promise, so releasing the gate starts exactly one event and the others go back to waiting.
 - **Output gate:** RPC results and `fetch` responses produced by an instance are released only after the pending writes have committed. Outgoing `fetch()` calls made from inside an instance wait for the same commit: a wrapper installed around `globalThis.fetch` checks the `AsyncLocalStorage` context to do this. With local storage, the commit happens in a microtask, so the gate costs almost nothing. With replicated storage ([§9.5](#95-storage-backends)) it waits for replication.
-  - **Phase 1:** calls made from inside an instance to other Durable Objects or service bindings are not held by the output gate yet.
+  - Calls made from inside an instance to other Durable Objects (RPC and `stub.fetch()`) and through service bindings go through the same gate (`lib/durable/gate.js`), added after phase 5: the stubs of namespaces and service bindings check the `AsyncLocalStorage` context when a call is made. With local storage the pending writes are committed synchronously and the call leaves at once, so service binding calls keep Cap'n Web pipelining; when replication is pending, the call is issued once the writes are replicated, and its result is pipelined by Lavoratore, as for Durable Object stubs. Calls chained on a stub's result (`stub.getCounter().increment()`) are gated too, but calls on a stub the caller already awaited are plain Cap'n Web calls and are not held.
 
 ### 9.5 Storage backends
 
@@ -504,7 +504,7 @@ sqlite-js-stream reads a database's `-wal` file directly, turns the committed pa
 
 1. The implicit transaction commits locally (fsync), as with local storage.
 2. The host asks the replication thread of the pod to `sync()` the object. The replication thread builds the LTX file from the WAL and uploads it as a fenced write (below).
-3. The output gate opens when the upload is acknowledged. RPC results, `fetch` responses and outgoing `fetch()` calls of that turn are released only then, so every acknowledged write is in the replica. `ctx.storage.sync()` resolves at the same point.
+3. The output gate opens when the upload is acknowledged. RPC results, `fetch` responses, outgoing `fetch()` calls and calls to other objects and service bindings made after that turn are released only then, so every acknowledged write is in the replica. `ctx.storage.sync()` resolves at the same point.
 
 At most one `sync()` per object is in flight. Turns that commit meanwhile wait for the next one, which covers all of them (group commit), so a busy object costs one upload per round trip rather than one per turn. Reads and later turns are not blocked: only the release of outputs waits, as on Cloudflare.
 
@@ -753,7 +753,7 @@ Would be welcome:
 | **4. Replicated storage** (done, #6, #28, #29) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream) (all released in 0.3.0), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication, incremental checkpoints, `deleted_classes` on replicas; Postgres and S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
 | **5. WebSockets** (done, #39, #40) | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
-Phase 1 also left a few items for later: the output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)), the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below.
+Phase 1 also left a few items for later: the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below. The output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)) was added after phase 5.
 
 ### Testing strategy
 

@@ -1095,6 +1095,12 @@ export interface PlatformaticLavoratoreConfig {
      */
     workerLoaders?: string[];
     /**
+     * R2 bucket bindings, mapping the binding name to the URL of an S3 or S3-compatible bucket, i.e. "s3://bucket/prefix", whose "region", "endpoint" and "forcePathStyle" query parameters configure S3-compatible stores. Credentials come from the standard AWS environment variables, files and roles. Overrides the bucket of the bindings in the "r2_buckets" property of the Wrangler configuration file, which otherwise use the S3 bucket named "bucket_name".
+     */
+    r2Buckets?: {
+      [k: string]: string;
+    };
+    /**
      * Milliseconds after which an idle dynamic Worker is stopped. Set to 0 to never stop them.
      */
     dynamicWorkerIdleTimeout?: number;
@@ -1102,6 +1108,59 @@ export interface PlatformaticLavoratoreConfig {
      * Cron triggers. Overrides the "triggers.crons" property of the Wrangler configuration file.
      */
     crons?: string[];
+    /**
+     * KV namespace bindings, mapping the binding name to the ID of the namespace, or to an object with the ID. Merged with the "kv_namespaces" property of the Wrangler configuration file. Bindings with the same ID use the same data, in every application using the same store.
+     */
+    kvNamespaces?: {
+      [k: string]:
+        | string
+        | {
+            /**
+             * The ID of the namespace. Defaults to the "id" in the Wrangler configuration file, or to the binding name.
+             */
+            id?: string;
+          };
+    };
+    /**
+     * The store of the KV namespaces.
+     */
+    kv?: {
+      /**
+       * The store of the namespaces of every Watt instance: a Postgres URL, i.e. "postgres://user:password@host/database", whose "schema" and "tablePrefix" query parameters set where the tables are created ("public" and "plt_kv" by default), or a Valkey URL, i.e. "redis://host:6379" or "rediss://…", whose "keyPrefix" query parameter sets the prefix of the keys ("plt:kv" by default). Valkey must not be a cluster, and should run with "maxmemory-policy noeviction" and "appendonly yes". When missing, the namespaces are stored in SQLite databases in "path", for a single Watt instance.
+       */
+      store?: string;
+      /**
+       * The folder of the SQLite databases, relative to the application root, when "store" is not set. Applications using the same folder share the namespaces.
+       */
+      path?: string;
+      /**
+       * An S3 URL, i.e. "s3://bucket/prefix", storing the values larger than "blobThreshold", with the "region", "endpoint" and "forcePathStyle" query parameters of the S3 replicas of Durable Objects. Requires a Postgres or Valkey store. When missing, every value is stored in the store.
+       */
+      blobs?: string;
+      /**
+       * The size in bytes above which values are stored in "blobs". Defaults to 1 MiB with Postgres, and 64 KiB with Valkey.
+       */
+      blobThreshold?: number;
+      /**
+       * The cache of the entries read by each thread. Writes drop the keys from the caches of every thread. Enabled by default with Postgres and Valkey, disabled with SQLite.
+       */
+      cache?:
+        | boolean
+        | {
+            /**
+             * Seconds an entry is cached for, unless the read sets "cacheTtl".
+             */
+            ttl?: number;
+            /**
+             * The size of the cache of each thread, in bytes.
+             */
+            maxBytes?: number;
+          };
+      /**
+       * Milliseconds between the deletions of the expired entries. 0 disables them: expired entries are still never returned.
+       */
+      sweepInterval?: number;
+    };
     /**
      * Durable Objects bindings, hosted classes and storage.
      */
@@ -1169,7 +1228,7 @@ export interface PlatformaticLavoratoreConfig {
          */
         memberId?: string;
         /**
-         * The URL other Watt instances use to reach this one, i.e. "ws://pod-0.objects:3043". Defaults to the hostname and the listening port.
+         * The URL other Watt instances use to reach this one, i.e. "ws://pod-0.objects:3043". Defaults to the first external IPv4 address, the pod IP in Kubernetes, and the listening port.
          */
         address?: string;
         /**

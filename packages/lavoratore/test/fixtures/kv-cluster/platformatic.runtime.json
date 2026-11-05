@@ -1,0 +1,6 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/runtime/3.0.0.json",
+  "entrypoint": "kv",
+  "applications": [{ "id": "kv", "path": "./services/kv", "workers": 2 }],
+  "restartOnError": false
+}

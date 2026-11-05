@@ -12,7 +12,8 @@ import { ClusterNode } from './cluster.js'
 import { kOwnershipLost, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
 import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey } from './ids.js'
-import { Instance, instanceStorage } from './instance.js'
+import { afterOutputGate } from './gate.js'
+import { Instance } from './instance.js'
 import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
@@ -37,20 +38,7 @@ function wrapFetch () {
   const originalFetch = globalThis.fetch
 
   globalThis.fetch = function fetch (...args) {
-    const instance = instanceStorage.getStore()
-
-    // With replicated storage, the writes must be replicated, which is asynchronous
-    if (instance?.replicated) {
-      return instance.durable().then(() => originalFetch.apply(this, args))
-    }
-
-    try {
-      instance?.flush()
-    } catch (err) {
-      return Promise.reject(err)
-    }
-
-    return originalFetch.apply(this, args)
+    return afterOutputGate(() => originalFetch.apply(this, args))
   }
 }
 

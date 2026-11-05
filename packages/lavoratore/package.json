@@ -1,9 +1,16 @@
 {
   "name": "@platformatic/lavoratore",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Platformatic Lavoratore Capability",
   "main": "index.js",
   "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "config.d.ts",
+    "schema.json",
+    "lib"
+  ],
   "type": "module",
   "exports": {
     ".": {
@@ -16,7 +23,14 @@
       "import": "./lib/shims/workers.js",
       "default": "./lib/shims/workers.js"
     },
-    "./*": "./*"
+    "./kv": {
+      "types": "./lib/kv/index.d.ts",
+      "import": "./lib/kv/index.js",
+      "default": "./lib/kv/index.js"
+    },
+    "./durable": "./lib/durable/index.js",
+    "./package.json": "./package.json",
+    "./schema.json": "./schema.json"
   },
   "scripts": {
     "test": "pnpm test:types && node --test --test-reporter=cleaner-spec-reporter --test-concurrency=1 --test-timeout=300000 test/*.test.js",
@@ -38,6 +52,7 @@
   },
   "homepage": "https://github.com/platformatic/lavoratore#readme",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1161.0",
     "@iarna/toml": "^2.2.5",
     "@platformatic/basic": "^3.75.0",
     "@platformatic/coordinator": "^0.5.2",
@@ -50,6 +65,7 @@
     "iovalkey": "^0.4.0",
     "json5": "^2.2.3",
     "light-my-request": "^6.0.0",
+    "postgres": "^4.0.0",
     "ws": "^8.22.0"
   },
   "devDependencies": {
@@ -59,7 +75,6 @@
     "@platformatic/runtime": "^3.75.0",
     "cleaner-spec-reporter": "^2.0.0",
     "json-schema-to-typescript": "^16.0.0",
-    "postgres": "^4.0.0",
     "tstyche": "^7.0.0",
     "typescript": "~7.0.0",
     "undici": "^8.0.0"

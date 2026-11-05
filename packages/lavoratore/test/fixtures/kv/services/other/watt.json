@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "main": "src/index.js",
+    "kvNamespaces": {
+      "SHARED": "0f2ac74b498b48028cb68387c421e279"
+    },
+    "kv": {
+      "store": "{PLT_TESTS_KV_STORE}",
+      "path": "{PLT_TESTS_KV_STORAGE}",
+      "blobs": "{PLT_TESTS_KV_BLOBS}",
+      "blobThreshold": 1024
+    }
+  }
+}
