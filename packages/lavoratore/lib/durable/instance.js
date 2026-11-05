@@ -1,13 +1,12 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { AsyncLocalStorage } from 'node:async_hooks'
 import { defaultLimits } from './config.js'
 import { aborted, kOwnershipLost, overloaded } from './errors.js'
+import { instanceStorage, outputGate } from './gate.js'
 import { noopMetrics } from './metrics.js'
 import { kClose, kOnClosed, setWebSocketHooks } from '../shims/websocket.js'
 import { ObjectStorage } from './storage.js'
 
-// The Durable Object instance running the current code, used by the output gate
-export const instanceStorage = new AsyncLocalStorage()
+export { instanceStorage }
 
 // As on Cloudflare, the WebSockets of an object are closed with 1012 (service restart) when it is reset or evicted
 const resetCode = 1012
@@ -16,7 +15,7 @@ const resetReason = 'Durable Object reset'
 // WebSockets accepted by an object belong to it, and the messages it sends wait for its output gate
 setWebSocketHooks({
   accepted: ws => instanceStorage.getStore()?.trackWebSocket(ws),
-  outputGate: () => instanceStorage.getStore()?.outputGate() ?? null
+  outputGate
 })
 
 const notSupported = feature => () => {
@@ -110,14 +109,44 @@ class DurableObjectState {
     throw this.#instance.abort(reason)
   }
 
-  acceptWebSocket = notSupported('WebSocket hibernation')
-  getWebSockets = notSupported('WebSocket hibernation')
-  getTags = notSupported('WebSocket hibernation')
-  setWebSocketAutoResponse = notSupported('WebSocket hibernation')
-  getWebSocketAutoResponse = notSupported('WebSocket hibernation')
-  getWebSocketAutoResponseTimestamp = notSupported('WebSocket hibernation')
-  setHibernatableWebSocketEventTimeout = notSupported('WebSocket hibernation')
-  getHibernatableWebSocketEventTimeout = notSupported('WebSocket hibernation')
+  // The WebSocket Hibernation API: the record is kept by the host, see HibernationRecord
+  acceptWebSocket (ws, tags) {
+    this.#instance.hibernation(true).accept(ws, tags)
+  }
+
+  getWebSockets (tag) {
+    return this.#instance.hibernation(false)?.getWebSockets(tag) ?? []
+  }
+
+  getTags (ws) {
+    const record = this.#instance.hibernation(false)
+
+    if (!record) {
+      throw new TypeError('getTags() can only be called on a WebSocket accepted with ctx.acceptWebSocket().')
+    }
+
+    return record.getTags(ws)
+  }
+
+  setWebSocketAutoResponse (pair) {
+    this.#instance.hibernation(true).setAutoResponse(pair)
+  }
+
+  getWebSocketAutoResponse () {
+    return this.#instance.hibernation(false)?.autoResponse ?? null
+  }
+
+  getWebSocketAutoResponseTimestamp (ws) {
+    return this.#instance.hibernation(false)?.getAutoResponseTimestamp(ws) ?? null
+  }
+
+  setHibernatableWebSocketEventTimeout (timeout) {
+    this.#instance.hibernation(true).setEventTimeout(timeout)
+  }
+
+  getHibernatableWebSocketEventTimeout () {
+    return this.#instance.hibernation(false)?.eventTimeout ?? null
+  }
 }
 
 export class Instance {
@@ -174,6 +203,7 @@ export class Instance {
     onAlarmChange,
     renewLease,
     replicate = null,
+    hibernation = () => null,
     limits = defaultLimits,
     metrics = noopMetrics
   }) {
@@ -190,6 +220,7 @@ export class Instance {
     this.#onAlarmChange = onAlarmChange
     this.#renewLease = renewLease
     this.#replicate = replicate
+    this.hibernation = create => hibernation(this, create)
     this.#commits = 0
     this.#replicated = 0
     this.#replicating = null
@@ -432,6 +463,26 @@ export class Instance {
     })
   }
 
+  // Delivers an event of a WebSocket accepted with ctx.acceptWebSocket() to webSocketMessage, webSocketClose or
+  // webSocketError
+  webSocketEvent (type, ws, args) {
+    return this.dispatch(() => {
+      const method = type === 'message' ? 'webSocketMessage' : type === 'close' ? 'webSocketClose' : 'webSocketError'
+      const handler = this.#object[method]
+
+      if (typeof handler !== 'function') {
+        // Closes and errors are optional, as on Cloudflare
+        if (type === 'message') {
+          throw new Error('The Durable Object does not implement the "webSocketMessage" handler.')
+        }
+
+        return
+      }
+
+      return handler.call(this.#object, ws, ...args)
+    })
+  }
+
   async runAlarm (retryCount) {
     this.alarmRunning = true
 
@@ -510,7 +561,8 @@ export class Instance {
     this.#storage?.flush()
   }
 
-  // Used by WebSocket messages sent by the object: returns a promise when they must wait for replication
+  // Used by the calls and the WebSocket messages which leave the object: commits the pending writes, and returns a
+  // promise when they must also wait for replication
   outputGate () {
     this.flush()
 

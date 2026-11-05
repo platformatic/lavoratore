@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/runtime/3.0.0.json",
+  "entrypoint": "front",
+  "applications": [
+    { "id": "front", "path": "./services/front" },
+    { "id": "chat", "path": "./services/chat", "workers": 2 }
+  ],
+  "restartOnError": false
+}

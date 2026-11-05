@@ -1,3 +1,5 @@
+import { pipelined } from '../pipelining.js'
+import { afterOutputGate } from './gate.js'
 import { idFromName, isValidId, newUniqueId } from './ids.js'
 import { fromRpcResult } from './websocket.js'
 
@@ -27,56 +29,11 @@ export class DurableObjectId {
   }
 }
 
-function promiseMethod (getPromise, property) {
-  if (property === 'then') {
-    return (onFulfilled, onRejected) => getPromise().then(onFulfilled, onRejected)
-  }
-
-  if (property === 'catch') {
-    return onRejected => getPromise().catch(onRejected)
-  }
-
-  if (property === 'finally') {
-    return onFinally => getPromise().finally(onFinally)
-  }
-}
-
-// Lets callers chain calls on results which are RPC stubs, e.g. stub.getCounter().increment(), as with Cap'n Web
-// promise pipelining. Each step waits for the previous one to resolve.
-function pipelined (promise) {
-  return new Proxy(function () {}, {
-    get (_, property) {
-      if (typeof property === 'symbol') {
-        return undefined
-      }
-
-      return promiseMethod(() => promise, property) ?? pipelinedProperty(promise, property)
-    }
-  })
-}
-
-function pipelinedProperty (parent, property) {
-  // Created lazily, so that a rejection is not reported as unhandled when the property is only used to call a method
-  let value
-  const getValue = () => (value ??= parent.then(target => target[property]))
-
-  return new Proxy(function () {}, {
-    get (_, next) {
-      if (typeof next === 'symbol') {
-        return undefined
-      }
-
-      return promiseMethod(getValue, next) ?? pipelinedProperty(getValue(), next)
-    },
-    apply (_, __, args) {
-      return pipelined(parent.then(target => target[property](...args)))
-    }
-  })
-}
-
 function createStub (router, application, className, id) {
   const hex = id.toString()
-  const call = (method, args) => pipelined(router.invoke(application, className, hex, id.name, method, args))
+  // Output gate: the writes the caller made before the call are durable before the call leaves
+  const invoke = (method, args) => afterOutputGate(() => router.invoke(application, className, hex, id.name, method, args))
+  const call = (method, args) => pipelined(invoke(method, args))
 
   return new Proxy(
     {},
@@ -97,7 +54,7 @@ function createStub (router, application, className, id) {
 
         // A WebSocket returned by the object is connected to a local one, see fromRpcResult
         if (property === 'fetch') {
-          return async (input, init) => fromRpcResult(await router.invoke(application, className, hex, id.name, 'fetch', [new Request(input, init)]))
+          return async (input, init) => fromRpcResult(await invoke('fetch', [new Request(input, init)]))
         }
 
         return (...args) => call(property, args)

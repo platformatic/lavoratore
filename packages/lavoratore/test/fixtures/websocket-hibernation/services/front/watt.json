@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "main": "src/index.js",
+    "durableObjects": {
+      "bindings": {
+        "ROOMS": { "className": "ChatRoom", "application": "chat" }
+      }
+    }
+  }
+}

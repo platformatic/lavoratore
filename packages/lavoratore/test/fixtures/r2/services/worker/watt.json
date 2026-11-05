@@ -1,0 +1,8 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "r2Buckets": {
+      "BUCKET": "{PLT_TESTS_R2_URL}"
+    }
+  }
+}

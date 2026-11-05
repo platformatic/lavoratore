@@ -11,7 +11,8 @@ export const noopMetrics = {
   restored: noop,
   eventCpu: noop,
   overloaded: noop,
-  setInstancesProvider: noop
+  setInstancesProvider: noop,
+  setHibernatedProvider: noop
 }
 
 export function createMetrics (prometheus) {
@@ -21,6 +22,7 @@ export function createMetrics (prometheus) {
 
   const { client, registry } = prometheus
   let getInstances = () => []
+  let getHibernated = () => []
 
   // Metrics are registered once per thread, even if the application is restarted in the same thread
   const metric = (Type, options) => registry.getSingleMetric(options.name) ?? new Type({ ...options, registers: [registry] })
@@ -34,6 +36,19 @@ export function createMetrics (prometheus) {
 
       for (const instance of getInstances()) {
         this.inc({ namespace: instance.record.className })
+      }
+    }
+  })
+
+  metric(client.Gauge, {
+    name: 'lavoratore_do_hibernated_instances',
+    help: 'Number of Durable Objects evicted while their hibernatable WebSockets are open.',
+    labelNames: ['namespace'],
+    collect () {
+      this.reset()
+
+      for (const record of getHibernated()) {
+        this.inc({ namespace: record.className })
       }
     }
   })
@@ -147,6 +162,9 @@ export function createMetrics (prometheus) {
     },
     overloaded (namespace, reason) {
       overloads.inc({ namespace, reason })
+    },
+    setHibernatedProvider (provider) {
+      getHibernated = provider
     },
     setInstancesProvider (provider) {
       getInstances = provider
