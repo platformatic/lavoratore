@@ -1,68 +1,103 @@
-name: Publish
+name: Publish release
 
 on:
   workflow_dispatch:
     inputs:
-      bump:
-        description: 'Version bump type'
+      version:
+        description: 'Version number or patch, minor, major'
         required: true
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
+        type: string
+      prerelease:
+        description: 'Release as pre-release'
+        required: false
+        type: boolean
+        default: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
+# The file keeps the publish.yml name: it is the workflow configured as the trusted publisher of the packages on npm.
 jobs:
-  ci:
-    uses: ./.github/workflows/ci.yml
-
-  publish:
+  release-npm:
     runs-on: ubuntu-latest
-    needs: [ci]
-
+    environment: main
     permissions:
+      actions: read
       contents: write
       id-token: write
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The commit to release must have passed the CI, which runs on every push to main
+      - name: Require a successful CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
+            -f head_sha="$GITHUB_SHA" -f event=push -f per_page=100 \
+            --jq '.workflow_runs | sort_by(.created_at) | last // empty')
+
+          if [ -z "$run" ]; then
+            printf 'No CI run found for %s.\n' "$GITHUB_SHA" >&2
+            exit 1
+          fi
+
+          status=$(printf '%s' "$run" | jq -r '.status')
+          conclusion=$(printf '%s' "$run" | jq -r '.conclusion')
+
+          if [ "$status" != 'completed' ] || [ "$conclusion" != 'success' ]; then
+            printf 'CI run is not clean: status=%s, conclusion=%s\n%s\n' \
+              "$status" "$conclusion" "$(printf '%s' "$run" | jq -r '.html_url')" >&2
+            exit 1
+          fi
 
       - uses: pnpm/action-setup@v6.1.1
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 26
+          node-version: 24
           cache: pnpm
           registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Configure git
+      # Every package gets the same version, and the schemas and the types which embed it are regenerated
+      - name: Bump version
+        id: bump
+        env:
+          GITHUB_ACTIONS: 'true'
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          node scripts/bump-version.js "$RELEASE_VERSION" "$GITHUB_ACTOR"
+          printf 'version=%s\n' "$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
-      # Every package gets the same version. The schemas and the types embed it, so they are regenerated and
-      # committed with the bump.
-      - name: Bump versions
-        id: version
+      - name: Push changes
+        run: git push origin "HEAD:${GITHUB_REF}"
+
+      - name: Update npm
+        run: npm install -g npm@11.16.0
+
+      # The access comes from publishConfig. Provenance is not requested: npm does not provide it for restricted
+      # packages, nor for packages built from a private repository.
+      - name: Stage release on npm
+        run: pnpm -r stage publish --tag ${{ inputs.prerelease && 'next' || 'latest' }} --publish-branch "$GITHUB_REF_NAME" --no-git-checks
+
+      - name: Create draft release notes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.bump.outputs.version }}
         run: |
-          pnpm -r exec npm version ${{ inputs.bump }} --no-git-tag-version
-          pnpm -r build
-          VERSION=$(node -p "require('./packages/lavoratore/package.json').version")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          git add -A
-          git commit -m "v$VERSION"
-          git tag "v$VERSION"
-          git push origin main --tags
+          pnpx @matteo.collina/release-notes -t "v$RELEASE_VERSION" -r lavoratore -o platformatic -d ${{ inputs.prerelease && '-p' || '' }} -c "$(git rev-parse HEAD)"
 
-      # Restricted packages: visible only to the members of the @platformatic npm organization. Provenance is not
-      # available for them, so it is not requested.
-      - name: Publish to npm
-        run: pnpm -r publish --no-git-checks --access restricted
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          RELEASE_VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          if [ "$PRERELEASE" = 'true' ]; then
+            gh release edit "v$RELEASE_VERSION" --draft=false
+          else
+            gh release edit "v$RELEASE_VERSION" --draft=false --latest
+          fi
