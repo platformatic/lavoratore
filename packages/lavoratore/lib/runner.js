@@ -6,6 +6,8 @@ import { DurableObjectNamespace } from './durable/namespace.js'
 import { DurableObjectRouter } from './durable/router.js'
 import { createExports, instantiateEntrypoint, isEntrypointClass } from './entrypoints.js'
 import { registerWorkersModule } from './hooks.js'
+import { acquireBackend } from './kv/backend.js'
+import { KVNamespace } from './kv/namespace.js'
 import { WorkerLoader } from './loader.js'
 import { createR2Bindings } from './r2/config.js'
 import { RpcManager } from './rpc.js'
@@ -14,7 +16,7 @@ import { createExecutionContext, drainWaitUntil, env } from './shims/workers.js'
 import { wrapFetchForWebSockets } from './websocket.js'
 
 // Bindings which are not supported
-const unsupportedBindings = ['kv_namespaces', 'd1_databases', 'queues']
+const unsupportedBindings = ['d1_databases', 'queues']
 
 export class WorkerRunner {
   #entrypoint
@@ -29,13 +31,16 @@ export class WorkerRunner {
   #rpc
   #loader
   #durableObjects
+  #kvNamespaces
+  #kv
+  #kvBackend
   #metrics
   #router
   #host
   #r2Buckets
   #r2
 
-  constructor ({ entrypoint, wrangler, vars, services, loaders, r2Buckets, dynamicWorkerIdleTimeout, durableObjects, prometheus, logger }) {
+  constructor ({ entrypoint, wrangler, vars, services, loaders, r2Buckets, dynamicWorkerIdleTimeout, durableObjects, kvNamespaces = {}, kv = null, prometheus, logger }) {
     this.#entrypoint = entrypoint
     this.#wrangler = wrangler
     this.#vars = vars
@@ -46,6 +51,8 @@ export class WorkerRunner {
     this.#rpc = new RpcManager(logger)
     this.#loader = new WorkerLoader({ logger, idleTimeout: dynamicWorkerIdleTimeout })
     this.#durableObjects = durableObjects
+    this.#kvNamespaces = kvNamespaces
+    this.#kv = kv
     this.#metrics = createMetrics(prometheus)
   }
 
@@ -98,6 +105,15 @@ export class WorkerRunner {
       }
     }
 
+    // KV bindings hold no state: they read and write the store shared by every thread
+    if (this.#kv) {
+      this.#kvBackend = acquireBackend(this.#kv, this.#logger)
+
+      for (const [binding, { id }] of Object.entries(this.#kvNamespaces)) {
+        env[binding] = new KVNamespace({ id, backend: this.#kvBackend.backend })
+      }
+    }
+
     registerWorkersModule()
 
     this.#module = await importFile(this.#entrypoint)
@@ -144,6 +160,7 @@ export class WorkerRunner {
     await this.#loader.close()
     await drainWaitUntil()
     this.#r2?.close()
+    await this.#kvBackend?.release()
   }
 
   // As in Workers, each RPC session gets a new instance of the entrypoint class

@@ -32,6 +32,14 @@ Supported object properties:
 - **`workerLoaders`**: Names of the [Worker Loader](overview.md#dynamic-workers) bindings. Merged with `worker_loaders` from the Wrangler configuration file.
 - **`dynamicWorkerIdleTimeout`**: Milliseconds after which an idle [dynamic Worker](overview.md#dynamic-workers) with no requests in flight is stopped. `0` disables it. Default: `60000`.
 - **`crons`**: Cron expressions which invoke the `scheduled` handler. Overrides `triggers.crons` from the Wrangler configuration file.
+- **`kvNamespaces`**: [KV namespace](kv.md) bindings, as an object mapping the binding name to the ID of the namespace, or to an object with the `id` property. Merged with `kv_namespaces` from the Wrangler configuration file, taking precedence. Default ID: the `id` in the Wrangler configuration file, or the binding name.
+- **`kv`**: Configures the [store of the KV namespaces](kv.md#stores). Supported object properties:
+  - **`store`**: The store of the namespaces of every Watt instance: a Postgres URL, with the `schema` and `tablePrefix` query parameters (`public` and `plt_kv` by default), or a [Valkey](kv.md#valkey) URL (`redis://` or `rediss://`), with the `keyPrefix` query parameter (`plt:kv` by default). When missing or empty, the namespaces are stored in SQLite in `path`.
+  - **`path`**: The folder of the SQLite databases, relative to the application root. Default: `.lavoratore/kv`.
+  - **`blobs`**: An S3 URL storing the values larger than `blobThreshold`, with the `region`, `endpoint` and `forcePathStyle` query parameters. Requires a Postgres or Valkey `store`. When missing or empty, every value is stored in the store.
+  - **`blobThreshold`**: The size in bytes above which values are stored in `blobs`. Default: `1048576` with Postgres, `65536` with Valkey.
+  - **`cache`**: `false`, `true` or `{ ttl, maxBytes }`: the [cache](kv.md#caching) of each thread, with the TTL in seconds of the reads which do not set `cacheTtl` (default `60`) and its size in bytes (default `67108864`). Default: enabled with Postgres and Valkey, disabled with SQLite.
+  - **`sweepInterval`**: Milliseconds between the deletions of the expired entries, `0` to disable them. Default: `60000`.
 - **`durableObjects`**: Configures [Durable Objects](durable-objects.md). Supported object properties:
   - **`bindings`**: Namespace bindings, as an object mapping the binding name to a class name exported by this application, or to an object with the `className` and `application` (the ID of the Watt application exporting the class) properties. Merged with `durable_objects.bindings` from the Wrangler configuration file, taking precedence.
   - **`migrations`**: The migrations creating, renaming and deleting the classes exported by this application, in the [Wrangler format](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/). Overrides `migrations` from the Wrangler configuration file.

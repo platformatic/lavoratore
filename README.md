@@ -8,6 +8,8 @@ Durable Objects are supported, with SQLite storage, alarms, migrations and WebSo
 
 R2 bindings are supported, backed by S3 or S3-compatible buckets, with ranges, conditional requests, checksums and multipart uploads. See [R2](docs/r2.md).
 
+Workers KV namespaces are supported, stored in SQLite on a single Watt instance, or in Postgres or Valkey (optionally with large values in S3) across several, with a per-thread read cache invalidated on every write, by client side caching with Valkey. See [Workers KV](docs/kv.md).
+
 ## Install
 
 Lavoratore requires Node.js 24.15 or later.
@@ -18,7 +20,7 @@ npm install @platformatic/lavoratore
 
 ## Configuration
 
-See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md), [R2](docs/r2.md) and the [configuration reference](docs/configuration.md).
+See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md), [Workers KV](docs/kv.md), [R2](docs/r2.md) and the [configuration reference](docs/configuration.md).
 
 ## Development
 

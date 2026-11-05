@@ -1109,6 +1109,59 @@ export interface PlatformaticLavoratoreConfig {
      */
     crons?: string[];
     /**
+     * KV namespace bindings, mapping the binding name to the ID of the namespace, or to an object with the ID. Merged with the "kv_namespaces" property of the Wrangler configuration file. Bindings with the same ID use the same data, in every application using the same store.
+     */
+    kvNamespaces?: {
+      [k: string]:
+        | string
+        | {
+            /**
+             * The ID of the namespace. Defaults to the "id" in the Wrangler configuration file, or to the binding name.
+             */
+            id?: string;
+          };
+    };
+    /**
+     * The store of the KV namespaces.
+     */
+    kv?: {
+      /**
+       * The store of the namespaces of every Watt instance: a Postgres URL, i.e. "postgres://user:password@host/database", whose "schema" and "tablePrefix" query parameters set where the tables are created ("public" and "plt_kv" by default), or a Valkey URL, i.e. "redis://host:6379" or "rediss://…", whose "keyPrefix" query parameter sets the prefix of the keys ("plt:kv" by default). Valkey must not be a cluster, and should run with "maxmemory-policy noeviction" and "appendonly yes". When missing, the namespaces are stored in SQLite databases in "path", for a single Watt instance.
+       */
+      store?: string;
+      /**
+       * The folder of the SQLite databases, relative to the application root, when "store" is not set. Applications using the same folder share the namespaces.
+       */
+      path?: string;
+      /**
+       * An S3 URL, i.e. "s3://bucket/prefix", storing the values larger than "blobThreshold", with the "region", "endpoint" and "forcePathStyle" query parameters of the S3 replicas of Durable Objects. Requires a Postgres or Valkey store. When missing, every value is stored in the store.
+       */
+      blobs?: string;
+      /**
+       * The size in bytes above which values are stored in "blobs". Defaults to 1 MiB with Postgres, and 64 KiB with Valkey.
+       */
+      blobThreshold?: number;
+      /**
+       * The cache of the entries read by each thread. Writes drop the keys from the caches of every thread. Enabled by default with Postgres and Valkey, disabled with SQLite.
+       */
+      cache?:
+        | boolean
+        | {
+            /**
+             * Seconds an entry is cached for, unless the read sets "cacheTtl".
+             */
+            ttl?: number;
+            /**
+             * The size of the cache of each thread, in bytes.
+             */
+            maxBytes?: number;
+          };
+      /**
+       * Milliseconds between the deletions of the expired entries. 0 disables them: expired entries are still never returned.
+       */
+      sweepInterval?: number;
+    };
+    /**
      * Durable Objects bindings, hosted classes and storage.
      */
     durableObjects?: {

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "services": { "OTHER": "other" },
+    "kvNamespaces": {
+      "OTHER_NAMESPACE": "other-namespace"
+    },
+    "kv": {
+      "store": "{PLT_TESTS_KV_STORE}",
+      "path": "{PLT_TESTS_KV_STORAGE}",
+      "blobs": "{PLT_TESTS_KV_BLOBS}",
+      "blobThreshold": 1024
+    }
+  }
+}

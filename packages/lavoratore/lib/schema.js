@@ -188,6 +188,76 @@ export const durableObjects = {
   additionalProperties: false
 }
 
+export const kvNamespaces = {
+  description:
+    'KV namespace bindings, mapping the binding name to the ID of the namespace, or to an object with the ID. Merged with the "kv_namespaces" property of the Wrangler configuration file. Bindings with the same ID use the same data, in every application using the same store.',
+  type: 'object',
+  additionalProperties: {
+    anyOf: [
+      { type: 'string' },
+      {
+        type: 'object',
+        properties: {
+          id: {
+            description: 'The ID of the namespace. Defaults to the "id" in the Wrangler configuration file, or to the binding name.',
+            type: 'string'
+          }
+        },
+        additionalProperties: false
+      }
+    ]
+  }
+}
+
+export const kv = {
+  description: 'The store of the KV namespaces.',
+  type: 'object',
+  properties: {
+    store: {
+      description:
+        'The store of the namespaces of every Watt instance: a Postgres URL, i.e. "postgres://user:password@host/database", whose "schema" and "tablePrefix" query parameters set where the tables are created ("public" and "plt_kv" by default), or a Valkey URL, i.e. "redis://host:6379" or "rediss://…", whose "keyPrefix" query parameter sets the prefix of the keys ("plt:kv" by default). Valkey must not be a cluster, and should run with "maxmemory-policy noeviction" and "appendonly yes". When missing, the namespaces are stored in SQLite databases in "path", for a single Watt instance.',
+      type: 'string'
+    },
+    path: {
+      description: 'The folder of the SQLite databases, relative to the application root, when "store" is not set. Applications using the same folder share the namespaces.',
+      type: 'string',
+      default: '.lavoratore/kv'
+    },
+    blobs: {
+      description:
+        'An S3 URL, i.e. "s3://bucket/prefix", storing the values larger than "blobThreshold", with the "region", "endpoint" and "forcePathStyle" query parameters of the S3 replicas of Durable Objects. Requires a Postgres or Valkey store. When missing, every value is stored in the store.',
+      type: 'string'
+    },
+    blobThreshold: {
+      description: 'The size in bytes above which values are stored in "blobs". Defaults to 1 MiB with Postgres, and 64 KiB with Valkey.',
+      type: 'integer',
+      minimum: 0
+    },
+    cache: {
+      description:
+        'The cache of the entries read by each thread. Writes drop the keys from the caches of every thread. Enabled by default with Postgres and Valkey, disabled with SQLite.',
+      anyOf: [
+        { type: 'boolean' },
+        {
+          type: 'object',
+          properties: {
+            ttl: { description: 'Seconds an entry is cached for, unless the read sets "cacheTtl".', type: 'integer', minimum: 30, default: 60 },
+            maxBytes: { description: 'The size of the cache of each thread, in bytes.', type: 'integer', minimum: 0, default: 67108864 }
+          },
+          additionalProperties: false
+        }
+      ]
+    },
+    sweepInterval: {
+      description: 'Milliseconds between the deletions of the expired entries. 0 disables them: expired entries are still never returned.',
+      type: 'integer',
+      minimum: 0,
+      default: 60000
+    }
+  },
+  additionalProperties: false
+}
+
 export const lavoratore = {
   type: 'object',
   properties: {
@@ -254,6 +324,8 @@ export const lavoratore = {
       type: 'array',
       items: { type: 'string' }
     },
+    kvNamespaces,
+    kv,
     durableObjects
   },
   default: {},
@@ -263,7 +335,7 @@ export const lavoratore = {
 const server = structuredClone(utilsSchemaComponents.server)
 delete server.properties.http2
 
-export const schemaComponents = { lavoratore, durableObjects }
+export const schemaComponents = { lavoratore, durableObjects, kvNamespaces, kv }
 
 export const schema = {
   $id: `https://schemas.platformatic.dev/@platformatic/lavoratore/${version}.json`,

@@ -23,6 +23,11 @@
       "import": "./lib/shims/workers.js",
       "default": "./lib/shims/workers.js"
     },
+    "./kv": {
+      "types": "./lib/kv/index.d.ts",
+      "import": "./lib/kv/index.js",
+      "default": "./lib/kv/index.js"
+    },
     "./durable": "./lib/durable/index.js",
     "./package.json": "./package.json",
     "./schema.json": "./schema.json"
@@ -60,6 +65,7 @@
     "iovalkey": "^0.4.0",
     "json5": "^2.2.3",
     "light-my-request": "^6.0.0",
+    "postgres": "^4.0.0",
     "ws": "^8.22.0"
   },
   "devDependencies": {
@@ -69,7 +75,6 @@
     "@platformatic/runtime": "^3.75.0",
     "cleaner-spec-reporter": "^2.0.0",
     "json-schema-to-typescript": "^16.0.0",
-    "postgres": "^4.0.0",
     "tstyche": "^7.0.0",
     "typescript": "~7.0.0",
     "undici": "^8.0.0"

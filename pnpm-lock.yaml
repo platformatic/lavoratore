@@ -217,6 +217,9 @@ importers:
       light-my-request:
         specifier: ^6.0.0
         version: 6.8.0
+      postgres:
+        specifier: ^4.0.0
+        version: 4.0.0
       ws:
         specifier: ^8.22.0
         version: 8.22.1
@@ -236,9 +239,6 @@ importers:
       json-schema-to-typescript:
         specifier: ^16.0.0
         version: 16.0.0
-      postgres:
-        specifier: ^4.0.0
-        version: 4.0.0
       tstyche:
         specifier: ^7.0.0
         version: 7.2.5(typescript@7.0.2)
