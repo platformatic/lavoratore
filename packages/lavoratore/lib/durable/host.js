@@ -10,6 +10,7 @@ import { PortAdapter } from '../port.js'
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
 import { ClusterNode } from './cluster.js'
 import { kOwnershipLost, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
+import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey } from './ids.js'
 import { Instance, instanceStorage } from './instance.js'
 import { DurableObjectId } from './namespace.js'
@@ -132,6 +133,7 @@ export class DurableObjectHost {
   #unsubscribeWorkers
   #renewing
   #lastRenewal
+  #hibernations
 
   constructor ({ config, module, env, exports, logger, metrics, router }) {
     this.#config = config
@@ -144,6 +146,7 @@ export class DurableObjectHost {
     this.#router = router
     this.#key = config.getApplicationKey(config.application)
     this.#instances = new Map()
+    this.#hibernations = new Map()
     this.#releasing = new Set()
     this.#closing = false
     this.#renewing = false
@@ -156,6 +159,11 @@ export class DurableObjectHost {
 
   get instances () {
     return this.#instances.values()
+  }
+
+  // The records of the objects which were evicted while their hibernatable WebSockets stay open
+  get hibernated () {
+    return Array.from(this.#hibernations.values()).filter(record => record.hibernated)
   }
 
   async start () {
@@ -206,7 +214,7 @@ export class DurableObjectHost {
         key: this.#config.getClusterKey(),
         // Objects are spread evenly across the threads, so this estimates the load of the member. lavoratore-caposquadra
         // sums the active instances of all the threads instead.
-        getLoad: () => this.#instances.size * Math.max(getMessaging().getWorkers(this.#application).length, 1),
+        getLoad: () => (this.#instances.size + this.hibernated.length) * Math.max(getMessaging().getWorkers(this.#application).length, 1),
         join: placement.caposquadra ? () => joinCaposquadra(this.#config) : null
       })
     }
@@ -324,6 +332,10 @@ export class DurableObjectHost {
     await Promise.race([Promise.all(idle), timeout])
     await Promise.all(instances.map(instance => this.#evict(instance, 'shutdown')))
 
+    for (const record of this.#hibernations.values()) {
+      this.#dropHibernation(record)
+    }
+
     // The WebSockets of the instances were closed with 1012: let the callers receive the close
     await Promise.race([flushWebSocketCloses(), sleep(1000, null, { ref: false })])
 
@@ -404,6 +416,12 @@ export class DurableObjectHost {
   }
 
   #activate (record, id, name, key) {
+    const hibernation = this.#hibernations.get(key)
+
+    if (hibernation) {
+      hibernation.hibernated = false
+    }
+
     const instance = new Instance({
       record,
       objectKey: key,
@@ -426,6 +444,7 @@ export class DurableObjectHost {
       onAlarmChange: (instance, time) =>
         this.#background(() => this.#updateAlarmIndex(instance, time), 'Cannot update the alarm index of a Durable Object.', instance.objectKey),
       renewLease: instance => this.#renewLease(instance),
+      hibernation: (instance, create) => this.#hibernationRecord(instance, create),
       replicate: this.#replication ? (instance, options) => this.#replicate(instance, options) : null
     })
 
@@ -449,6 +468,9 @@ export class DurableObjectHost {
           throw misrouted(key, owner.memberId)
         }
       }
+
+      // The last writes of the hibernated instance are replicated before the object is activated again
+      await this.#hibernations.get(key)?.releasing
 
       let token = await this.#acquireLease(instance)
       const path = this.#databasePath(record, id)
@@ -580,6 +602,13 @@ export class DurableObjectHost {
 
   // Replicates the last writes of an evicted instance, then releases its lease
   async #release (instance) {
+    const { objectKey } = instance
+
+    await this.#replicateLast(instance)
+    await this.#releaseLease(objectKey)
+  }
+
+  async #replicateLast (instance) {
     const { objectKey, record } = instance
 
     try {
@@ -589,7 +618,9 @@ export class DurableObjectHost {
       const level = err.code === kOwnershipLost ? 'debug' : 'error'
       this.#logger[level]({ err: ensureLoggableError(err), objectKey }, 'Cannot replicate the last writes of a Durable Object.')
     }
+  }
 
+  async #releaseLease (objectKey) {
     try {
       await this.#registry.releaseLease(objectKey, this.#owner)
     } catch (err) {
@@ -598,11 +629,28 @@ export class DurableObjectHost {
   }
 
   #evict (instance, reason) {
+    const record = this.#hibernations.get(instance.objectKey)
+
+    // An idle object whose hibernatable WebSockets are open hibernates: the host keeps its record and its lease, so
+    // the next event activates it again on this thread. Any other eviction closes the sockets.
+    const hibernate = reason === 'idle' && !this.#closing && record?.size > 0 && !instance.closing
+
+    if (record && !hibernate) {
+      this.#dropHibernation(record)
+    }
+
     return instance.close(() => {
       if (instance.token !== null) {
-        const releasing = this.#release(instance)
+        const releasing = hibernate ? this.#replicateLast(instance) : this.#release(instance)
         this.#releasing.add(releasing)
         releasing.finally(() => this.#releasing.delete(releasing))
+
+        if (hibernate) {
+          record.hibernated = true
+          record.token = instance.token
+          record.leaseValidUntil = instance.leaseValidUntil
+          record.releasing = releasing
+        }
       }
 
       if (this.#instances.get(instance.objectKey) === instance) {
@@ -613,6 +661,107 @@ export class DurableObjectHost {
         this.#metrics.evicted(instance.record.className, reason)
       }
     })
+  }
+
+  // The record of the hibernatable WebSockets of an instance, created by the first ctx.acceptWebSocket()
+  #hibernationRecord (instance, create) {
+    const { objectKey } = instance
+    let record = this.#hibernations.get(objectKey)
+
+    if (!record && create) {
+      if (instance.closing) {
+        throw new Error('The Durable Object is being evicted.')
+      }
+
+      record = new HibernationRecord({
+        objectKey,
+        className: instance.record.className,
+        id: instance.id.toString(),
+        name: instance.id.name,
+        onEvent: (record, ws, type, args) => this.#deliverWebSocketEvent(record, ws, type, args),
+        onLost: record => this.#dropHibernation(record)
+      })
+
+      this.#hibernations.set(objectKey, record)
+    }
+
+    return record ?? null
+  }
+
+  // Closes the WebSockets of an object whose ownership the host gives up, with 1012 as on Cloudflare, and releases the
+  // lease if the object was hibernated
+  #dropHibernation (record) {
+    if (this.#hibernations.get(record.objectKey) === record) {
+      this.#hibernations.delete(record.objectKey)
+    }
+
+    if (record.dropped) {
+      return
+    }
+
+    record.close(1012, 'Durable Object reset')
+
+    if (record.hibernated && record.token !== null) {
+      record.hibernated = false
+
+      const releasing = Promise.resolve(record.releasing).then(() => this.#releaseLease(record.objectKey))
+      this.#releasing.add(releasing)
+      releasing.finally(() => this.#releasing.delete(releasing))
+    }
+  }
+
+  // Delivers the events of hibernatable WebSockets through the input and output gates of the instance, activating it
+  // first if it hibernated. Activations are chained, so the events of the object start in order.
+  async #deliverWebSocketEvent (record, ws, type, args) {
+    const activation = record.queue.then(() => {
+      if (record.dropped) {
+        return null
+      }
+
+      return this.#getInstance(record.className, record.id, record.name, true)
+    })
+
+    record.queue = activation.then(
+      () => {},
+      () => {}
+    )
+
+    let instance
+
+    try {
+      instance = await activation
+    } catch (err) {
+      this.#logger.warn({ err: ensureLoggableError(err), objectKey: record.objectKey }, 'Cannot activate a Durable Object to deliver a WebSocket event.')
+      this.#dropHibernation(record)
+      return
+    }
+
+    if (!instance || record.dropped) {
+      return
+    }
+
+    const namespace = instance.record.className
+    const start = process.hrtime.bigint()
+    let timer
+
+    try {
+      const event = instance.webSocketEvent(type, ws, args)
+
+      // The handler cannot be interrupted: the host stops waiting for it
+      const timeout = record.eventTimeout
+        ? new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`The WebSocket event handler did not complete in ${record.eventTimeout} milliseconds.`)), record.eventTimeout)
+        })
+        : null
+
+      await (timeout ? Promise.race([event, timeout]) : event)
+      this.#metrics.called(namespace, 'success', start)
+    } catch (err) {
+      this.#metrics.called(namespace, 'error', start)
+      this.#logger.error({ err: ensureLoggableError(err), objectKey: record.objectKey }, 'A WebSocket event handler of a Durable Object failed.')
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   #isOwner (id) {
@@ -631,6 +780,12 @@ export class DurableObjectHost {
   // When workers are added or removed, objects whose owner changed are drained: new calls are rejected, so callers
   // retry on the new owner, which acquires the lease once this thread has released it
   #rebalance () {
+    for (const record of this.hibernated) {
+      if (!this.#isOwner(record.id)) {
+        this.#dropHibernation(record)
+      }
+    }
+
     for (const instance of this.#instances.values()) {
       if (instance.draining || instance.closing || this.#isOwner(instance.id.toString())) {
         continue
@@ -652,7 +807,8 @@ export class DurableObjectHost {
     const instances = []
     const expiring = []
 
-    for (const instance of this.#instances.values()) {
+    // Hibernated objects keep their lease, so that their next WebSocket event activates them on this thread
+    for (const instance of [...this.#instances.values(), ...this.hibernated]) {
       if (instance.token === null || instance.closing) {
         continue
       }

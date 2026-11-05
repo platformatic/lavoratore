@@ -110,14 +110,44 @@ class DurableObjectState {
     throw this.#instance.abort(reason)
   }
 
-  acceptWebSocket = notSupported('WebSocket hibernation')
-  getWebSockets = notSupported('WebSocket hibernation')
-  getTags = notSupported('WebSocket hibernation')
-  setWebSocketAutoResponse = notSupported('WebSocket hibernation')
-  getWebSocketAutoResponse = notSupported('WebSocket hibernation')
-  getWebSocketAutoResponseTimestamp = notSupported('WebSocket hibernation')
-  setHibernatableWebSocketEventTimeout = notSupported('WebSocket hibernation')
-  getHibernatableWebSocketEventTimeout = notSupported('WebSocket hibernation')
+  // The WebSocket Hibernation API: the record is kept by the host, see HibernationRecord
+  acceptWebSocket (ws, tags) {
+    this.#instance.hibernation(true).accept(ws, tags)
+  }
+
+  getWebSockets (tag) {
+    return this.#instance.hibernation(false)?.getWebSockets(tag) ?? []
+  }
+
+  getTags (ws) {
+    const record = this.#instance.hibernation(false)
+
+    if (!record) {
+      throw new TypeError('getTags() can only be called on a WebSocket accepted with ctx.acceptWebSocket().')
+    }
+
+    return record.getTags(ws)
+  }
+
+  setWebSocketAutoResponse (pair) {
+    this.#instance.hibernation(true).setAutoResponse(pair)
+  }
+
+  getWebSocketAutoResponse () {
+    return this.#instance.hibernation(false)?.autoResponse ?? null
+  }
+
+  getWebSocketAutoResponseTimestamp (ws) {
+    return this.#instance.hibernation(false)?.getAutoResponseTimestamp(ws) ?? null
+  }
+
+  setHibernatableWebSocketEventTimeout (timeout) {
+    this.#instance.hibernation(true).setEventTimeout(timeout)
+  }
+
+  getHibernatableWebSocketEventTimeout () {
+    return this.#instance.hibernation(false)?.eventTimeout ?? null
+  }
 }
 
 export class Instance {
@@ -174,6 +204,7 @@ export class Instance {
     onAlarmChange,
     renewLease,
     replicate = null,
+    hibernation = () => null,
     limits = defaultLimits,
     metrics = noopMetrics
   }) {
@@ -190,6 +221,7 @@ export class Instance {
     this.#onAlarmChange = onAlarmChange
     this.#renewLease = renewLease
     this.#replicate = replicate
+    this.hibernation = create => hibernation(this, create)
     this.#commits = 0
     this.#replicated = 0
     this.#replicating = null
@@ -429,6 +461,26 @@ export class Instance {
       }
 
       return object[method](...args)
+    })
+  }
+
+  // Delivers an event of a WebSocket accepted with ctx.acceptWebSocket() to webSocketMessage, webSocketClose or
+  // webSocketError
+  webSocketEvent (type, ws, args) {
+    return this.dispatch(() => {
+      const method = type === 'message' ? 'webSocketMessage' : type === 'close' ? 'webSocketClose' : 'webSocketError'
+      const handler = this.#object[method]
+
+      if (typeof handler !== 'function') {
+        // Closes and errors are optional, as on Cloudflare
+        if (type === 'message') {
+          throw new Error('The Durable Object does not implement the "webSocketMessage" handler.')
+        }
+
+        return
+      }
+
+      return handler.call(this.#object, ws, ...args)
     })
   }
 

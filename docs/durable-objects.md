@@ -233,7 +233,7 @@ All the `replication` options are optional.
 
 - **Input gates**: no other call is delivered to the object while a storage operation, a `blockConcurrencyWhile()` callback or a `transaction()` is in progress. Calls can still interleave at other `await` points, such as `fetch()`.
 - **Output gates**: results, `fetch()` requests and WebSocket messages sent by the object are released only after the preceding writes are committed, and replicated when the objects are replicated.
-- An object is evicted after `idleTimeout` milliseconds with no calls in flight, no pending `ctx.waitUntil()` promises and no running alarm.
+- An object is evicted after `idleTimeout` milliseconds with no calls in flight, no pending `ctx.waitUntil()` promises, no running alarm and no open WebSocket accepted with `ws.accept()`.
 - When `blockConcurrencyWhile()` throws, a write fails or `ctx.abort()` is called, the instance is reset: pending writes are discarded and the next call activates a new instance.
 - When the application stops, calls in flight are allowed to complete for up to `placement.leaseTtl` milliseconds.
 
@@ -272,6 +272,62 @@ The [chat room fixture](../packages/lavoratore/test/fixtures/chat/services/chat/
 - Objects can also connect to other servers, with `fetch()` and `Upgrade: websocket` or with `new WebSocket(url)`, as Workers do.
 - Listeners run inside the object, so the messages they send wait for the output gate, like results: they are sent once the writes made before them are committed, and replicated when the objects are replicated. Unlike on Cloudflare, the events of the WebSocket are not held by the input gate.
 - Between members, Cap'n Web encodes binary messages in base64 and limits each message to 32 MiB of text, so binary messages larger than about 24 MiB cannot cross members.
+
+### Hibernation
+
+With the [WebSocket Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/#websocket-hibernation-api), an object accepts the WebSocket with `ctx.acceptWebSocket()` instead of `ws.accept()`, and receives its events in methods of the class. It can then be evicted while its WebSockets stay open, and is activated again by their next event. A hibernating chat room:
+
+```js
+import { DurableObject } from 'cloudflare:workers'
+
+export class ChatRoom extends DurableObject {
+  constructor (ctx, env) {
+    super(ctx, env)
+
+    // Answered without activating the object
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
+  }
+
+  fetch (request) {
+    const name = new URL(request.url).searchParams.get('name')
+    const [client, server] = Object.values(new WebSocketPair())
+
+    this.ctx.acceptWebSocket(server, [`user:${name}`])
+    server.serializeAttachment({ name })
+
+    return new Response(null, { status: 101, webSocket: client })
+  }
+
+  webSocketMessage (ws, message) {
+    const { name } = ws.deserializeAttachment()
+
+    for (const socket of this.ctx.getWebSockets()) {
+      socket.send(JSON.stringify({ from: name, text: message }))
+    }
+  }
+
+  webSocketClose (ws, code, reason, wasClean) {
+    ws.close(code, reason)
+  }
+}
+```
+
+The complete example is the [hibernating chat room fixture](../packages/lavoratore/test/fixtures/websocket-hibernation/services/chat/src/index.js) of the tests.
+
+| API | Notes |
+| --- | --- |
+| `ctx.acceptWebSocket(ws, tags?)` | `ws` is the server end of a pair, not accepted yet. At most 10 tags of at most 256 characters, and at most 32,768 WebSockets per object. |
+| `ctx.getWebSockets(tag?)` | The open WebSockets accepted by the object, optionally only those with the tag. |
+| `ctx.getTags(ws)` | The tags of a WebSocket accepted with `ctx.acceptWebSocket()`. |
+| `ctx.setWebSocketAutoResponse(pair?)`, `ctx.getWebSocketAutoResponse()` | Messages equal to `pair.request` are answered with `pair.response` without activating the object, or delivering the message. `WebSocketRequestResponsePair` is a global, and both strings are limited to 2,048 characters. |
+| `ctx.getWebSocketAutoResponseTimestamp(ws)` | The `Date` of the last automatic response sent on the WebSocket, or `null`. |
+| `ctx.setHibernatableWebSocketEventTimeout(ms?)`, `ctx.getHibernatableWebSocketEventTimeout()` | Up to 7 days. Handlers cannot be interrupted: after the timeout, the event is reported as failed, but the handler keeps running. |
+| `ws.serializeAttachment(value)`, `ws.deserializeAttachment()` | A value stored with the WebSocket, which survives hibernation, serialized with the structured clone algorithm. At most 16 KiB serialized. |
+| `webSocketMessage(ws, message)`, `webSocketClose(ws, code, reason, wasClean)`, `webSocketError(ws, error)` | Called for the events of the WebSockets. They are events of the object, like calls: they go through the input and output gates, count towards the queue limits and are measured by `lavoratore_do_event_cpu_seconds`. `webSocketMessage` is required. |
+
+- An object whose only open WebSockets were accepted with `ctx.acceptWebSocket()` is evicted after `idleTimeout`, like any other: its instance and its storage are closed, and the constructor runs again when it is activated by the next event. `ctx.getWebSockets()` then returns the same WebSockets, with their tags and attachments.
+- While an object hibernates, its thread keeps its lease, so the events of its WebSockets, and any call to the object, are delivered to the same thread. Hibernated objects count towards the load of the member, and are reported by the `lavoratore_do_hibernated_instances` metric. The lease is released when the last WebSocket closes and the object is evicted.
+- When the thread gives up the object, because the application stops, the workers change, or the lease is lost, the WebSockets are closed with 1012, as when an object is reset.
 
 ## Alarms
 
@@ -322,6 +378,7 @@ The following metrics are added to the application metrics:
 | Metric | Type |
 | --- | --- |
 | `lavoratore_do_active_instances{namespace}` | gauge |
+| `lavoratore_do_hibernated_instances{namespace}` | gauge: objects evicted while their hibernatable WebSockets are open |
 | `lavoratore_do_storage_bytes{namespace}` | gauge |
 | `lavoratore_do_activations_total{namespace}` | counter |
 | `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `shutdown`, `rebalance`, `lease_lost`, `abort`, `error`) |
@@ -342,7 +399,7 @@ The following metrics are added to the application metrics:
 
 - Without a replica, the data of an object is stored only on the volume of its member. Losing the volume loses the data.
 - The `coordinator` placement requires Linux.
-- The WebSocket Hibernation API (`ctx.acceptWebSocket()` and the related methods) is not supported.
+- WebSockets are closed whenever the owner of their object changes, since the connection to the client is not moved.
 - Point in time recovery (`getBookmarkForTime()` and related methods) is not supported.
 - `jurisdiction()` and `locationHint` are accepted and ignored.
 - Stubs support method calls, and calling methods on returned stubs (`stub.getCounter().increment()`), but not reading properties.

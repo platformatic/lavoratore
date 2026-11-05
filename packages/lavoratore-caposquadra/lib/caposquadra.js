@@ -5,7 +5,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 
 const liveStatuses = new Set(['starting', 'started'])
-const loadMetric = 'lavoratore_do_active_instances'
+// Hibernated objects hold their lease, so they count as load too
+const loadMetrics = new Set(['lavoratore_do_active_instances', 'lavoratore_do_hibernated_instances'])
 const alarmMaxPollInterval = 1000
 const rejoinAttempts = 20
 const rejoinDelay = 250
@@ -231,7 +232,7 @@ export class Caposquadra {
     }
 
     for (const metric of metrics ?? []) {
-      if (metric.name !== loadMetric) {
+      if (!loadMetrics.has(metric.name)) {
         continue
       }
 
