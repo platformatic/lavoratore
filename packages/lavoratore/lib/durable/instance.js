@@ -1,13 +1,12 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { AsyncLocalStorage } from 'node:async_hooks'
 import { defaultLimits } from './config.js'
 import { aborted, kOwnershipLost, overloaded } from './errors.js'
+import { instanceStorage, outputGate } from './gate.js'
 import { noopMetrics } from './metrics.js'
 import { kClose, kOnClosed, setWebSocketHooks } from '../shims/websocket.js'
 import { ObjectStorage } from './storage.js'
 
-// The Durable Object instance running the current code, used by the output gate
-export const instanceStorage = new AsyncLocalStorage()
+export { instanceStorage }
 
 // As on Cloudflare, the WebSockets of an object are closed with 1012 (service restart) when it is reset or evicted
 const resetCode = 1012
@@ -16,7 +15,7 @@ const resetReason = 'Durable Object reset'
 // WebSockets accepted by an object belong to it, and the messages it sends wait for its output gate
 setWebSocketHooks({
   accepted: ws => instanceStorage.getStore()?.trackWebSocket(ws),
-  outputGate: () => instanceStorage.getStore()?.outputGate() ?? null
+  outputGate
 })
 
 const notSupported = feature => () => {
@@ -562,7 +561,8 @@ export class Instance {
     this.#storage?.flush()
   }
 
-  // Used by WebSocket messages sent by the object: returns a promise when they must wait for replication
+  // Used by the calls and the WebSocket messages which leave the object: commits the pending writes, and returns a
+  // promise when they must also wait for replication
   outputGate () {
     this.flush()
 

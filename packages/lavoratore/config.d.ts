@@ -1095,6 +1095,12 @@ export interface PlatformaticLavoratoreConfig {
      */
     workerLoaders?: string[];
     /**
+     * R2 bucket bindings, mapping the binding name to the URL of an S3 or S3-compatible bucket, i.e. "s3://bucket/prefix", whose "region", "endpoint" and "forcePathStyle" query parameters configure S3-compatible stores. Credentials come from the standard AWS environment variables, files and roles. Overrides the bucket of the bindings in the "r2_buckets" property of the Wrangler configuration file, which otherwise use the S3 bucket named "bucket_name".
+     */
+    r2Buckets?: {
+      [k: string]: string;
+    };
+    /**
      * Milliseconds after which an idle dynamic Worker is stopped. Set to 0 to never stop them.
      */
     dynamicWorkerIdleTimeout?: number;
@@ -1222,7 +1228,7 @@ export interface PlatformaticLavoratoreConfig {
          */
         memberId?: string;
         /**
-         * The URL other Watt instances use to reach this one, i.e. "ws://pod-0.objects:3043". Defaults to the hostname and the listening port.
+         * The URL other Watt instances use to reach this one, i.e. "ws://pod-0.objects:3043". Defaults to the first external IPv4 address, the pod IP in Kubernetes, and the listening port.
          */
         address?: string;
         /**

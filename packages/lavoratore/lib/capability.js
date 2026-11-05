@@ -19,6 +19,7 @@ import { dirname, resolve } from 'node:path'
 import { resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
 import { toRequest, writeResponse } from './http.js'
 import { resolveKVConfig, resolveKVNamespaces } from './kv/config.js'
+import { resolveR2Buckets } from './r2/config.js'
 import { WorkerRunner } from './runner.js'
 import { version } from './schema.js'
 import { UpgradeHandler, writeRawError, writeRawResponse } from './websocket.js'
@@ -141,6 +142,7 @@ export class LavoratoreCapability extends BaseCapability {
 
     const kvNamespaces = resolveKVNamespaces({ wrangler, options: options.kvNamespaces })
     const kv = Object.keys(kvNamespaces).length > 0 ? resolveKVConfig({ root: this.root, options: options.kv }) : null
+    const r2Buckets = resolveR2Buckets(wrangler.r2_buckets, options.r2Buckets)
 
     let durableObjects = null
 
@@ -167,6 +169,7 @@ export class LavoratoreCapability extends BaseCapability {
       vars,
       services,
       loaders,
+      r2Buckets,
       dynamicWorkerIdleTimeout: options.dynamicWorkerIdleTimeout,
       durableObjects,
       kvNamespaces,

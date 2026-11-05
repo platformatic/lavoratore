@@ -1,9 +1,16 @@
 {
   "name": "@platformatic/lavoratore",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Platformatic Lavoratore Capability",
   "main": "index.js",
   "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "config.d.ts",
+    "schema.json",
+    "lib"
+  ],
   "type": "module",
   "exports": {
     ".": {
@@ -21,7 +28,9 @@
       "import": "./lib/kv/index.js",
       "default": "./lib/kv/index.js"
     },
-    "./*": "./*"
+    "./durable": "./lib/durable/index.js",
+    "./package.json": "./package.json",
+    "./schema.json": "./schema.json"
   },
   "scripts": {
     "test": "pnpm test:types && node --test --test-reporter=cleaner-spec-reporter --test-concurrency=1 --test-timeout=300000 test/*.test.js",

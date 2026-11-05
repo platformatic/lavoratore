@@ -28,6 +28,7 @@ Supported object properties:
 - **`main`**: The Worker entrypoint, relative to the application root. Overrides `main` from the Wrangler configuration file. When missing in both, it is [autodetected](overview.md#entrypoint).
 - **`vars`**: Additional variables exposed via the `env` object. They take precedence over `vars` from the Wrangler configuration file and `.dev.vars`.
 - **`services`**: Service bindings, as an object mapping the binding name to the ID of a Watt application, or to an object with the `service` (the application ID) and `entrypoint` (a named entrypoint for [RPC](overview.md#rpc-between-workers)) properties. Merged with `services` from the Wrangler configuration file, taking precedence.
+- **`r2Buckets`**: [R2](r2.md) bucket bindings, as an object mapping the binding name to the URL of an S3 or S3-compatible bucket, i.e. `s3://bucket/prefix?endpoint=http://127.0.0.1:9000&region=us-east-1`. Credentials come from the AWS environment variables, files and roles. Merged with `r2_buckets` from the Wrangler configuration file, taking precedence: the bindings declared only there use the S3 bucket named `bucket_name`.
 - **`workerLoaders`**: Names of the [Worker Loader](overview.md#dynamic-workers) bindings. Merged with `worker_loaders` from the Wrangler configuration file.
 - **`dynamicWorkerIdleTimeout`**: Milliseconds after which an idle [dynamic Worker](overview.md#dynamic-workers) with no requests in flight is stopped. `0` disables it. Default: `60000`.
 - **`crons`**: Cron expressions which invoke the `scheduled` handler. Overrides `triggers.crons` from the Wrangler configuration file.
@@ -50,7 +51,7 @@ Supported object properties:
   - **`placement.redis`**: The URL of the Valkey (or Redis) server. Required by the `coordinator` placement.
   - **`placement.keyPrefix`**: The prefix of the Valkey keys. The application ID is appended to it. Default: `lavoratore`.
   - **`placement.memberId`**: The stable identity of this Watt instance. With local storage it must not change across restarts, i.e. the name of a StatefulSet pod. Default: the hostname.
-  - **`placement.address`**: The URL other Watt instances use to reach this one, i.e. `ws://objects-0.objects:3043`. HTTP URLs are accepted. Default: the hostname and `placement.listen.port`.
+  - **`placement.address`**: The URL other Watt instances use to reach this one, i.e. `ws://objects-0.objects:3043`. HTTP URLs are accepted. Default: the first external IPv4 address of the host, the pod IP in Kubernetes, and `placement.listen.port`; the hostname when there is no such address. Set it on hosts with several network interfaces or on IPv6-only clusters.
   - **`placement.listen`**: The `host` and `port` of the internal listener for the traffic between Watt instances, which every worker of the application binds. It must not be exposed publicly. Default: `{ "host": "0.0.0.0", "port": 3043 }`.
   - **`placement.strategy`**: How the Watt instance hosting a new object is chosen: `least-loaded`, `round-robin` or `random`. Default: `least-loaded`.
   - **`placement.caposquadra`**: The ID of the application running `@platformatic/lavoratore-caposquadra` (see [lavoratore-caposquadra](durable-objects.md#lavoratore-caposquadra)). When set, the application must exist. Default: `lavoratore-caposquadra`, used when the Watt instance has it.

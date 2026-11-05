@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto'
-import { hostname } from 'node:os'
+import { hostname, networkInterfaces } from 'node:os'
 import { resolve } from 'node:path'
 import { defaultCaposquadra } from './caposquadra.js'
 import { createApplicationKey, defaultSecret, namespaceKeyId } from './ids.js'
@@ -59,6 +59,21 @@ function resolveReplication (storage = {}) {
   return { url: storage.replica, application: storage.replication ?? 'lavoratore-replication' }
 }
 
+// The host other members reach this one at, when placement.address is not set: the first external IPv4 address,
+// which is the pod IP in Kubernetes, and works for Deployments as well as StatefulSets. The hostname only resolves
+// for the pods of a StatefulSet with a headless Service, so it is the fallback when there is no such address.
+export function defaultMemberHost (interfaces = networkInterfaces(), fallback = hostname()) {
+  for (const entries of Object.values(interfaces)) {
+    for (const entry of entries ?? []) {
+      if (entry.family === 'IPv4' && !entry.internal) {
+        return entry.address
+      }
+    }
+  }
+
+  return fallback
+}
+
 // Placement of objects across the members (Watt instances) of an application, see ClusterNode. The member is run by
 // lavoratore-caposquadra when the Watt instance has it, and by the threads of the application otherwise.
 function resolvePlacement (placement = {}, replicated, applications) {
@@ -78,7 +93,7 @@ function resolvePlacement (placement = {}, replicated, applications) {
 
   const listen = { host: placement.listen?.host ?? '0.0.0.0', port: Number(placement.listen?.port ?? 3043) }
   const memberId = placement.memberId ?? hostname()
-  let address = placement.address ?? `ws://${hostname()}:${listen.port}`
+  let address = placement.address ?? `ws://${defaultMemberHost()}:${listen.port}`
 
   // Addresses can be given as HTTP URLs
   address = address.replace(/^http(s?):/, 'ws$1:')
