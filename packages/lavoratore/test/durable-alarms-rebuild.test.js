@@ -91,10 +91,18 @@ async function runCommand (t, fixture) {
 test('the alarm index of the local placement is rebuilt from the databases of the objects', async t => {
   const storage = await mkdtemp(join(tmpdir(), 'lavoratore-do-'))
   process.env.PLT_TESTS_DO_STORAGE = storage
-  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
+
+  // after hooks run in the order they were added, so this one runs before the ones createRuntime adds: it closes the
+  // runtimes itself, since Windows cannot delete the databases they keep open
+  const runtimes = []
+  t.after(async () => {
+    await Promise.all(runtimes.map(({ runtime }) => runtime.close()))
+    await rm(storage, { recursive: true, force: true, maxRetries: 10 })
+  })
 
   // Two objects with an alarm, one which already ran its alarm, and one of another class
   const first = await createRuntime(t, 'durable')
+  runtimes.push(first)
   deepStrictEqual(await getJSON(first.url, '/objects/alarm/first/schedule?delay=600000'), { scheduled: true })
   deepStrictEqual(await getJSON(first.url, '/objects/alarm/second/schedule?delay=600000'), { scheduled: true })
   deepStrictEqual(await getJSON(first.url, '/objects/alarm/done/schedule?delay=0'), { scheduled: true })
@@ -130,7 +138,7 @@ test('the alarm index of the local placement is rebuilt from the databases of th
   ])
 
   // The alarms run without the objects being called
-  await createRuntime(t, 'durable')
+  runtimes.push(await createRuntime(t, 'durable'))
 
   ok(
     await waitFor(async () => Object.values(await storedAlarms(storage)).every(time => time === null), 20000),
