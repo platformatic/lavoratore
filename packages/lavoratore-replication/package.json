@@ -3,6 +3,11 @@
   "version": "0.2.0",
   "description": "Replication of Platformatic Lavoratore Durable Objects",
   "main": "index.js",
+  "files": [
+    "index.js",
+    "schema.json",
+    "lib"
+  ],
   "type": "module",
   "exports": {
     ".": "./index.js",

@@ -2,6 +2,7 @@
 // with status 101 carrying one of them.
 
 import { AsyncResource } from 'node:async_hooks'
+import { deserialize, serialize } from 'node:v8'
 
 const CONNECTING = 0
 const OPEN = 1
@@ -14,6 +15,13 @@ export const kClose = Symbol('plt.lavoratore.webSocket.close')
 export const kError = Symbol('plt.lavoratore.webSocket.error')
 export const kOnClosed = Symbol('plt.lavoratore.webSocket.onClosed')
 export const kSetConnection = Symbol('plt.lavoratore.webSocket.setConnection')
+export const kHibernate = Symbol('plt.lavoratore.webSocket.hibernate')
+export const kAccepted = Symbol('plt.lavoratore.webSocket.accepted')
+export const kSendInternal = Symbol('plt.lavoratore.webSocket.sendInternal')
+
+// As on Cloudflare
+export const maxAttachmentBytes = 16 * 1024
+const maxAutoResponseLength = 2048
 
 const kReceiveMessage = Symbol('plt.lavoratore.webSocket.receiveMessage')
 const kReceiveClose = Symbol('plt.lavoratore.webSocket.receiveClose')
@@ -122,6 +130,7 @@ export class WebSocket extends EventTarget {
   #url = null
   #protocol = ''
   #extensions = ''
+  #attachment = null
 
   constructor (token) {
     if (token !== kConstruct) {
@@ -194,6 +203,21 @@ export class WebSocket extends EventTarget {
     super.removeEventListener(type, this.#listeners.get(listener) ?? listener, options)
   }
 
+  // Values survive hibernation, since the WebSocket is kept by the host while the object is not active
+  serializeAttachment (value) {
+    const serialized = serialize(value)
+
+    if (serialized.length > maxAttachmentBytes) {
+      throw new RangeError(`The serialized attachment is ${serialized.length} bytes, larger than the limit of ${maxAttachmentBytes} bytes.`)
+    }
+
+    this.#attachment = serialized
+  }
+
+  deserializeAttachment () {
+    return this.#attachment === null ? null : deserialize(this.#attachment)
+  }
+
   accept () {
     if (this.#accepted) {
       throw new TypeError('The WebSocket has already been accepted.')
@@ -249,6 +273,24 @@ export class WebSocket extends EventTarget {
     this.#accepted = true
     this.#dispatch = event => this.dispatchEvent(event)
     this.#flush()
+  }
+
+  get [kAccepted] () {
+    return this.#accepted
+  }
+
+  // Accepts a WebSocket for the Hibernation API: its events are passed to handler rather than to listeners
+  [kHibernate] (handler) {
+    this.#accepted = true
+    this.#dispatch = handler
+    this.#flush()
+  }
+
+  // Sends a message bypassing the output gate, used for automatic responses
+  [kSendInternal] (data) {
+    if (!this.#closeRequested && !this.#closeSent) {
+      this.#peer?.[kReceiveMessage](toMessage(data))
+    }
   }
 
   // Sends a close frame to the other end without validating it, i.e. to forward the close of a network socket
@@ -435,6 +477,34 @@ export class WebSocketPair {
   }
 }
 
+// The automatic response of the Hibernation API: messages equal to request are answered with response, without waking
+// the object
+export class WebSocketRequestResponsePair {
+  #request
+  #response
+
+  constructor (request, response) {
+    if (typeof request !== 'string' || typeof response !== 'string') {
+      throw new TypeError('The request and the response of a WebSocketRequestResponsePair must be strings.')
+    }
+
+    if (request.length > maxAutoResponseLength || response.length > maxAutoResponseLength) {
+      throw new RangeError(`The request and the response of a WebSocketRequestResponsePair must be at most ${maxAutoResponseLength} characters.`)
+    }
+
+    this.#request = request
+    this.#response = response
+  }
+
+  get request () {
+    return this.#request
+  }
+
+  get response () {
+    return this.#response
+  }
+}
+
 // Responses with status 101. Node.js rejects the status, so a 101 Response is created as a 200 one with an own status,
 // and the socket is returned by the webSocket getter installed on the prototype.
 const kOriginalResponse = Symbol.for('plt.lavoratore.OriginalResponse')
@@ -549,7 +619,7 @@ export class GatedWebSocket extends OriginalWebSocket {
 
 Object.defineProperty(GatedWebSocket, 'name', { value: 'WebSocket' })
 
-// Installs WebSocketPair and the Response constructor in the current thread. The global WebSocket stays the client of
+// Installs WebSocketPair, WebSocketRequestResponsePair and the Response constructor in the current thread. The global WebSocket stays the client of
 // Node.js: it is replaced by a subclass whose messages wait for the output gate of Durable Objects.
 export function installWebSocketGlobals () {
   if (globalThis[kOriginalResponse]) {
@@ -570,4 +640,5 @@ export function installWebSocketGlobals () {
 
   globalThis.Response = Response
   globalThis.WebSocketPair = WebSocketPair
+  globalThis.WebSocketRequestResponsePair = WebSocketRequestResponsePair
 }

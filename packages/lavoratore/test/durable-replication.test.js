@@ -138,6 +138,28 @@ for (const backend of backends) {
     await again.runtime.close()
   })
 
+  test(`calls between Durable Objects wait for the output gate with replicated storage (${name})`, { skip: skipLocal }, async t => {
+    process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `gates-${randomUUID()}`)
+
+    const { start } = migrationsRuntime(t)
+    const first = await start('v1')
+
+    // Each call writes, then calls the other object (or itself) once the write is replicated
+    for (let i = 1; i <= 3; i++) {
+      deepStrictEqual(await first.json('/counter/a/relay?to=b'), { value: 2 * i - 1, other: 2 * i - 1 })
+      deepStrictEqual(await first.json('/counter/b/relay?to=a'), { value: 2 * i, other: 2 * i })
+    }
+
+    deepStrictEqual(await first.json('/counter/a/relay?to=a'), { value: 7, other: 8 })
+    await first.runtime.close()
+
+    // Every acknowledged write is in the replica
+    const restored = await start('v1')
+    strictEqual(await restored.increment('/counter/a/increment'), 9)
+    strictEqual(await restored.increment('/counter/b/increment'), 7)
+    await restored.runtime.close()
+  })
+
   test(`checkpoints keep the replication of Durable Objects incremental (${name})`, { skip: skipLocal }, async t => {
     const replicaUrl = await backend.isolate(t, backend.url, `checkpoints-${randomUUID()}`)
     const replica = await backend.connect(t, replicaUrl)

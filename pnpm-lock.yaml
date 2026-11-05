@@ -172,9 +172,15 @@ importers:
       neostandard:
         specifier: ^0.14.0
         version: 0.14.1(eslint@10.14.0(supports-color@7.2.0))(supports-color@7.2.0)(typescript@6.0.3)
+      semver:
+        specifier: ^7.8.5
+        version: 7.8.5
 
   packages/lavoratore:
     dependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3.1161.0
+        version: 3.1161.0
       '@iarna/toml':
         specifier: ^2.2.5
         version: 2.2.5

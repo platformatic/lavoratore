@@ -18,6 +18,7 @@ import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
 import { toRequest, writeResponse } from './http.js'
+import { resolveR2Buckets } from './r2/config.js'
 import { WorkerRunner } from './runner.js'
 import { version } from './schema.js'
 import { UpgradeHandler, writeRawError, writeRawResponse } from './websocket.js'
@@ -138,6 +139,8 @@ export class LavoratoreCapability extends BaseCapability {
 
     const loaders = new Set([...(wrangler.worker_loaders ?? []).map(({ binding }) => binding), ...(options.workerLoaders ?? [])])
 
+    const r2Buckets = resolveR2Buckets(wrangler.r2_buckets, options.r2Buckets)
+
     let durableObjects = null
 
     if (wrangler.durable_objects || wrangler.migrations || options.durableObjects) {
@@ -163,6 +166,7 @@ export class LavoratoreCapability extends BaseCapability {
       vars,
       services,
       loaders,
+      r2Buckets,
       dynamicWorkerIdleTimeout: options.dynamicWorkerIdleTimeout,
       durableObjects,
       prometheus: getPrometheus({ throwOnMissing: false }),

@@ -1,8 +1,8 @@
 # @platformatic/lavoratore-caposquadra
 
-Runs the coordinator members and the alarm schedulers of all the [`@platformatic/lavoratore`](../lavoratore) applications of a Watt instance, when their Durable Objects use the `coordinator` placement.
+Runs the coordinator members and the alarm schedulers of all the [`@platformatic/lavoratore`](https://github.com/platformatic/lavoratore/tree/main/packages/lavoratore) applications of a Watt instance, when their Durable Objects use the `coordinator` placement.
 
-It runs as its own Watt application, with no HTTP server and the `management` grant. See [lavoratore-caposquadra](../../docs/durable-objects.md#lavoratore-caposquadra).
+It runs as its own Watt application, with no HTTP server and the `management` grant. See [lavoratore-caposquadra](https://github.com/platformatic/lavoratore/blob/main/docs/durable-objects.md#lavoratore-caposquadra).
 
 ```json
 { "id": "lavoratore-caposquadra", "path": "./caposquadra", "management": true }
@@ -10,7 +10,7 @@ It runs as its own Watt application, with no HTTP server and the `management` gr
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-caposquadra/0.1.0.json",
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-caposquadra/0.1.1.json",
   "caposquadra": { "commandTimeout": 2000 }
 }
 ```

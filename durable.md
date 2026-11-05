@@ -1,6 +1,6 @@
 # Durable Objects in Lavoratore: Design
 
-Status: phases 0 to 4 implemented, phase 5 in progress
+Status: phases 0 to 5 implemented
 Scope: `@platformatic/lavoratore`, plus changes to `@platformatic/runtime`, `@platformatic/coordinator` and `@platformatic/sqlite-js-stream`
 
 Phase 0 shipped in Watt 3.75.0. Phase 1 (single node) is implemented in Lavoratore in #3, and phase 2 (multiple pods) in #4, on top of `@platformatic/coordinator` 0.5. The user documentation is in [`docs/durable-objects.md`](docs/durable-objects.md). This document describes the implementation where it exists, and the proposal for the later phases. Notes marked **Phase 1** or **Phase 2** describe how the implementation differs from the original proposal or narrows it.
@@ -238,7 +238,7 @@ export class ChatRoom extends DurableObject {
 | `abort(reason)` | Evicts the instance immediately. In-flight and queued calls fail with `reason`. |
 | `exports` | Loopback bindings, as for Workers. |
 | `props` | `{}` (Durable Objects have no props). |
-| `acceptWebSocket`, `getWebSockets`, … | Throw "not supported" until the Hibernation API of phase 5. |
+| `acceptWebSocket`, `getWebSockets`, … | The WebSocket Hibernation API, phase 5 ([§8.4](#84-websockets)). |
 
 ## 6. Identity
 
@@ -426,6 +426,7 @@ The listener between pods must not be exposed publicly. In addition, every WebSo
 - **Durable Objects.** Cap'n Web cannot carry a 101 Response. When the `fetch` handler of an object returns one, the owner sends `{ status, statusText, headers, socket }` instead, where `socket` is an `RpcTarget` around the end of the pair, with `send(data)`, `close(code, reason, wasClean)` and `subscribe(listener)`. The stub on the caller passes an `RpcTarget` listener with `message`, `close` and `error`, and returns a 101 Response whose `webSocket` is the end of a local pair wired to the remote one. The network connection stays on the thread which received the upgrade.
 - **Broken sessions.** When the session of the caller breaks, Cap'n Web disposes the exports of the session, so the owner sees the socket disposed and closes its end with 1006. The reverse does not propagate through intermediaries: a stub proxied by a thread whose session to the owner broke is not reported as broken to the caller. Every thread which forwards the result (the router of the caller and of a forwarding member, and the cluster node) wraps the socket in a relay, which closes the listener with 1006 when its own session to the next hop breaks.
 - **Lifecycle.** Sockets accepted inside an object (`ws.accept()` in the async context of the instance) are tracked by the instance: they keep it from being evicted when idle, and are closed with 1012 when it is evicted or reset. Their listeners run in the async context of `accept()`, so the output gate applies to the messages they send and to their `fetch()` requests. The global `WebSocket` of the Worker thread is a subclass of the client of Node.js whose `send()` and `close()` wait for the output gate of the object running the caller, in order, so the client is gated too.
+- **Hibernation.** `ctx.acceptWebSocket()` accepts the server end in a mode where its events go to a `HibernationRecord` kept by the host per object, rather than to listeners. The record outlives the `Instance`: it holds the sockets (attachments are stored on them, serialized with `v8.serialize`), their tags, the automatic response and the event timeout. Automatic responses are answered by the record. Other events are delivered by the host through `Instance.dispatch`, after activating the object if needed; activations are chained per record, so the events start in order. An idle instance whose record has open sockets is evicted as usual, but the host replicates its last writes without releasing the lease, and renews the lease with those of the active instances, so the next event lands on this thread. Any other eviction, the rebalancing of a hibernated object, a lease lost while hibernated and shutdown close the sockets with 1012 and drop the record; a hibernated record whose last socket closes is woken to deliver `webSocketClose`, then evicted normally, which releases the lease. Hibernated objects are counted by `lavoratore_do_hibernated_instances`, which lavoratore-caposquadra adds to the load of the member.
 - **Not supported:** upgrades through service bindings, which use the mesh network of Watt, and through dynamic Workers, whose responses also cross Cap'n Web.
 
 ## 9. Storage
@@ -482,7 +483,7 @@ Each instance has a context tracked with `AsyncLocalStorage`.
 - **Input gate:** a new event (RPC call, `fetch`, alarm) is not started while a `blockConcurrencyWhile` callback or an explicit `transaction()` is pending, while an implicit transaction is open, or while an asynchronous storage operation (`ctx.storage.get()` and the like) is in progress. Asynchronous storage operations keep the gate closed until the next `setImmediate`, so the continuation of the `await` runs before any other event. Since storage calls are synchronous underneath, this reproduces Cloudflare's guarantee that storage operations never interleave with other events. Events can still interleave at other `await` points, such as `fetch()`.
   - **Phase 1:** waiting events re-check the gate synchronously right before starting, rather than being resumed by a single promise, so releasing the gate starts exactly one event and the others go back to waiting.
 - **Output gate:** RPC results and `fetch` responses produced by an instance are released only after the pending writes have committed. Outgoing `fetch()` calls made from inside an instance wait for the same commit: a wrapper installed around `globalThis.fetch` checks the `AsyncLocalStorage` context to do this. With local storage, the commit happens in a microtask, so the gate costs almost nothing. With replicated storage ([§9.5](#95-storage-backends)) it waits for replication.
-  - **Phase 1:** calls made from inside an instance to other Durable Objects or service bindings are not held by the output gate yet.
+  - Calls made from inside an instance to other Durable Objects (RPC and `stub.fetch()`) and through service bindings go through the same gate (`lib/durable/gate.js`), added after phase 5: the stubs of namespaces and service bindings check the `AsyncLocalStorage` context when a call is made. With local storage the pending writes are committed synchronously and the call leaves at once, so service binding calls keep Cap'n Web pipelining; when replication is pending, the call is issued once the writes are replicated, and its result is pipelined by Lavoratore, as for Durable Object stubs. Calls chained on a stub's result (`stub.getCounter().increment()`) are gated too, but calls on a stub the caller already awaited are plain Cap'n Web calls and are not held.
 
 ### 9.5 Storage backends
 
@@ -503,7 +504,7 @@ sqlite-js-stream reads a database's `-wal` file directly, turns the committed pa
 
 1. The implicit transaction commits locally (fsync), as with local storage.
 2. The host asks the replication thread of the pod to `sync()` the object. The replication thread builds the LTX file from the WAL and uploads it as a fenced write (below).
-3. The output gate opens when the upload is acknowledged. RPC results, `fetch` responses and outgoing `fetch()` calls of that turn are released only then, so every acknowledged write is in the replica. `ctx.storage.sync()` resolves at the same point.
+3. The output gate opens when the upload is acknowledged. RPC results, `fetch` responses, outgoing `fetch()` calls and calls to other objects and service bindings made after that turn are released only then, so every acknowledged write is in the replica. `ctx.storage.sync()` resolves at the same point.
 
 At most one `sync()` per object is in flight. Turns that commit meanwhile wait for the next one, which covers all of them (group commit), so a busy object costs one upload per round trip rather than one per turn. Reads and later turns are not blocked: only the release of outputs waits, as on Cloudflare.
 
@@ -750,9 +751,9 @@ Would be welcome:
 | **2. Multiple pods** (done) | Coordinator `Member`/`Registry` integration, Valkey leases, the internal WebSocket listener and gateway, routing retries, `orphanPolicy: wait/reassign`, distributed alarm index | Tests with 3 Watt instances and Valkey: no double activation under racing first touches, pod kill and restart with the same volume, network partition from Valkey (owner self-evicts before lease expiry) |
 | **3. Pod member and limits** (done, #7, #8, #25) | lavoratore-caposquadra, the pod's coordinator members with summed load and the alarm scheduler ([§7.4](#74-pod-member-lavoratore-caposquadra)), per-object limits on by default ([§9.7](#97-limits)) with the CPU time and overload metrics ([§14](#14-observability)), removal of the round-robin workaround now that platformatic/coordinator#55 is released | The phase 2 suite, plus: one heartbeat per application per pod with the load of all its workers, alarms delivered once with several applications per pod, every limit failing with Cloudflare's error |
 | **4. Replicated storage** (done, #6, #28, #29) | The sqlite-js-stream changes of [§15.3](#153-platformaticsqlite-js-stream) (all released in 0.3.0), the replication application of the pod, fenced uploads, group commit at the output gate, restore on activation, `orphanPolicy: restore`, `sync()` waiting for replication, incremental checkpoints, `deleted_classes` on replicas; Postgres and S3 | Pod and volume loss tests with no lost acknowledged writes, and a paused old owner whose uploads are rejected after a new owner restored the object |
-| **5. WebSockets** (in progress) | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
+| **5. WebSockets** (done, #39, #40) | WebSocket support in Lavoratore, then the Hibernation API on Durable Objects | Hibernating chat room example |
 
-Phase 1 also left a few items for later: the output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)), the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below.
+Phase 1 also left a few items for later: the alarm index rebuild command ([§11](#11-alarms)), OpenTelemetry spans ([§14](#14-observability)) and the fencing test below. The output gate on calls to other objects and service bindings ([§9.4](#94-input-and-output-gates)) was added after phase 5.
 
 ### Testing strategy
 
