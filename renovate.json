@@ -3,12 +3,15 @@
   "extends": [
     "config:recommended"
   ],
+  "minimumReleaseAge": "1 day",
+  "internalChecksFilter": "strict",
   "packageRules": [
     {
       "groupName": "Platformatic packages",
       "matchPackageNames": [
         "@platformatic/*"
-      ]
+      ],
+      "minimumReleaseAge": null
     }
   ]
 }
