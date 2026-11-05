@@ -23,7 +23,9 @@
       "import": "./lib/shims/workers.js",
       "default": "./lib/shims/workers.js"
     },
-    "./*": "./*"
+    "./durable": "./lib/durable/index.js",
+    "./package.json": "./package.json",
+    "./schema.json": "./schema.json"
   },
   "scripts": {
     "test": "pnpm test:types && node --test --test-reporter=cleaner-spec-reporter --test-concurrency=1 --test-timeout=300000 test/*.test.js",
