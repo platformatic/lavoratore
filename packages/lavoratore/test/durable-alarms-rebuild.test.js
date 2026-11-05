@@ -22,8 +22,10 @@ async function getJSON (url, path) {
   return payload
 }
 
+// The objects of a running runtime write to these databases while the test reads them: the busy timeout makes a read
+// wait for the writer, instead of failing with "database is locked"
 function query (path, sql) {
-  const db = new DatabaseSync(path)
+  const db = new DatabaseSync(path, { timeout: 5000 })
 
   try {
     return db.prepare(sql).all()
