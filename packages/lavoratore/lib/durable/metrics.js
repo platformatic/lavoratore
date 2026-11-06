@@ -114,8 +114,8 @@ export function createMetrics (prometheus) {
 
   const restores = metric(client.Counter, {
     name: 'lavoratore_do_restores_total',
-    help: 'Number of Durable Objects restored from their replica.',
-    labelNames: ['namespace']
+    help: 'Number of Durable Objects restored from their replica, fully or page by page (paged).',
+    labelNames: ['namespace', 'mode']
   })
 
   const eventCpu = metric(client.Histogram, {
@@ -154,8 +154,8 @@ export function createMetrics (prometheus) {
     replicated (namespace, start) {
       replication.observe({ namespace }, Number(process.hrtime.bigint() - start) / 1e9)
     },
-    restored (namespace) {
-      restores.inc({ namespace })
+    restored (namespace, paged = false) {
+      restores.inc({ namespace, mode: paged ? 'paged' : 'full' })
     },
     eventCpu (namespace, seconds) {
       eventCpu.observe({ namespace }, seconds)

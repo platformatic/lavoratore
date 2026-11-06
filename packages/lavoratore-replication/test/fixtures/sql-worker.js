@@ -1,0 +1,33 @@
+import { DatabaseSync } from 'node:sqlite'
+import { parentPort, workerData } from 'node:worker_threads'
+
+// Opens a database as a Durable Object host does, on another thread than the replicator, which serves the pages of a
+// database restored page by page. The database is opened by the first message, so that the worker can start before
+// the database is restored. Messages: { id, sql } replies { id, rows }, { id, exec } replies { id }, and
+// { id, close: true } closes the database. Failures reply { id, error }.
+let db = null
+
+function open () {
+  if (!db) {
+    db = new DatabaseSync(workerData.uri)
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0')
+  }
+
+  return db
+}
+
+parentPort.on('message', ({ id, sql, exec, close }) => {
+  try {
+    if (close) {
+      db?.close()
+      parentPort.postMessage({ id })
+    } else if (exec) {
+      open().exec(exec)
+      parentPort.postMessage({ id })
+    } else {
+      parentPort.postMessage({ id, rows: open().prepare(sql).all() })
+    }
+  } catch (err) {
+    parentPort.postMessage({ id, error: err.message })
+  }
+})

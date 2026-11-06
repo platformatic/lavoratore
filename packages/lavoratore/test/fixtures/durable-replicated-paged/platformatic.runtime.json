@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/runtime/3.0.0.json",
+  "entrypoint": "objects",
+  "applications": [
+    {
+      "id": "objects",
+      "path": "./services/objects"
+    },
+    {
+      "id": "lavoratore-replication",
+      "path": "./services/replication"
+    }
+  ],
+  "restartOnError": false
+}

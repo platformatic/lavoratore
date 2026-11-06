@@ -87,7 +87,12 @@ export class ObjectStorage {
   // and hasAlarmHandler.
   //
   // With replicated storage, the WAL is checkpointed only by checkpoint(), once its content was replicated.
-  constructor ({ path, token, objectKey, sql = true, replicated = false, limits = defaultLimits, hooks = {} }) {
+  //
+  // uri, when set, is the URI to open the database with instead of its path: that of the paged VFS of sqlite-js-stream,
+  // for a database the replication application restores page by page. A query then waits for the pages it reads which
+  // are not restored yet, blocking the thread for a round trip to the replica; one that cannot get them fails, which
+  // resets the instance.
+  constructor ({ path, uri = null, token, objectKey, sql = true, replicated = false, limits = defaultLimits, hooks = {} }) {
     mkdirSync(dirname(path), { recursive: true })
 
     this.#path = path
@@ -112,7 +117,7 @@ export class ObjectStorage {
     this.#alarmDirty = false
     this.#failure = null
 
-    this.#db = new DatabaseSync(path)
+    this.#db = new DatabaseSync(uri ?? path)
 
     try {
       this.#db.exec(

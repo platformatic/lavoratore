@@ -1,4 +1,5 @@
 import { Replica } from '@platformatic/sqlite-js-stream'
+import { databaseUri } from '@platformatic/sqlite-js-stream-paged-vfs'
 import { existsSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { noopMetrics } from './metrics.js'
@@ -35,6 +36,11 @@ function inactive (path) {
 // Operations on the same database are serialized. Snapshots and retention run after the syncs that make them due,
 // one database at a time, so that a sync waits for at most one of them. They run once more when a database which
 // changed since its last snapshot is released, so that idle databases need no background work.
+//
+// Large databases are restored page by page: the owner opens the database through the paged VFS of sqlite-js-stream
+// as soon as its schema is restored, its queries wait for the pages they read, which this thread fetches, and the
+// other pages are restored in the background. Until then, the database is not snapshotted, which would read every
+// page. Releasing it stops the restore: the next activation restores it again.
 export class Replicator {
   #targets
   #databases
@@ -44,13 +50,15 @@ export class Replicator {
   #snapshotTxids
   #snapshotInterval
   #retention
+  #pagedRestore
   #logger
   #metrics
   #createTarget
+  #warnedUnavailable
 
   // retention is a boolean, or undefined to enforce it only where deletions are fenced (Postgres, not S3)
   // createTarget is replaceable, for the tests which interleave operations
-  constructor ({ snapshotTxids = 1000, snapshotInterval = 86400000, retention, logger, metrics = noopMetrics, createTarget: create = createTarget }) {
+  constructor ({ snapshotTxids = 1000, snapshotInterval = 86400000, retention, pagedRestore = {}, logger, metrics = noopMetrics, createTarget: create = createTarget }) {
     this.#targets = new Map()
     this.#databases = new Map()
     this.#chains = new Map()
@@ -59,13 +67,16 @@ export class Replicator {
     this.#snapshotTxids = BigInt(snapshotTxids)
     this.#snapshotInterval = snapshotInterval
     this.#retention = retention
+    this.#pagedRestore = { enabled: true, minSize: 64 * 1024 * 1024, readAhead: 32, timeout: 30000, ...pagedRestore }
     this.#logger = logger
     this.#metrics = metrics
     this.#createTarget = create
+    this.#warnedUnavailable = false
   }
 
   // Prepares a database for its new owner, restoring it from the replica unless the local copy is current. Returns
-  // whether the database was restored, and the TXID of the replica.
+  // whether the database was restored, whether page by page, the URI the owner must open it with (that of the paged VFS
+  // when restored page by page, or null for the path) and the TXID of the replica.
   activate ({ path, url, prefix, token }) {
     return this.#run(path, async previous => {
       if (previous) {
@@ -90,6 +101,7 @@ export class Replicator {
       const replica = new Replica(path, client)
       const remote = await replica.calcPos()
       let restored = false
+      let filled = null
 
       if (remote === 0n) {
         // Nothing replicated yet: the local database, if any, is the only copy. A local replication state belongs to
@@ -99,8 +111,9 @@ export class Replicator {
           await rm(`${path}-litestream`, { recursive: true, force: true })
         }
       } else if (!existsSync(path) || (await replica.localPos()) !== remote) {
+        // A database a paged restore did not complete has no local position, so it is restored again
         replica.close()
-        await replica.restore({ outputPath: path })
+        ;({ filled } = await this.#restore(replica, path))
         restored = true
       }
 
@@ -114,10 +127,27 @@ export class Replicator {
         snapshotTxid: snapshot?.maxTXID ?? 0n,
         snapshotAt: snapshot?.createdAt ?? 0,
         maintaining: false,
-        released: false
+        released: false,
+        filling: filled !== null
       })
 
-      return { restored, txid: remote.toString() }
+      if (filled !== null) {
+        const database = this.#databases.get(path)
+
+        filled.promise.then(
+          () => this.#metrics.filled(filled.start),
+          // Releasing the database stops the restore, as expected
+          err => {
+            if (err.code !== 'ERR_PAGED_RESTORE_CLOSED') {
+              this.#logger?.error({ err, prefix }, 'Cannot restore the pages of a Durable Object database.')
+            }
+          }
+        ).finally(() => {
+          database.filling = false
+        })
+      }
+
+      return { restored, paged: filled !== null, uri: filled !== null ? databaseUri(path) : null, txid: remote.toString() }
     })
   }
 
@@ -141,7 +171,7 @@ export class Replicator {
       const token = checkpoint ? await database.replica.prepareCheckpoint() : (await database.replica.sync(), null)
       const txid = await database.replica.pos()
 
-      if (!checkpoint && this.#snapshotDue(database, txid)) {
+      if (!checkpoint && !database.filling && this.#snapshotDue(database, txid)) {
         this.#scheduleMaintenance(path, database)
       }
 
@@ -170,7 +200,7 @@ export class Replicator {
         throw err
       }
 
-      if (txid > database.snapshotTxid) {
+      if (txid > database.snapshotTxid && !database.filling) {
         this.#scheduleMaintenance(path, database)
       } else if (!database.maintaining) {
         this.#closeDatabase(path, database)
@@ -275,6 +305,29 @@ export class Replicator {
     }
 
     return ready
+  }
+
+  // Restores a database, page by page if it is large enough and the paged VFS can be used. When restored page by page,
+  // filled has the promise which settles once every page is restored, and the time the restore started.
+  async #restore (replica, path) {
+    const { enabled, ...options } = this.#pagedRestore
+    const start = process.hrtime.bigint()
+
+    if (!enabled) {
+      await replica.restore({ outputPath: path })
+      this.#metrics.restored(false, start)
+      return { filled: null }
+    }
+
+    const result = await replica.restorePaged({ ...options, onMiss: (pgno, pages, milliseconds) => this.#metrics.pageMissed(milliseconds) })
+    this.#metrics.restored(result.paged, start)
+
+    if (result.unavailable && !this.#warnedUnavailable) {
+      this.#warnedUnavailable = true
+      this.#logger?.warn({ err: result.unavailable }, 'Large Durable Object databases are restored fully, as the paged VFS cannot be used.')
+    }
+
+    return { filled: result.paged ? { promise: result.filled, start } : null }
   }
 
   #snapshotDue (database, txid) {
