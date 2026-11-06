@@ -200,8 +200,8 @@ importers:
         specifier: ^3.75.0
         version: 3.77.0
       '@platformatic/sqlite-js-stream':
-        specifier: ^0.3.0
-        version: 0.3.0
+        specifier: ^0.4.0
+        version: 0.4.0
       ajv:
         specifier: ^8.12.0
         version: 8.20.0
@@ -292,14 +292,14 @@ importers:
         specifier: ^3.75.0
         version: 3.77.0
       '@platformatic/sqlite-js-stream':
-        specifier: ^0.3.0
-        version: 0.3.0
+        specifier: ^0.4.0
+        version: 0.4.0
       '@platformatic/sqlite-js-stream-pg':
-        specifier: ^0.3.0
-        version: 0.3.0
+        specifier: ^0.4.0
+        version: 0.4.0
       '@platformatic/sqlite-js-stream-s3':
-        specifier: ^0.3.0
-        version: 0.3.0
+        specifier: ^0.4.0
+        version: 0.4.0
       postgres:
         specifier: ^4.0.0
         version: 4.0.0
@@ -825,16 +825,16 @@ packages:
     resolution: {integrity: sha512-WBpKOvDLRtHCkH+6cFbKBFwHkCeymzUuvutHBTfhV0dkJcI6nn91s3VX+BBV9f4waWxMmXhlCYoS+g4gQgV0Ew==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/sqlite-js-stream-pg@0.3.0':
-    resolution: {integrity: sha512-2JmgLJRnl1guwee8JvFCV91yTLaa7SL+YASd+hXtEfYCFcb0IleJ8UcX5cPV3CrCblCfoc10KRz0sEfNEwohhA==}
+  '@platformatic/sqlite-js-stream-pg@0.4.0':
+    resolution: {integrity: sha512-3JwK9daKMocq9qFS10nhPuBhCDbJbKzg2UpkJR60Ep1SLZlTqo3nnkXjnwdoWKi5OClj9Hp8/VzeOZvS/fe1Ww==}
     engines: {node: '>=24'}
 
-  '@platformatic/sqlite-js-stream-s3@0.3.0':
-    resolution: {integrity: sha512-LapbgWyp2E+ZtE9/dGDjFzBK0sSq/f8GIMkVDMC3mf22ZOnoQ5oF7ulClvU3jAr1RWxyPViInHnKLJ39CjoAug==}
+  '@platformatic/sqlite-js-stream-s3@0.4.0':
+    resolution: {integrity: sha512-BxdL2JIHSJ+4bcNBkOwUhrfP/D4OITFIriVfbzTYroh0x9O9QLrMxpyEZiaPaV8qPF9zQJqrdFoo3DJBBpRGtg==}
     engines: {node: '>=24'}
 
-  '@platformatic/sqlite-js-stream@0.3.0':
-    resolution: {integrity: sha512-a0oodmoFOJmwlEEhY93ueVW0/9l8SHxY0ZXbtFgh76F6AWr2nqrCL2oHKjRXqnoud0NBlY0CUUmeYp+VB1xrQw==}
+  '@platformatic/sqlite-js-stream@0.4.0':
+    resolution: {integrity: sha512-HfvPmPDH/dk2evc6vpZcPUjfxrvhvIxlSjbcIhosUCvomJjM5w5kfHZA4UUJfNSyW/3B48YoHKDmDIMleUy3RQ==}
     engines: {node: '>=24'}
 
   '@platformatic/telemetry@3.77.0':
@@ -1779,10 +1779,6 @@ packages:
   pino@9.14.0:
     resolution: {integrity: sha512-8OEwKp5juEvb/MjpIc4hjqfgCNysrS94RIOMXYvpYCdm/jglrKEiAYmiumbmGhCvs+IcInsphYDFwqrjr7398w==}
     hasBin: true
-
-  postgres@3.4.9:
-    resolution: {integrity: sha512-GD3qdB0x1z9xgFI6cdRD6xu2Sp2WCOEoe3mtnyB5Ee0XrrL5Pe+e4CCnJrRMnL1zYtRDZmQQVbvOttLnKDLnaw==}
-    engines: {node: '>=12'}
 
   postgres@4.0.0:
     resolution: {integrity: sha512-kBh8qXtcvvIAc00DftQyOxz7M/3Zxww1tRMXZPLzipNXXl5PIzHml+9zB3Mrge2U8ldc0WF1ZdLp1iYQi7Kh3A==}
@@ -2914,17 +2910,17 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@platformatic/sqlite-js-stream-pg@0.3.0':
+  '@platformatic/sqlite-js-stream-pg@0.4.0':
     dependencies:
-      '@platformatic/sqlite-js-stream': 0.3.0
-      postgres: 3.4.9
+      '@platformatic/sqlite-js-stream': 0.4.0
+      postgres: 4.0.0
 
-  '@platformatic/sqlite-js-stream-s3@0.3.0':
+  '@platformatic/sqlite-js-stream-s3@0.4.0':
     dependencies:
       '@aws-sdk/client-s3': 3.1162.0
-      '@platformatic/sqlite-js-stream': 0.3.0
+      '@platformatic/sqlite-js-stream': 0.4.0
 
-  '@platformatic/sqlite-js-stream@0.3.0':
+  '@platformatic/sqlite-js-stream@0.4.0':
     dependencies:
       lz4js: 0.2.0
 
@@ -3896,8 +3892,6 @@ snapshots:
       safe-stable-stringify: 2.5.0
       sonic-boom: 4.2.1
       thread-stream: 3.2.0
-
-  postgres@3.4.9: {}
 
   postgres@4.0.0: {}
 
