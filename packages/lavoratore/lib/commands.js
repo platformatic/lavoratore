@@ -1,5 +1,5 @@
 import { kMetadata } from '@platformatic/foundation'
-import { resolveDurableObjectsConfig } from './durable/config.js'
+import { durableObjectExports, resolveDurableObjectsConfig } from './durable/config.js'
 import { rebuildAlarmIndex } from './durable/rebuild.js'
 import { loadWranglerConfig } from './wrangler.js'
 
@@ -12,7 +12,7 @@ export async function loadDurableObjectsConfig (application, configFile) {
   const options = config.lavoratore ?? {}
   const { config: wrangler } = await loadWranglerConfig(root, options.configFile, options.environment)
 
-  if (!wrangler.durable_objects && !wrangler.migrations && !options.durableObjects) {
+  if (!wrangler.durable_objects && !wrangler.migrations && durableObjectExports(wrangler).length === 0 && !options.durableObjects) {
     return null
   }
 

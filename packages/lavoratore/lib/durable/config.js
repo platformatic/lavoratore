@@ -129,6 +129,39 @@ export function resolveCaposquadra (id, applications) {
   return null
 }
 
+// The Durable Object entries of the declarative "exports" map of the Wrangler configuration file, the alternative to
+// migrations
+export function durableObjectExports (wrangler) {
+  return Object.entries(wrangler.exports ?? {}).filter(([, entry]) => entry?.type === 'durable-object')
+}
+
+// The classes declared live in the "exports" map. Lifecycle states (renamed, deleted, transferred) are rejected: they
+// describe transitions whose history is not in the configuration, such as where the data of a renamed class lives once
+// its tombstone is removed, and lavoratore does not track it yet.
+export function exportsToMigrations (entries) {
+  const migration = { tag: 'exports', new_sqlite_classes: [], new_classes: [] }
+
+  for (const [className, entry] of entries) {
+    const state = entry.state ?? 'created'
+
+    if (state !== 'created') {
+      throw new Error(
+        `The Durable Object class "${className}" is ${state} in the exports, which is not supported: only live classes can be declared in the exports. Use migrations to rename or delete classes.`
+      )
+    }
+
+    if (entry.storage === 'sqlite') {
+      migration.new_sqlite_classes.push(className)
+    } else if (entry.storage === 'legacy-kv') {
+      migration.new_classes.push(className)
+    } else {
+      throw new Error(`The Durable Object class "${className}" in the exports has an invalid storage "${entry.storage}": use "sqlite" or "legacy-kv".`)
+    }
+  }
+
+  return [migration]
+}
+
 // Replays the migrations and returns the classes hosted by the application, plus the classes deleted by each tag
 export function resolveMigrations (application, migrations = []) {
   const classes = new Map()
@@ -202,8 +235,20 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
         : { className: binding.className, application: binding.application ?? application }
   }
 
-  const migrations = options.migrations ?? wrangler.migrations ?? []
-  const { classes, steps } = resolveMigrations(application, migrations)
+  const exported = durableObjectExports(wrangler)
+
+  if (exported.length > 0 && wrangler.migrations?.length > 0 && !options.migrations) {
+    throw new Error('The Wrangler configuration file declares Durable Objects both in "exports" and in "migrations", which are mutually exclusive.')
+  }
+
+  const useExports = !options.migrations && exported.length > 0
+  const migrations = options.migrations ?? (useExports ? exportsToMigrations(exported) : wrangler.migrations ?? [])
+  const resolved = resolveMigrations(application, migrations)
+  const classes = resolved.classes
+
+  // The exports only create classes: there is nothing to apply, and no tag to record, so that the application can move
+  // to migrations later
+  const steps = useExports ? [] : resolved.steps
 
   for (const className of internalClasses) {
     classes.set(className, { className, originalName: className, keyId: namespaceKeyId(application, className), sql: true, aliases: [], internal: true })
@@ -212,7 +257,7 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
   for (const [name, { className, application: target }] of Object.entries(bindings)) {
     if (target === application && !classes.has(className)) {
       throw new Error(
-        `The Durable Object binding "${name}" references the class "${className}", which no migration created. Add it to "new_sqlite_classes" in the migrations.`
+        `The Durable Object binding "${name}" references the class "${className}", which no migration created. Add it to "new_sqlite_classes" in the migrations, or to the exports.`
       )
     }
   }

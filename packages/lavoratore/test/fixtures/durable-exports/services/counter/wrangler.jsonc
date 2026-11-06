@@ -1,0 +1,12 @@
+// The Durable Objects are declared with "exports" instead of "migrations"
+{
+  "name": "durable-counter-example",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [{ "name": "COUNTERS", "class_name": "Counter" }]
+  },
+  "exports": {
+    "Counter": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

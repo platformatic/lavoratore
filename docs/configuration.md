@@ -42,7 +42,7 @@ Supported object properties:
   - **`sweepInterval`**: Milliseconds between the deletions of the expired entries, `0` to disable them. Default: `60000`.
 - **`durableObjects`**: Configures [Durable Objects](durable-objects.md). Supported object properties:
   - **`bindings`**: Namespace bindings, as an object mapping the binding name to a class name exported by this application, or to an object with the `className` and `application` (the ID of the Watt application exporting the class) properties. Merged with `durable_objects.bindings` from the Wrangler configuration file, taking precedence.
-  - **`migrations`**: The migrations creating, renaming and deleting the classes exported by this application, in the [Wrangler format](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/). Overrides `migrations` from the Wrangler configuration file.
+  - **`migrations`**: The migrations creating, renaming and deleting the classes exported by this application, in the [Wrangler format](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/). Overrides `migrations` and the Durable Object `exports` from the Wrangler configuration file (see [exports](durable-objects.md#exports)).
   - **`storage.path`**: The folder storing the object databases and the registry, relative to the application root. Default: `.lavoratore/durable-objects`.
   - **`storage.replica`**: The Postgres URL every object is replicated to (see [replication](durable-objects.md#replication)). The `schema` and `tablePrefix` query parameters set where the tables are created.
   - **`storage.replication`**: The ID of the application running `@platformatic/lavoratore-replication`. Default: `lavoratore-replication`.

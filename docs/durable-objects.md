@@ -38,7 +38,7 @@ export default {
 }
 ```
 
-Classes must be exported by the Worker entrypoint and created by a migration. Bind them in the Wrangler configuration file:
+Classes must be exported by the Worker entrypoint and created by a migration, or declared in the [`exports`](#exports) of the Wrangler configuration file. Bind them in the Wrangler configuration file:
 
 ```jsonc
 {
@@ -389,6 +389,25 @@ The objects are hosted, and their storage owned, by the application exporting th
 | `transferred_classes` | Not supported. |
 
 The last applied tag is stored in the registry, so each migration is applied once per Watt instance. Replicas are shared by all the Watt instances, so their deletion is recorded in the replica instead, with the tag of the migration: it happens once, even if the class is created again later with the same name, and a deletion that failed is retried at the next start.
+
+### Exports
+
+Instead of migrations, the Wrangler configuration file can declare the classes in the `exports` map:
+
+```jsonc
+{
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
+  },
+  "exports": {
+    "Room": { "type": "durable-object", "storage": "sqlite" }
+  }
+}
+```
+
+Only live classes are supported: entries with `storage` `sqlite` or `legacy-kv`, and without `state` or with `state: "created"`. They are hosted as if created by `new_sqlite_classes` and `new_classes`, in the same namespaces. Renamed, deleted and transferred entries are rejected: use migrations to rename or delete classes. Entries of other types, such as `worker` and `workflow`, are ignored.
+
+The exports and the migrations of the Wrangler configuration file are mutually exclusive, while the migrations of the application configuration file take precedence over both. The data of a class renamed by migrations lives under its original name, which the exports do not record: an application which renamed classes keeps its migrations, in the application configuration file if its Wrangler configuration file moved to exports.
 
 ## Metrics
 

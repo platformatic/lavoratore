@@ -16,7 +16,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
-import { resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
+import { durableObjectExports, resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
 import { toRequest, writeResponse } from './http.js'
 import { resolveKVConfig, resolveKVNamespaces } from './kv/config.js'
 import { resolveR2Buckets } from './r2/config.js'
@@ -154,7 +154,7 @@ export class LavoratoreCapability extends BaseCapability {
 
     let durableObjects = null
 
-    if (wrangler.durable_objects || wrangler.migrations || options.durableObjects || queues) {
+    if (wrangler.durable_objects || wrangler.migrations || durableObjectExports(wrangler).length > 0 || options.durableObjects || queues) {
       durableObjects = resolveDurableObjectsConfig({
         application: this.applicationId,
         applications: this.#applications(),
