@@ -1289,6 +1289,10 @@ export interface PlatformaticLavoratoreConfig {
           port?: number | string;
         };
         /**
+         * Milliseconds to connect to another Watt instance, after which the call fails and is retried. It bounds the calls to an instance which died, until its record expires.
+         */
+        connectTimeout?: number;
+        /**
          * How the Watt instance of a new object is chosen.
          */
         strategy?: "least-loaded" | "round-robin" | "random";

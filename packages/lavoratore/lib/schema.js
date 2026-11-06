@@ -124,6 +124,13 @@ export const durableObjects = {
           },
           additionalProperties: false
         },
+        connectTimeout: {
+          description:
+            'Milliseconds to connect to another Watt instance, after which the call fails and is retried. It bounds the calls to an instance which died, until its record expires.',
+          type: 'integer',
+          minimum: 100,
+          default: 2000
+        },
         strategy: {
           description: 'How the Watt instance of a new object is chosen.',
           type: 'string',
