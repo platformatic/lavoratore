@@ -392,7 +392,7 @@ The last applied tag is stored in the registry, so each migration is applied onc
 
 ### Exports
 
-Instead of migrations, the Wrangler configuration file can declare the classes in the `exports` map:
+Instead of migrations, the Wrangler configuration file can declare the classes in the [`exports`](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/) map, with the state each class should be in:
 
 ```jsonc
 {
@@ -400,14 +400,59 @@ Instead of migrations, the Wrangler configuration file can declare the classes i
     "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
   },
   "exports": {
-    "Room": { "type": "durable-object", "storage": "sqlite" }
+    "Room": { "type": "durable-object", "storage": "sqlite" },
+    "ChatRoom": { "type": "durable-object", "state": "renamed", "renamed_to": "Room" },
+    "Counter": { "type": "durable-object", "state": "deleted" }
   }
 }
 ```
 
-Only live classes are supported: entries with `storage` `sqlite` or `legacy-kv`, and without `state` or with `state: "created"`. They are hosted as if created by `new_sqlite_classes` and `new_classes`, in the same namespaces. Renamed, deleted and transferred entries are rejected: use migrations to rename or delete classes. Entries of other types, such as `worker` and `workflow`, are ignored.
+| Entry | Behavior |
+| --- | --- |
+| `storage` `sqlite` or `legacy-kv`, without `state` or with `state: "created"` | A live class. A class which does not exist yet is created. |
+| `state: "renamed"` | Renames the class to `renamed_to`, which must be a live entry of the same exports. The data, the IDs, the alarms and the replicas stay where they are, and the previous name still reaches the class. Once applied, the entry can be removed. |
+| `state: "deleted"` | Deletes the class and all its data, on every Watt instance and in the replica. The Worker must not export the class anymore, and no binding of any application of the Watt instance can reference it, by its current name or a previous one. The bindings in effect are checked: those of the application configuration file override those of the Wrangler configuration file. Once applied, the entry can be removed. |
+| `state: "transferred"`, `"expecting-transfer"` | Not supported. |
 
-The exports and the migrations of the Wrangler configuration file are mutually exclusive, while the migrations of the application configuration file take precedence over both. The data of a class renamed by migrations lives under its original name, which the exports do not record: an application which renamed classes keeps its migrations, in the application configuration file if its Wrangler configuration file moved to exports.
+Entries of other types, such as `worker` and `workflow`, are ignored. A live class which already exists must stay in the exports, as a live entry or a deleted one, and its storage cannot change. The exports and the migrations of the Wrangler configuration file are mutually exclusive, while the migrations of the application configuration file take precedence over both.
+
+#### The catalog of the namespaces
+
+The exports can drop their history: Cloudflare lets you remove a rename entry once it is applied, and a class can be deleted, created again and deleted again with the same name. Lavoratore keeps that history in a catalog, which records every namespace the application ever had, with its current name, its previous names and its state. The catalog lives where the data is:
+
+- in the replica, with `storage.replica` (a table of Postgres, or an object of S3, next to the replicas);
+- in Valkey, with the `coordinator` placement without replica. If Valkey loses its data, so does the catalog: the classes renamed by entries which were removed afterwards cannot be found anymore;
+- in `registry.db`, in the storage folder, otherwise.
+
+Every Watt instance resolves its classes against the catalog before serving, and the first one to start with a new configuration applies its changes. Writes use compare-and-swap, so Watt instances starting together apply each change once.
+
+A class created again after a deletion is a new namespace (a new generation), whose data never mixes with the deleted one: the deletion cannot reach it, and its objects start empty.
+
+Applications using migrations keep the catalog current too, so they can move to the exports later, including after renames: list the current classes in the exports and remove the migrations. Moving back to migrations is rejected once the exports renamed or deleted a class, as on Cloudflare.
+
+#### Deployments
+
+During a rolling update, or with skew protection, Watt instances of the previous deployment keep running, and can restart. They never undo the changes of a newer deployment: a deployment older than the last change applies nothing, serves the classes the catalog still has (renamed classes by their previous names), and fails the calls to the deleted ones with `PLT_LAVORATORE_DO_CLASS_DELETED`.
+
+Deployments are identified by their declaration of the classes, or by `PLT_DEPLOYMENT_ID` when it is set: any ID which changes with every deploy and stays the same when a Watt instance restarts, such as a git commit or an image tag. ICC provides one to images which declare it (`ARG PLT_DEPLOYMENT_ID` and `ENV PLT_DEPLOYMENT_ID=$PLT_DEPLOYMENT_ID` in the Dockerfile). Without it: a configuration identical to an older one is that older deployment, so creating a deleted class again with exactly the configuration it had before its deletion needs another change in the exports, or a deployment ID.
+
+Every deployment is recorded in the catalog, about 40 bytes each, so a Watt instance of a deployment of any age is recognized when it restarts.
+
+Watt instances read the catalog every `catalogRefreshInterval` (10 seconds by default) to learn about the changes of newer deployments: they stop serving the deleted classes, close their objects and delete their local data. A call naming a class renamed by a newer deployment reads the catalog at once.
+
+#### Deleting a class
+
+1. The deletion is committed to the catalog: no Watt instance activates the objects of the class anymore.
+2. The replica is fenced: a deletion marker is recorded, then every replica of the class gets a generation higher than any owner's, so that the objects still running on a Watt instance which has not read the catalog yet cannot upload anymore, and nobody can restore them.
+3. The leases, the alarms and the placement of the objects are deleted from Valkey or from the registry, so that their owners stop at the next lease renewal.
+4. The replicas are deleted, and the deletion is marked as done in the catalog.
+5. Every Watt instance deletes its local data, when it starts or reads the catalog.
+
+If the cleanup fails or is interrupted, the deletion stays pending, and the next Watt instance which starts or reads the catalog retries it from the start. Without a replica, objects still running on a Watt instance which has not read the catalog yet can write to their local database until they stop: the data is deleted when the Watt instance reads the catalog.
+
+#### Status
+
+`wattpm <application>:durable-objects:status` shows the catalog: the classes with their state, generation and previous names, the deletions still pending, the entries of the exports which are applied and can be removed, and, for a configuration not deployed yet, the changes it would apply or why it is invalid.
 
 ## Metrics
 

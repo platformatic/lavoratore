@@ -1,0 +1,7 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "configFile": "{PLT_TESTS_WRANGLER}",
+    "durableObjects": { "storage": { "path": "{PLT_TESTS_DO_STORAGE}" } }
+  }
+}

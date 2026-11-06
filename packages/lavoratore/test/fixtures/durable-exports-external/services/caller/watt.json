@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "configFile": "{PLT_TESTS_CALLER_WRANGLER}",
+    "durableObjects": {
+      "bindings": { "COUNTER": { "className": "Counter", "application": "{PLT_TESTS_CALLER_COUNTER_APPLICATION}" } }
+    }
+  }
+}

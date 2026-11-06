@@ -141,7 +141,7 @@ export class WorkerRunner {
 
     this.#exports = createExports(this.#module, env)
 
-    if (durableObjects?.classes.size > 0) {
+    if (durableObjects?.classes.size > 0 || durableObjects?.declaration?.kind === 'exports') {
       const internalClasses = new Map()
 
       if (this.#queues?.hosted.size > 0) {

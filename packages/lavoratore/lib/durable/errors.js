@@ -7,6 +7,7 @@ export const kUnavailable = 'PLT_LAVORATORE_DO_UNAVAILABLE'
 export const kAborted = 'PLT_LAVORATORE_DO_ABORTED'
 export const kMisrouted = 'PLT_LAVORATORE_DO_MISROUTED'
 export const kOverloaded = 'PLT_LAVORATORE_DO_OVERLOADED'
+export const kClassDeleted = 'PLT_LAVORATORE_DO_CLASS_DELETED'
 
 function createError (code, message, notStarted) {
   const error = new Error(message)
@@ -25,6 +26,11 @@ export function ownershipLost (objectKey) {
 
 export function unavailable (message, notStarted = false) {
   return createError(kUnavailable, message, notStarted)
+}
+
+// The class was deleted, possibly by a deployment newer than the one receiving the call. Not retried: it will not come back.
+export function classDeleted (application, className) {
+  return createError(kClassDeleted, `The Durable Object class "${className}" of the application "${application}" was deleted.`, false)
 }
 
 // The call reached a member which does not own the object, i.e. because the caller used a stale placement

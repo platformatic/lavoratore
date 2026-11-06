@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto'
 import { hostname, networkInterfaces } from 'node:os'
 import { resolve } from 'node:path'
 import { defaultCaposquadra } from './caposquadra.js'
+import { exportsDeclaration, migrationsDeclaration, planCatalog } from './catalog.js'
 import { createApplicationKey, defaultSecret, namespaceKeyId } from './ids.js'
 
 export const defaultStoragePath = '.lavoratore/durable-objects'
@@ -135,31 +136,30 @@ export function durableObjectExports (wrangler) {
   return Object.entries(wrangler.exports ?? {}).filter(([, entry]) => entry?.type === 'durable-object')
 }
 
-// The classes declared live in the "exports" map. Lifecycle states (renamed, deleted, transferred) are rejected: they
-// describe transitions whose history is not in the configuration, such as where the data of a renamed class lives once
-// its tombstone is removed, and lavoratore does not track it yet.
-export function exportsToMigrations (entries) {
-  const migration = { tag: 'exports', new_sqlite_classes: [], new_classes: [] }
+// The Durable Object bindings of an application: those of the Wrangler configuration file, overridden by name by those of
+// the application configuration file. Each one references a class of an application, by default the one binding it.
+export function resolveBindings (application, wrangler, options = {}) {
+  const bindings = {}
 
-  for (const [className, entry] of entries) {
-    const state = entry.state ?? 'created'
-
-    if (state !== 'created') {
-      throw new Error(
-        `The Durable Object class "${className}" is ${state} in the exports, which is not supported: only live classes can be declared in the exports. Use migrations to rename or delete classes.`
-      )
-    }
-
-    if (entry.storage === 'sqlite') {
-      migration.new_sqlite_classes.push(className)
-    } else if (entry.storage === 'legacy-kv') {
-      migration.new_classes.push(className)
-    } else {
-      throw new Error(`The Durable Object class "${className}" in the exports has an invalid storage "${entry.storage}": use "sqlite" or "legacy-kv".`)
-    }
+  for (const { name, class_name: className, script_name: scriptName } of wrangler.durable_objects?.bindings ?? []) {
+    bindings[name] = { className, application: scriptName ?? application }
   }
 
-  return [migration]
+  for (const [name, binding] of Object.entries(options.bindings ?? {})) {
+    bindings[name] =
+      typeof binding === 'string'
+        ? { className: binding, application }
+        : { className: binding.className, application: binding.application ?? application }
+  }
+
+  return bindings
+}
+
+// The bindings of another application which reference the classes of target
+export function externalBindings (application, target, wrangler, options) {
+  return Object.entries(resolveBindings(application, wrangler, options))
+    .filter(([, binding]) => binding.application === target)
+    .map(([name, { className }]) => ({ application, name, className }))
 }
 
 // Replays the migrations and returns the classes hosted by the application, plus the classes deleted by each tag
@@ -222,18 +222,7 @@ export function resolveMigrations (application, migrations = []) {
 // internalClasses are the names of the classes Lavoratore registers to implement other bindings on Durable Objects, such
 // as queues. Their names are not valid JavaScript identifiers, so they never clash with the classes of the Worker.
 export function resolveDurableObjectsConfig ({ application, applications, root, wrangler, options = {}, internalClasses = [] }) {
-  const bindings = {}
-
-  for (const { name, class_name: className, script_name: scriptName } of wrangler.durable_objects?.bindings ?? []) {
-    bindings[name] = { className, application: scriptName ?? application }
-  }
-
-  for (const [name, binding] of Object.entries(options.bindings ?? {})) {
-    bindings[name] =
-      typeof binding === 'string'
-        ? { className: binding, application }
-        : { className: binding.className, application: binding.application ?? application }
-  }
+  const bindings = resolveBindings(application, wrangler, options)
 
   const exported = durableObjectExports(wrangler)
 
@@ -242,19 +231,36 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
   }
 
   const useExports = !options.migrations && exported.length > 0
-  const migrations = options.migrations ?? (useExports ? exportsToMigrations(exported) : wrangler.migrations ?? [])
-  const resolved = resolveMigrations(application, migrations)
-  const classes = resolved.classes
+  let classes
+  let steps
+  let declaration
 
-  // The exports only create classes: there is nothing to apply, and no tag to record, so that the application can move
-  // to migrations later
-  const steps = useExports ? [] : resolved.steps
+  if (useExports) {
+    // The records are provisional: the host resolves them against the catalog of the namespaces before serving. These
+    // are the ones of an empty catalog, which tools without access to the catalog use.
+    declaration = exportsDeclaration(exported)
+    const { records } = planCatalog({ application, declaration, document: null, deployment: 'configuration' })
+    classes = new Map(records.map(record => [record.className, record]))
+    steps = []
+  } else {
+    const migrations = options.migrations ?? wrangler.migrations ?? []
+    const resolved = resolveMigrations(application, migrations)
+    classes = resolved.classes
+    steps = resolved.steps
+    declaration = migrationsDeclaration(classes, steps, migrations)
+  }
 
   for (const className of internalClasses) {
     classes.set(className, { className, originalName: className, keyId: namespaceKeyId(application, className), sql: true, aliases: [], internal: true })
   }
 
   for (const [name, { className, application: target }] of Object.entries(bindings)) {
+    if (target === application && declaration.kind === 'exports' && (declaration.deleted.has(className) || declaration.renames.has(className))) {
+      throw new Error(
+        `The Durable Object binding "${name}" references the class "${className}", which is ${declaration.deleted.has(className) ? 'deleted' : 'renamed'} in the exports.`
+      )
+    }
+
     if (target === application && !classes.has(className)) {
       throw new Error(
         `The Durable Object binding "${name}" references the class "${className}", which no migration created. Add it to "new_sqlite_classes" in the migrations, or to the exports.`
@@ -283,6 +289,8 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
     classes,
     aliases,
     steps,
+    declaration,
+    catalogRefreshInterval: options.catalogRefreshInterval ?? 10000,
     storagePath: resolve(root, options.storage?.path ?? defaultStoragePath),
     idleTimeout: options.idleTimeout ?? 70000,
     limits: resolveLimits(options.limits),

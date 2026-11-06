@@ -1,0 +1,8 @@
+// Room is deleted
+{
+  "name": "objects",
+  "main": "src/v0.js",
+  "exports": {
+    "Room": { "type": "durable-object", "state": "deleted" }
+  }
+}

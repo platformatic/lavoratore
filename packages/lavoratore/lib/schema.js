@@ -180,6 +180,13 @@ export const durableObjects = {
         }
       ]
     },
+    catalogRefreshInterval: {
+      description:
+        'Milliseconds between two reads of the catalog of the namespaces, to learn about the classes deleted by newer deployments.',
+      type: 'integer',
+      minimum: 100,
+      default: 10000
+    },
     idleTimeout: {
       description: 'Milliseconds of inactivity after which an object is evicted from memory.',
       type: 'integer',

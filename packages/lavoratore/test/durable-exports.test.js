@@ -30,7 +30,9 @@ test('the live classes of the exports are hosted as if created by migrations', (
 
   // Same namespaces, so the data is found when switching between the two
   for (const className of ['Counter', 'Room', 'Legacy']) {
-    deepStrictEqual(exported.classes.get(className), migrated.classes.get(className))
+    const { keyId, originalName, aliases, sql } = exported.classes.get(className)
+    const expected = migrated.classes.get(className)
+    deepStrictEqual({ keyId, originalName, aliases, sql }, { keyId: expected.keyId, originalName: expected.originalName, aliases: expected.aliases, sql: expected.sql })
   }
 
   strictEqual(exported.classes.get('Legacy').sql, false)
@@ -39,18 +41,28 @@ test('the live classes of the exports are hosted as if created by migrations', (
   deepStrictEqual(exported.steps, [])
 })
 
-test('the lifecycle states of the exports and invalid entries are rejected', () => {
+test('renames and deletions of the exports are accepted, transfers and invalid entries are rejected', () => {
+  // Without a catalog, the provisional records are those of the migrations with the same history
+  const provisional = resolveConfig({ exports: { Room: sqlite, ChatRoom: { type: 'durable-object', state: 'renamed', renamed_to: 'Room' }, Gone: { type: 'durable-object', state: 'deleted' } } })
+  deepStrictEqual([...provisional.classes.keys()], ['Room'])
+  deepStrictEqual(provisional.classes.get('Room').aliases, ['ChatRoom'])
+
   for (const [state, entry] of [
-    ['renamed', { state: 'renamed', renamed_to: 'B' }],
-    ['deleted', { state: 'deleted' }],
     ['transferred', { state: 'transferred', transferred_to: 'other' }],
     ['expecting-transfer', { state: 'expecting-transfer', storage: 'sqlite', transfer_from: 'other' }]
   ]) {
-    throws(
-      () => resolveConfig({ exports: { A: { type: 'durable-object', ...entry }, B: sqlite } }),
-      new RegExp(`"A" is ${state} in the exports, which is not supported`)
-    )
+    throws(() => resolveConfig({ exports: { A: { type: 'durable-object', ...entry }, B: sqlite } }), new RegExp(`"A" is ${state} in the exports: transfers between Workers are not supported`))
   }
+
+  // Bindings cannot reference deleted or renamed classes
+  throws(
+    () => resolveConfig({ durable_objects: { bindings: [{ name: 'GONE', class_name: 'Gone' }] }, exports: { A: sqlite, Gone: { type: 'durable-object', state: 'deleted' } } }),
+    /references the class "Gone", which is deleted in the exports/
+  )
+  throws(
+    () => resolveConfig({ durable_objects: { bindings: [{ name: 'OLD', class_name: 'Old' }] }, exports: { A: sqlite, Old: { type: 'durable-object', state: 'renamed', renamed_to: 'A' } } }),
+    /references the class "Old", which is renamed in the exports/
+  )
 
   throws(() => resolveConfig({ exports: { A: { type: 'durable-object' } } }), /invalid storage "undefined"/)
   throws(() => resolveConfig({ exports: { A: sqlite }, migrations: [{ tag: 'v1', new_sqlite_classes: ['A'] }] }), /mutually exclusive/)

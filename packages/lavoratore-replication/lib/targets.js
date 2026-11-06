@@ -1,5 +1,6 @@
 import {
   DeleteObjectCommand,
+  GetObjectCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
@@ -13,6 +14,20 @@ export const defaultTablePrefix = 'plt_ltx'
 
 // Objects with lavoratore's own records, next to the replicas but never under the prefix of a namespace
 const deletionsPrefix = '.lavoratore/deletions'
+const catalogPrefix = '.lavoratore/catalog'
+
+// The deletions made through the catalog of the namespaces have tags starting with this. Their namespaces are never
+// created again, so activations under them are refused. Deletions made by migrations are not: a migration can create a
+// deleted class again, with the same namespace.
+const catalogDeletionTag = 'catalog:'
+
+// The generation registered on the replicas of a namespace deleted through the catalog: higher than any lease token, so
+// that a former owner can neither upload nor register again
+export const tombstoneGeneration = 2n ** 62n
+
+function isCatalogDeletion (tag) {
+  return tag.startsWith(catalogDeletionTag)
+}
 
 function trimSlashes (value) {
   return value.replace(/^\/+/, '').replace(/\/+$/, '')
@@ -92,7 +107,23 @@ export class PostgresTarget {
 
   // The tables are created once per replica, by a client which is only used for that. Lavoratore records the deleted
   // namespaces in a table of its own.
+  //
+  // CREATE TABLE IF NOT EXISTS fails when two sessions create the same table at the same time, which happens when Watt
+  // instances start together: the creation is serialized with an advisory lock, held on a reserved connection.
   async init () {
+    const sql = this.#sql
+    const reserved = await sql.reserve()
+
+    try {
+      await reserved`SELECT pg_advisory_lock(hashtext(${`lavoratore:${this.#schema}.${this.#tablePrefix}`}))`
+      await this.#createTables()
+    } finally {
+      await reserved`SELECT pg_advisory_unlock_all()`.catch(() => {})
+      reserved.release()
+    }
+  }
+
+  async #createTables () {
     const sql = this.#sql
 
     await new PgReplicaClient({ sql, schema: this.#schema, tablePrefix: this.#tablePrefix }).init()
@@ -104,6 +135,48 @@ export class PostgresTarget {
         PRIMARY KEY (prefix, tag)
       )
     `
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${this.#table('catalog')} (
+        application TEXT PRIMARY KEY,
+        revision BIGINT NOT NULL,
+        document TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `
+  }
+
+  // Returns { document, version }, with a null document when the application has no catalog yet
+  async loadCatalog (application) {
+    const [row] = await this.#sql`SELECT revision, document FROM ${this.#table('catalog')} WHERE application = ${application}`
+    return row ? { document: JSON.parse(row.document), version: Number(row.revision) } : { document: null, version: null }
+  }
+
+  // Writes the catalog unless another writer changed it since version was loaded. Returns whether it was written.
+  async commitCatalog (application, document, version) {
+    const sql = this.#sql
+    const table = this.#table('catalog')
+    const serialized = JSON.stringify(document)
+
+    const rows =
+      version === null
+        ? await sql`
+            INSERT INTO ${table} (application, revision, document) VALUES (${application}, ${document.revision}, ${serialized})
+            ON CONFLICT DO NOTHING RETURNING application
+          `
+        : await sql`
+            UPDATE ${table} SET revision = ${document.revision}, document = ${serialized}, updated_at = now()
+            WHERE application = ${application} AND revision = ${version} RETURNING application
+          `
+
+    return rows.length > 0
+  }
+
+  // Whether the namespace under the prefix was deleted through the catalog
+  async isNamespaceDeleted (prefix) {
+    const rows = await this.#sql`
+      SELECT 1 FROM ${this.#table('deletions')} WHERE prefix = ${prefix} AND starts_with(tag, ${catalogDeletionTag}) LIMIT 1
+    `
+    return rows.length > 0
   }
 
   createClient (prefix) {
@@ -118,7 +191,14 @@ export class PostgresTarget {
 
   // The deletion is recorded in the same transaction: concurrent deletions wait for this one on the primary key, then
   // find it done. Returns the number of deleted replicas, or null if the deletion already happened.
+  //
+  // Deletions through the catalog fence the namespace instead, since its key is never reused (see
+  // #deleteCatalogNamespace).
   deleteNamespace (prefix, tag) {
+    if (isCatalogDeletion(tag)) {
+      return this.#deleteCatalogNamespace(prefix, tag)
+    }
+
     const sql = this.#sql
     const table = name => this.#table(name)
 
@@ -146,6 +226,36 @@ export class PostgresTarget {
 
       // The generations are not files, so deleteAll keeps them
       await tx`DELETE FROM ${table('generations')} WHERE starts_with(prefix, ${prefix})`
+
+      return rows.length
+    })
+  }
+
+  // 1. The deletion marker is committed first: an activation registers its generation, then checks the marker (see
+  //    Replicator.activate), so one registering from now on stops.
+  // 2. The generation of every replica of the namespace is raised to the tombstone, which waits for the uploads in
+  //    flight, since they lock the generation row: the uploads of the former owners are rejected from then on, and
+  //    activations which registered before the marker cannot upload anymore.
+  // 3. The files are deleted, including those uploaded before the tombstone. The generation rows stay.
+  //
+  // Each step is idempotent, so the deletion runs completely again whenever it is retried. Returns the number of
+  // replicas whose files were deleted.
+  async #deleteCatalogNamespace (prefix, tag) {
+    const sql = this.#sql
+    const table = name => this.#table(name)
+
+    await sql`INSERT INTO ${table('deletions')} (prefix, tag) VALUES (${prefix}, ${tag}) ON CONFLICT DO NOTHING`
+
+    return sql.begin(async tx => {
+      await tx`UPDATE ${table('generations')} SET generation = ${tombstoneGeneration.toString()} WHERE starts_with(prefix, ${prefix})`
+
+      const rows = await tx`
+        SELECT DISTINCT prefix FROM ${table('files')} WHERE starts_with(prefix, ${prefix})
+      `
+
+      for (const { prefix: replica } of rows) {
+        await this.createClient(replica).deleteAll()
+      }
 
       return rows.length
     })
@@ -181,6 +291,59 @@ export class S3Target {
 
   async init () {}
 
+  // Returns { document, version }, with a null document when the application has no catalog yet. The version is the
+  // ETag of the object.
+  async loadCatalog (application) {
+    try {
+      const result = await this.#client.send(new GetObjectCommand({ Bucket: this.#bucket, Key: this.#catalogKey(application) }))
+      return { document: JSON.parse(await result.Body.transformToString()), version: result.ETag }
+    } catch (err) {
+      if (statusOf(err) === 404 || err.name === 'NoSuchKey' || err.name === 'NotFound') {
+        return { document: null, version: null }
+      }
+
+      throw err
+    }
+  }
+
+  // Writes the catalog unless another writer changed it since version was loaded, using conditional writes. Returns
+  // whether it was written.
+  async commitCatalog (application, document, version) {
+    try {
+      await this.#client.send(
+        new PutObjectCommand({
+          Bucket: this.#bucket,
+          Key: this.#catalogKey(application),
+          Body: JSON.stringify(document),
+          ContentType: 'application/json',
+          ...(version === null ? { IfNoneMatch: '*' } : { IfMatch: version })
+        })
+      )
+
+      return true
+    } catch (err) {
+      if (statusOf(err) === 412 || statusOf(err) === 409) {
+        return false
+      }
+
+      throw err
+    }
+  }
+
+  // Whether the namespace under the prefix was deleted through the catalog, i.e. it has a deletion marker with a catalog
+  // tag
+  async isNamespaceDeleted (prefix) {
+    const result = await this.#client.send(
+      new ListObjectsV2Command({
+        Bucket: this.#bucket,
+        Prefix: joinKey(this.#prefix, deletionsPrefix, prefix) + '/' + encodeURIComponent(catalogDeletionTag),
+        MaxKeys: 1
+      })
+    )
+
+    return (result.KeyCount ?? result.Contents?.length ?? 0) > 0
+  }
+
   createClient (prefix) {
     return new S3ReplicaClient({ bucket: this.#bucket, prefix: joinKey(this.#prefix, prefix), client: this.#client })
   }
@@ -198,6 +361,10 @@ export class S3Target {
   // - Instances of the deleted class still running on Watt instances with the previous migrations can replicate after
   //   the deletion, as with Postgres.
   async deleteNamespace (prefix, tag) {
+    if (isCatalogDeletion(tag)) {
+      return this.#deleteCatalogNamespace(prefix, tag)
+    }
+
     const marker = joinKey(this.#prefix, deletionsPrefix, prefix, encodeURIComponent(tag))
 
     if (await this.#exists(marker)) {
@@ -235,8 +402,45 @@ export class S3Target {
     return replicas.length
   }
 
+  // As with Postgres: the marker first, then the tombstone generation on every replica, whose fence hides any file a
+  // former owner uploads afterwards, then the files. generation.json stays, so that no owner can register again.
+  // Idempotent: it runs completely again whenever it is retried.
+  async #deleteCatalogNamespace (prefix, tag) {
+    const marker = joinKey(this.#prefix, deletionsPrefix, prefix, encodeURIComponent(tag))
+
+    try {
+      await this.#client.send(
+        new PutObjectCommand({
+          Bucket: this.#bucket,
+          Key: marker,
+          Body: JSON.stringify({ prefix, tag, deletedAt: new Date().toISOString() }),
+          ContentType: 'application/json',
+          IfNoneMatch: '*'
+        })
+      )
+    } catch (err) {
+      if (statusOf(err) !== 412 && statusOf(err) !== 409) {
+        throw err
+      }
+    }
+
+    const replicas = await this.#listReplicas(joinKey(this.#prefix, prefix) + '/')
+
+    for (const replica of replicas) {
+      const client = new S3ReplicaClient({ bucket: this.#bucket, prefix: replica, client: this.#client })
+      await client.registerGeneration(tombstoneGeneration)
+      await client.deleteAll()
+    }
+
+    return replicas.length
+  }
+
   close () {
     this.#client.destroy()
+  }
+
+  #catalogKey (application) {
+    return joinKey(this.#prefix, catalogPrefix, `${encodeURIComponent(application)}.json`)
   }
 
   async #exists (key) {

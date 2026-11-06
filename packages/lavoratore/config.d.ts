@@ -1357,6 +1357,10 @@ export interface PlatformaticLavoratoreConfig {
             maxQueueTime?: number | null;
           };
       /**
+       * Milliseconds between two reads of the catalog of the namespaces, to learn about the classes deleted by newer deployments.
+       */
+      catalogRefreshInterval?: number;
+      /**
        * Milliseconds of inactivity after which an object is evicted from memory.
        */
       idleTimeout?: number;

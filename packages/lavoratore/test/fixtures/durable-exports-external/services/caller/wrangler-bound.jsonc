@@ -1,0 +1,6 @@
+// Binds to Counter of the objects application
+{
+  "name": "caller",
+  "main": "src/index.js",
+  "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter", "script_name": "objects" }] }
+}

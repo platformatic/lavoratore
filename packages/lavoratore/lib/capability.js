@@ -8,7 +8,7 @@ import {
   getServerUrl,
   injectViaRequest
 } from '@platformatic/basic'
-import { ensureLoggableError } from '@platformatic/foundation'
+import { ensureLoggableError, kMetadata } from '@platformatic/foundation'
 import { getPrometheus } from '@platformatic/globals'
 import inject from 'light-my-request'
 import { createServer as createHttpServer } from 'node:http'
@@ -16,7 +16,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
-import { durableObjectExports, resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
+import { durableObjectExports, externalBindings, resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
 import { toRequest, writeResponse } from './http.js'
 import { resolveKVConfig, resolveKVNamespaces } from './kv/config.js'
 import { resolveR2Buckets } from './r2/config.js'
@@ -163,6 +163,12 @@ export class LavoratoreCapability extends BaseCapability {
         options: options.durableObjects,
         internalClasses: queues?.hosted.size > 0 ? [kQueueClass] : []
       })
+    }
+
+    // As on Cloudflare, a class cannot be deleted while another application still binds to it, by any of its names: the
+    // host checks the bindings of the other applications against the plan, which knows the previous names
+    if (durableObjects?.declaration.kind === 'exports' && durableObjects.declaration.deleted.size > 0) {
+      durableObjects.externalBindings = await this.#externalBindings()
     }
 
     // Logged once for the application, by its first worker
@@ -324,6 +330,40 @@ export class LavoratoreCapability extends BaseCapability {
 
   #applications () {
     return this.runtimeConfig.applications?.map(application => application.id)
+  }
+
+  // Bindings to the Durable Objects of another application are resolved within the Watt instance, so the other
+  // applications of the Watt instance are all the possible callers. Their configurations are read as their threads do,
+  // with the same precedence between the Wrangler and the application configuration files.
+  async #externalBindings () {
+    // Imported lazily, since index.js exports the capability
+    const { loadConfiguration } = await import('../index.js')
+    const references = []
+
+    for (const application of this.runtimeConfig.applications ?? []) {
+      if (application.id === this.applicationId || !application.config) {
+        continue
+      }
+
+      let config
+
+      try {
+        config = await loadConfiguration(application.config)
+      } catch {
+        // Not a Lavoratore application
+        continue
+      }
+
+      if (!config?.lavoratore) {
+        continue
+      }
+
+      const options = config.lavoratore
+      const { config: wrangler } = await loadWranglerConfig(config[kMetadata].root, options.configFile, options.environment)
+      references.push(...externalBindings(application.id, this.applicationId, wrangler, options.durableObjects))
+    }
+
+    return references
   }
 
   async #handle (req, res) {

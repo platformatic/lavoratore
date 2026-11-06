@@ -69,6 +69,7 @@ Supported object properties:
     - **`maxLikePatternLength`**: Bytes of an SQL `LIKE` or `GLOB` pattern. Default: `50`.
     - **`maxQueuedEvents`**: Events waiting at the input gate of an object, after which new events fail as overloaded. Default: `1000`.
     - **`maxQueueTime`**: Milliseconds after which an object whose oldest waiting event has waited longer rejects new events as overloaded. Default: `30000`.
+  - **`catalogRefreshInterval`**: Milliseconds between two reads of the catalog of the namespaces, by which Watt instances learn about the classes renamed and deleted by newer deployments (see [exports](durable-objects.md#exports)). Default: `10000`.
   - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.
   - **`secret`**: The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID, so they can be forged by anyone who knows it. Applications sharing namespaces must use the same secret. With the `coordinator` placement, it also authenticates the connections between Watt instances.
 

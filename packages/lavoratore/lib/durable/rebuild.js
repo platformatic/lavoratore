@@ -52,17 +52,41 @@ function createRegistry (config, logger) {
 //
 // With the coordinator placement, each Watt instance stores its own objects, so the rebuild must run in each one.
 // With replicated storage, only the objects with a local copy are found.
+//
+// Every namespace folder is scanned, since the classes of the configuration might not match the namespaces on disk, i.e.
+// after renames and deletions through the exports. The namespaces the catalog retired are skipped, when the catalog is
+// readable from here (the local registry, or Valkey without replica): otherwise the scheduler drops their alarms.
 export async function rebuildAlarmIndex (config, { logger = silentLogger } = {}) {
   const { application, storagePath } = config
   const key = config.getApplicationKey(application)
   const registry = createRegistry(config, logger)
   const result = { objects: 0, alarms: 0, rebuilt: 0 }
+  const root = join(storagePath, application)
 
   try {
-    for (const record of config.classes.values()) {
-      const folder = join(storagePath, application, record.keyId)
+    const records = new Map(Array.from(config.classes.values(), record => [record.keyId, record]))
+    const retired = new Set()
 
-      if (!existsSync(folder)) {
+    if (!config.replication) {
+      // The Valkey registry is scoped to the application already, and ignores the argument
+      const { document } = await registry.loadCatalog(application)
+
+      for (const namespace of document?.namespaces ?? []) {
+        if (namespace.state === 'live') {
+          records.set(namespace.keyId, { className: namespace.name, originalName: namespace.originalName, keyId: namespace.keyId })
+        } else {
+          retired.add(namespace.keyId)
+        }
+      }
+    }
+
+    const keyIds = existsSync(root) ? (await readdir(root, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name) : []
+
+    for (const keyId of keyIds) {
+      const record = records.get(keyId) ?? { keyId, originalName: keyId }
+      const folder = join(root, keyId)
+
+      if (retired.has(keyId)) {
         continue
       }
 
