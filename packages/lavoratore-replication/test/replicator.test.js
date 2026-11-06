@@ -430,9 +430,10 @@ for (const backend of backends) {
     strictEqual((await replicator.sync({ path: first.path })).txid, '2')
     await replicator.release({ path: first.path })
 
-    // The new owner opens the database with the URI of the paged VFS, and queries it while it is restored. This thread,
-    // which restores the pages, is blocked from the start of the query until the query reads every row: it waits for
-    // pages not restored yet, whatever the speed of the replica and of the machine.
+    // The new owner opens the database with the URI of the paged VFS, and queries it while it is restored. The
+    // activation resolves as soon as the schema is restored, and this thread, which restores the other pages, is blocked
+    // from then until the query has started: the query waits for pages not restored yet, whatever the speed of the
+    // replica and of the machine.
     const second = { path: join(first.path, '..', 'second.sqlite') }
     const started = new Int32Array(new SharedArrayBuffer(4))
     const db = sqlWorker(t, databaseUri(second.path), started)

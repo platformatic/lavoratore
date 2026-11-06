@@ -100,6 +100,9 @@ export class Replicator {
 
       const replica = new Replica(path, client)
       const remote = await replica.calcPos()
+      // Before the restore, so that activating a database restored page by page does not wait for one more request
+      // while its pages are restored
+      const snapshot = await replica.maxLTXFileInfo(9)
       let restored = false
       let filled = null
 
@@ -116,8 +119,6 @@ export class Replicator {
         ;({ filled } = await this.#restore(replica, path))
         restored = true
       }
-
-      const snapshot = await replica.maxLTXFileInfo(9)
 
       this.#databases.set(path, {
         replica,
