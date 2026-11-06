@@ -307,7 +307,10 @@ export class ClusterNode {
 
     existing?.close()
 
+    // The handshake timeout covers the TCP connection too: without it, connecting to the address of a member which
+    // died hangs until the operating system gives up, which takes tens of seconds when the host is unreachable
     const ws = new WebSocket(owner.address, {
+      handshakeTimeout: this.#placement.connectTimeout,
       headers: { authorization: `Bearer ${this.#sign(Date.now())}`, [kMemberHeader]: this.memberId }
     })
 

@@ -105,6 +105,7 @@ function resolvePlacement (placement = {}, replicated, applications) {
     memberId,
     address,
     listen,
+    connectTimeout: placement.connectTimeout ?? 2000,
     strategy: placement.strategy ?? 'least-loaded',
     ttl: placement.ttl ?? 30,
     orphanPolicy: placement.orphanPolicy ?? (replicated ? 'restore' : 'wait'),
