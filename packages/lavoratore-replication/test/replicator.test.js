@@ -60,8 +60,8 @@ function count (db) {
 
 // Opens a database in a worker thread, as a Durable Object host does: the thread of the replicator serves the pages of
 // a database restored page by page, so it cannot query it
-function sqlWorker (t, uri) {
-  const worker = new Worker(new URL('./fixtures/sql-worker.js', import.meta.url), { workerData: { uri } })
+function sqlWorker (t, uri, started) {
+  const worker = new Worker(new URL('./fixtures/sql-worker.js', import.meta.url), { workerData: { uri, started } })
   t.after(() => worker.terminate())
   let next = 0
 
@@ -430,18 +430,20 @@ for (const backend of backends) {
     strictEqual((await replicator.sync({ path: first.path })).txid, '2')
     await replicator.release({ path: first.path })
 
-    // The new owner opens the database with the URI of the paged VFS, and queries it while it is restored. Its thread
-    // is ready before the activation, and this thread, which fills the pages, is blocked while it queries: the query
-    // waits for pages not restored yet, whatever the speed of the replica.
+    // The new owner opens the database with the URI of the paged VFS, and queries it while it is restored. This thread,
+    // which restores the pages, is blocked from the start of the query until the query reads every row: it waits for
+    // pages not restored yet, whatever the speed of the replica and of the machine.
     const second = { path: join(first.path, '..', 'second.sqlite') }
-    const db = sqlWorker(t, databaseUri(second.path))
+    const started = new Int32Array(new SharedArrayBuffer(4))
+    const db = sqlWorker(t, databaseUri(second.path), started)
     await db.online
 
     const activation = await replicator.activate({ path: second.path, url, prefix, token: 2 })
     deepStrictEqual(activation, { restored: true, paged: true, uri: databaseUri(second.path), txid: '2' })
-    const query = db.all('SELECT count(*) AS n, hex(v) AS v FROM t WHERE id = 1')
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300)
-    deepStrictEqual(await query, [{ n: 1, v: '00' }])
+    const query = db.all("SELECT count(*) AS n, sum(id = 1 AND v = x'00') AS updated FROM t")
+    strictEqual(Atomics.wait(started, 0, 0, 30000), 'ok')
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200)
+    deepStrictEqual(await query, [{ n: 2000, updated: 1 }])
     await db.exec('INSERT INTO t (v) VALUES (x\'01\')')
     strictEqual((await replicator.sync({ path: second.path })).txid, '3')
 

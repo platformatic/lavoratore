@@ -4,8 +4,10 @@ import { parentPort, workerData } from 'node:worker_threads'
 // Opens a database as a Durable Object host does, on another thread than the replicator, which serves the pages of a
 // database restored page by page. The database is opened by the first message, so that the worker can start before
 // the database is restored. Messages: { id, sql } replies { id, rows }, { id, exec } replies { id }, and
-// { id, close: true } closes the database. Failures reply { id, error }.
+// { id, close: true } closes the database. Failures reply { id, error }. With workerData.started, a shared Int32Array,
+// its first element is set (and notified) when a query starts, once the database is open.
 let db = null
+const started = workerData.started ?? null
 
 function open () {
   if (!db) {
@@ -25,7 +27,14 @@ parentPort.on('message', ({ id, sql, exec, close }) => {
       open().exec(exec)
       parentPort.postMessage({ id })
     } else {
-      parentPort.postMessage({ id, rows: open().prepare(sql).all() })
+      const statement = open().prepare(sql)
+
+      if (started) {
+        Atomics.store(started, 0, 1)
+        Atomics.notify(started, 0)
+      }
+
+      parentPort.postMessage({ id, rows: statement.all() })
     }
   } catch (err) {
     parentPort.postMessage({ id, error: err.message })
