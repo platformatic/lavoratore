@@ -1,0 +1,6 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/runtime/3.0.0.json",
+  "entrypoint": "counter",
+  "applications": [{ "id": "counter", "path": "./services/counter", "workers": 2 }],
+  "restartOnError": false
+}
