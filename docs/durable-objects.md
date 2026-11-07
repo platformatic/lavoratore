@@ -414,7 +414,7 @@ Instead of migrations, the Wrangler configuration file can declare the classes i
 | `state: "deleted"` | Deletes the class and all its data, on every Watt instance and in the replica. The Worker must not export the class anymore, and no binding of any application of the Watt instance can reference it, by its current name or a previous one. The bindings in effect are checked: those of the application configuration file override those of the Wrangler configuration file. Once applied, the entry can be removed. |
 | `state: "transferred"`, `"expecting-transfer"` | Not supported. |
 
-Entries of other types, such as `worker` and `workflow`, are ignored. A live class which already exists must stay in the exports, as a live entry or a deleted one, and its storage cannot change. The exports and the migrations of the Wrangler configuration file are mutually exclusive, while the migrations of the application configuration file take precedence over both.
+Entries of other types, such as `worker` and `workflow`, are ignored. An `exports` map without Durable Objects, i.e. once the last class was deleted and its entry removed, keeps the application on the exports. A live class which already exists must stay in the exports, as a live entry or a deleted one, and its storage cannot change. The exports and the migrations of the Wrangler configuration file are mutually exclusive, while the migrations of the application configuration file take precedence over both.
 
 #### The catalog of the namespaces
 
@@ -428,17 +428,54 @@ Every Watt instance resolves its classes against the catalog before serving, and
 
 A class created again after a deletion is a new namespace (a new generation), whose data never mixes with the deleted one: the deletion cannot reach it, and its objects start empty.
 
-Applications using migrations keep the catalog current too, so they can move to the exports later, including after renames: list the current classes in the exports and remove the migrations. Moving back to migrations is rejected once the exports renamed or deleted a class, as on Cloudflare.
+Applications using migrations keep the catalog current too, so they can move to the exports later, including after renames: list the current classes in the exports and remove the migrations. Once a deployment used the exports, migrations are rejected, as on Cloudflare: a deployment extending older migrations could otherwise undo the classes the exports declare.
 
 #### Deployments
 
-During a rolling update, or with skew protection, Watt instances of the previous deployment keep running, and can restart. They never undo the changes of a newer deployment: a deployment older than the last change applies nothing, serves the classes the catalog still has (renamed classes by their previous names), and fails the calls to the deleted ones with `PLT_LAVORATORE_DO_CLASS_DELETED`.
+During a rolling update, or with skew protection, Watt instances of several deployments run at the same time, and any of them can restart. Each Watt instance resolves its classes against the catalog when it starts, so it must know whether its deployment is newer or older than the last change of the classes: a newer one applies its changes, an older one must not undo the changes made since.
 
-Deployments are identified by their declaration of the classes, or by `PLT_DEPLOYMENT_ID` when it is set: any ID which changes with every deploy and stays the same when a Watt instance restarts, such as a git commit or an image tag. ICC provides one to images which declare it (`ARG PLT_DEPLOYMENT_ID` and `ENV PLT_DEPLOYMENT_ID=$PLT_DEPLOYMENT_ID` in the Dockerfile). Without it: a configuration identical to an older one is that older deployment, so creating a deleted class again with exactly the configuration it had before its deletion needs another change in the exports, or a deployment ID.
+A deployment older than the last change is stale. It applies nothing, and keeps the namespaces it had when it was current: a class renamed since keeps working under its previous name, a class deleted since fails with `PLT_LAVORATORE_DO_CLASS_DELETED`, and a class created again since, with the same name, is never reached, since it is another namespace. Calls forwarded between Watt instances carry the namespace of the object, so a Watt instance which does not host that namespace, i.e. of an older deployment, refuses the call instead of running another class with the same name. While deployments which declare classes differently run together, the objects placed on the Watt instances of the other deployment are unavailable until the rollout completes.
 
-Every deployment is recorded in the catalog, about 40 bytes each, so a Watt instance of a deployment of any age is recognized when it restarts.
+Watt instances running a version of Lavoratore without these forwarded namespaces resolve classes by name, and no name proves which namespace it reaches there, since renames can move a name to another namespace. During a rolling upgrade from such a version, the calls to the objects owned by the Watt instances not upgraded yet fail, until they are replaced.
 
-Watt instances read the catalog every `catalogRefreshInterval` (10 seconds by default) to learn about the changes of newer deployments: they stop serving the deleted classes, close their objects and delete their local data. A call naming a class renamed by a newer deployment reads the catalog at once.
+Watt instances read the catalog every `catalogRefreshInterval` (10 seconds by default) to learn about the changes of newer deployments: they stop serving the deleted classes, close their objects and delete their local data. A call naming a class or a namespace the Watt instance does not know reads the catalog at once.
+
+#### Applying the changes
+
+A Watt instance cannot tell by itself which of two deployments is newer: it only knows when it starts, and a rollout can start late. If Watt instances applied the renames and deletions when they start, an older deployment whose first Watt instance starts after a newer one deleted `Counter` would look new, and create it again.
+
+Cloudflare avoids this by applying the changes of the classes in `wrangler deploy`, one deploy at a time, before any instance runs the new code: gradual deployments cannot change classes. Lavoratore does the same with a command, run once per deployment, before its rollout:
+
+```sh
+wattpm <application>:durable-objects:apply
+```
+
+The command reads the configuration of the new deployment and, before writing anything, checks it as the Watt instances would: the declaration against the catalog, the classes the Worker exports, and the bindings of the other applications of the Watt instance. Then it applies the renames, deletions and creations again, and records the deployment as applied. The order of the commands is the order of the deployments:
+
+- A Watt instance of the last deployment applied runs as usual.
+- A Watt instance of a deployment applied earlier is stale: it changes nothing, and keeps the namespaces it had (see [deployments](#deployments)).
+- A Watt instance of a deployment never applied changes nothing, and serves none of its classes: they fail with an error naming the command. Matching the current catalog is not enough, since an older deployment can declare a class which was deleted and created again since. When the command runs, the Watt instances already running serve the classes at their next read of the catalog, without restarting. A deployment which ran before the command was in use keeps the classes recorded for it. Applying a deployment older than the last one applied is refused.
+
+Every change goes through the command, the first deployment and the creation of a class included: a deployment creating `Counter` whose Watt instances start late, after a newer deployment declared `Counter` deleted, must not create it.
+
+The command needs what the Watt instances need to reach the catalog: the replica, or Valkey without replica. Run it from the folder of the Watt instance, in the deployment pipeline, with the configuration and the environment of the new deployment, i.e. as a step of the CI job before the rollout, or as a Kubernetes Job such as a Helm `pre-upgrade` hook. An init container does not work: it runs in every Watt instance, which brings back the problem.
+
+Deployments are identified by `PLT_DEPLOYMENT_ID` when it is set, i.e. a git commit or an image tag, and by their declaration of the classes otherwise: the command and the Watt instances must see the same one. A declaration identical to an earlier one is that earlier deployment: to create a class again with exactly the configuration it had before its deletion, set `PLT_DEPLOYMENT_ID`.
+
+Who applies the changes is the `durableObjects.apply` option:
+
+| `apply` | Who applies the renames, deletions and creations again | Order of the deployments | Default with |
+| --- | --- | --- | --- |
+| `command` | `durable-objects:apply`, once per deployment | the order of the commands | the `coordinator` placement, which only allows `command` |
+| `start` | the first Watt instance which starts with the configuration | the order in which the catalog first sees them | the `local` placement |
+
+With `start`, nothing has to run, which suits a single Watt instance and local development, where one deployment runs at a time. It is rejected with the `coordinator` placement, where Watt instances of several deployments run at once. With `command`, the first Watt instances of a new application wait for the command too. With several deployments running together, a rollout which reaches the catalog for the first time after a newer deployment changed the classes can undo the changes: use `command` there.
+
+Applications using migrations need no command, with any placement: their migrations only grow, so a deployment whose migrations are a prefix of the applied ones is older, whenever it starts, and its migrations, with their deletions, do not run. This holds until a deployment uses the exports: from then on migrations are rejected, and a deployment with migrations which the command did not apply serves nothing and runs none of its migrations.
+
+Every deployment is recorded in the catalog, in less than 100 bytes, so a Watt instance of a deployment of any age is recognized when it restarts.
+
+**Alternatives considered.** Lavoratore could order deployments by information they carry, such as the version of the application or a time set at build: no step, but the order is only as good as the version bumps or the time source, and nobody owns setting it on every deploy. The command gives the strict order of Cloudflare, at the cost of a step in the pipelines which rename or delete classes.
 
 #### Deleting a class
 

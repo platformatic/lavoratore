@@ -1,23 +1,72 @@
 import { kMetadata } from '@platformatic/foundation'
-import { durableObjectExports, resolveDurableObjectsConfig } from './durable/config.js'
+import { needsDurableObjects, resolveDurableObjectsConfig } from './durable/config.js'
 import { rebuildAlarmIndex } from './durable/rebuild.js'
-import { catalogStatus } from './durable/status.js'
+import { applyCatalog, catalogStatus } from './durable/status.js'
 import { loadWranglerConfig } from './wrangler.js'
 
-// Resolves the Durable Objects configuration of an application as its threads do
-export async function loadDurableObjectsConfig (application, configFile) {
+// Resolves the Durable Objects configuration of an application as its threads do, with what it was resolved from
+async function loadApplication (application, configFile) {
   // Imported lazily, since index.js exports the commands
   const { loadConfiguration } = await import('../index.js')
   const config = await loadConfiguration(configFile)
   const root = config[kMetadata].root
   const options = config.lavoratore ?? {}
-  const { config: wrangler } = await loadWranglerConfig(root, options.configFile, options.environment)
+  const { path: wranglerPath, config: wrangler } = await loadWranglerConfig(root, options.configFile, options.environment)
 
-  if (!wrangler.durable_objects && !wrangler.migrations && durableObjectExports(wrangler).length === 0 && !options.durableObjects) {
+  if (!needsDurableObjects(wrangler, options.durableObjects)) {
     return null
   }
 
-  return resolveDurableObjectsConfig({ application, root, wrangler, options: options.durableObjects })
+  return { config: resolveDurableObjectsConfig({ application, root, wrangler, options: options.durableObjects }), root, options, wrangler, wranglerPath }
+}
+
+export async function loadDurableObjectsConfig (application, configFile) {
+  return (await loadApplication(application, configFile))?.config ?? null
+}
+
+// wattpm <application>:durable-objects:apply
+async function apply (logger, configFile, _args, { application, logFatalError }) {
+  const loaded = await loadApplication(application.id, configFile)
+
+  if (!loaded) {
+    logFatalError(logger, `The application "${application.id}" has no Durable Objects.`)
+    return
+  }
+
+  let plan
+
+  try {
+    plan = await applyCatalog(loaded.config, { ...loaded, logger })
+  } catch (err) {
+    logFatalError(logger, `Cannot apply the Durable Object classes of the application "${application.id}": ${err.message}`)
+    return
+  }
+
+  for (const change of plan.changes) {
+    switch (change.type) {
+      case 'renamed':
+        logger.info(`Renamed the class "${change.from}" to "${change.to}".`)
+        break
+      case 'deleted':
+        logger.warn(`Deleting the class "${change.className}" and its data: the Watt instances complete the deletion.`)
+        break
+      case 'created':
+        logger.info(`Created the class "${change.className}" (generation ${change.generation}).`)
+        break
+      default:
+        logger.info(`Updated the class "${change.className}".`)
+    }
+  }
+
+  for (const { className, state } of plan.removable) {
+    logger.info(`The ${state} entry of the class "${className}" is applied, and can be removed from the exports.`)
+  }
+
+  for (const warning of plan.warnings) {
+    logger.warn(warning)
+  }
+
+  logger.info(`Applied the Durable Object classes of the application "${application.id}" (${plan.store}): ${plan.changes.length} changes. The deployment can roll out.`)
 }
 
 // wattpm <application>:durable-objects:rebuild-alarms
@@ -65,11 +114,7 @@ async function status (logger, configFile, _args, { application, logFatalError }
   }
 
   for (const change of result.changes) {
-    logger.info(`This configuration would apply: ${JSON.stringify(change)}`)
-  }
-
-  if (result.stale) {
-    logger.warn('This configuration is older than the last change of the classes: deployed, it applies no change.')
+    logger.info(`Applying this configuration would change: ${JSON.stringify(change)}`)
   }
 
   if (result.error) {
@@ -81,10 +126,23 @@ async function status (logger, configFile, _args, { application, logFatalError }
 export function createCommands (id) {
   const command = `${id}:durable-objects:rebuild-alarms`
   const statusCommand = `${id}:durable-objects:status`
+  const applyCommand = `${id}:durable-objects:apply`
 
   return {
-    commands: { [command]: rebuildAlarms, [statusCommand]: status },
+    commands: { [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply },
     help: {
+      [applyCommand]: {
+        usage: applyCommand,
+        description: 'Apply the renames and deletions of the Durable Object classes, before rolling out a deployment',
+        footer: `
+Run it once per deployment, with the configuration of the new deployment, before
+its rollout: it applies the renames, deletions and creations again declared in
+the exports, and records the deployment, so that the Watt instances of older
+deployments never undo them. It checks first that the Worker exports the live
+classes and not the deleted ones, and that no other application binds to the
+deleted classes. Deployments can then roll out in any order.
+`
+      },
       [statusCommand]: {
         usage: statusCommand,
         description: 'Show the catalog of the Durable Object namespaces, and what the configuration would change',

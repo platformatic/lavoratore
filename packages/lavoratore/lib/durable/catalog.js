@@ -9,7 +9,8 @@ import { namespaceKeyId } from './ids.js'
 const kCatalogVersion = 1
 
 // Every deployment is recorded, forever: a deployment which was forgotten would look new when one of its Watt instances
-// restarts, and could undo the changes made since. Identities are stored hashed, about 40 bytes per deployment.
+// restarts, and could undo the changes made since. Identities are stored hashed, so that a deployment takes less than
+// 100 bytes, with the key of its class mapping and its admission.
 function identityKey (deployment) {
   return createHash('sha256').update(deployment).digest('hex').slice(0, 16)
 }
@@ -22,7 +23,21 @@ export class CatalogError extends Error {
 }
 
 export function emptyCatalog () {
-  return { version: kCatalogVersion, revision: 0, namespaces: [], deployments: [], lastChange: null, exportsLifecycle: false }
+  return {
+    version: kCatalogVersion,
+    revision: 0,
+    namespaces: [],
+    deployments: [],
+    // The class-to-namespace mappings of the deployments, shared by the deployments with the same one
+    mappings: {},
+    lastChange: null,
+    // Once a deployment used the exports, migrations are rejected, as on Cloudflare
+    exportsUsed: false,
+    // The number of deployments admitted by the durable-objects:apply command, which orders them
+    admissions: 0,
+    // The tags of the migrations applied by the newest deployment using migrations
+    appliedMigrations: null,
+  }
 }
 
 // The first generation keeps the key derived from the original name, so the data of existing applications is found. Later
@@ -115,8 +130,27 @@ export function migrationsDeclaration (classes, steps, migrations) {
     kind: 'migrations',
     classes: [...classes.values()].filter(record => !record.internal),
     deleted: steps.flatMap(step => step.deleted),
+    tags: migrations.map(migration => migration.tag),
     fingerprint: fingerprint(migrations)
   }
+}
+
+// Migrations only grow: a deployment whose tags are a prefix of the applied ones is older, one which extends them is
+// newer. Diverging lists cannot be ordered.
+function compareMigrations (tags, applied) {
+  const common = Math.min(tags.length, applied.length)
+
+  for (let i = 0; i < common; i++) {
+    if (tags[i] !== applied[i]) {
+      return 'diverged'
+    }
+  }
+
+  return tags.length < applied.length ? 'older' : tags.length > applied.length ? 'newer' : 'same'
+}
+
+function mappingKey (mapping) {
+  return createHash('sha256').update(JSON.stringify(Object.entries(mapping).sort(([a], [b]) => a.localeCompare(b)))).digest('hex').slice(0, 16)
 }
 
 function recordOf (namespace) {
@@ -131,18 +165,38 @@ function recordOf (namespace) {
 }
 
 // Computes the next catalog from the current one and the declaration of a deployment. It is pure, and throws before
-// anything is written when the declaration is invalid against the catalog. Returns:
+// anything is written when the declaration is invalid against the catalog. mode is:
+// - "admit": the durable-objects:apply command, which applies all the changes and records the deployment as admitted.
+//   The order of the admissions is the order of the deployments.
+// - "follow": a Watt instance when the command applies the changes. A deployment which was not admitted changes no
+//   namespace, not even creating one: it runs without the classes which need a change.
+// - "start": a Watt instance which applies the changes itself, ordering deployments by when the catalog first sees them.
+// Returns:
 // - document: the next catalog, to commit when changed is true;
 // - records: the classes the deployment hosts, with their namespace keys;
-// - unavailable: the classes a stale deployment declares but the catalog does not have anymore;
+// - unavailable: the classes the deployment declares but cannot host;
 // - retired: the namespaces which are not live, whose local data every member deletes;
 // - pending: the namespaces whose deletion still needs its shared cleanup;
 // - changes, removable, warnings: what to report.
-export function planCatalog ({ application, declaration, document, deployment }) {
-  const next = structuredClone(document ?? emptyCatalog())
+export function planCatalog ({ application, declaration, document, deployment, mode = 'start' }) {
+  const next = { ...emptyCatalog(), ...structuredClone(document ?? {}) }
 
   if (next.version !== kCatalogVersion) {
     throw new CatalogError(`The Durable Objects catalog of the application "${application}" has the unsupported version ${next.version}.`)
+  }
+
+  // With the command, only the deployments it admitted plan against the catalog. Any other deployment serves what was
+  // recorded for it, if anything: matching its declaration with the current catalog is not enough, since an older
+  // deployment can declare a class which was deleted and created again since, i.e. another namespace.
+  //
+  // Migrations order themselves, so an application using them needs no command, as before the exports existed, until a
+  // deployment used the exports: from then on migrations are rejected, and only the command decides.
+  if (mode === 'follow' && (declaration.kind === 'exports' || next.exportsUsed)) {
+    const seen = next.deployments.find(entry => entry.id === identityKey(deployment))
+
+    if (!seen?.admission) {
+      return planRecorded(application, next, seen, declaration)
+    }
   }
 
   const result = { document: next, changed: false, stale: false, records: [], unavailable: [], retired: [], pending: [], changes: [], removable: [], warnings: [] }
@@ -150,6 +204,7 @@ export function planCatalog ({ application, declaration, document, deployment })
   const identity = identityKey(deployment)
 
   let seen = next.deployments.find(entry => entry.id === identity)
+  const known = Boolean(seen)
 
   if (!seen) {
     seen = { id: identity, revision }
@@ -157,8 +212,13 @@ export function planCatalog ({ application, declaration, document, deployment })
     result.changed = true
   }
 
-  // A deployment first seen before a change committed by another one must not undo it
-  result.stale = next.lastChange !== null && next.lastChange.deployment !== identity && next.lastChange.revision > seen.revision
+  result.stale = isStale(declaration, next, identity, seen)
+
+  if (result.stale && mode === 'admit') {
+    throw new CatalogError(
+      `This configuration of the application "${application}" is older than the last deployment applied: a newer deployment changed the Durable Object classes since.`
+    )
+  }
 
   const live = () => next.namespaces.filter(namespace => namespace.state === 'live')
   const byName = name => live().find(namespace => namespace.name === name)
@@ -170,22 +230,28 @@ export function planCatalog ({ application, declaration, document, deployment })
   }
 
   if (result.stale) {
-    planStale(declaration, live, byName, result)
+    // A stale deployment writes nothing, not even its own record
+    result.changed = false
+    planStale(declaration, next, live, known ? seen : null, result)
   } else if (declaration.kind === 'exports') {
     planExports(application, declaration, next, live, byName, change, result, revision)
   } else {
     planMigrations(application, declaration, next, change, result, revision)
   }
 
-  for (const namespace of next.namespaces) {
-    if (namespace.state !== 'live') {
-      result.retired.push({ keyId: namespace.keyId, name: namespace.name, originalName: namespace.originalName, state: namespace.state })
-    }
+  if (!result.stale) {
+    recordDeployment(next, seen, declaration, result)
 
-    if (namespace.state === 'deleting') {
-      result.pending.push({ keyId: namespace.keyId, name: namespace.name, originalName: namespace.originalName, revision: namespace.deletedRevision })
+    if (mode === 'admit' && seen.admission !== next.admissions) {
+      seen.admission = ++next.admissions
+      result.changed = true
     }
   }
+
+  collectRetired(next, result)
+
+  // The host runs the migrations of the deployment, and their deletions, only with this permission
+  result.applyMigrations = !result.stale && declaration.kind === 'migrations'
 
   if (result.changed) {
     next.revision = revision
@@ -194,13 +260,119 @@ export function planCatalog ({ application, declaration, document, deployment })
   return result
 }
 
-// A stale deployment changes nothing: it hosts the live namespaces matching the classes it declares, by name or by a
-// previous name, and the other classes are unavailable
-function planStale (declaration, live, byName, result) {
+function collectRetired (catalog, result) {
+  for (const namespace of catalog.namespaces) {
+    if (namespace.state !== 'live') {
+      result.retired.push({ keyId: namespace.keyId, name: namespace.name, originalName: namespace.originalName, state: namespace.state })
+    }
+
+    if (namespace.state === 'deleting') {
+      result.pending.push({ keyId: namespace.keyId, name: namespace.name, originalName: namespace.originalName, revision: namespace.deletedRevision })
+    }
+  }
+}
+
+// Whether a deployment is older than the last change of the classes, so that it must not apply anything:
+// - deployments admitted by the command are ordered by their admission;
+// - deployments using migrations are ordered by them, since migrations only grow;
+// - otherwise by the revision at which the catalog first saw them, which cannot order a deployment starting for the
+//   first time after a newer one changed the classes: see "Ordering deployments" in docs/durable-objects.md.
+function isStale (declaration, catalog, identity, seen) {
+  if (seen.admission && seen.admission < catalog.admissions) {
+    return true
+  }
+
+  if (declaration.kind === 'migrations' && catalog.appliedMigrations) {
+    const order = compareMigrations(declaration.tags, catalog.appliedMigrations)
+
+    if (order !== 'same') {
+      return order !== 'newer'
+    }
+  }
+
+  return catalog.lastChange !== null && catalog.lastChange.deployment !== identity && catalog.lastChange.revision > seen.revision
+}
+
+// Records what the deployment hosts, so that it resolves the same namespaces once it is stale
+function recordDeployment (catalog, seen, declaration, result) {
+  const mapping = Object.fromEntries(result.records.map(record => [record.className, record.keyId]))
+  const key = mappingKey(mapping)
+
+  if (seen.mapping !== key) {
+    catalog.mappings[key] = mapping
+    seen.mapping = key
+    result.changed = true
+  }
+
+  if (declaration.kind === 'migrations' && JSON.stringify(catalog.appliedMigrations) !== JSON.stringify(declaration.tags)) {
+    catalog.appliedMigrations = [...declaration.tags]
+    result.changed = true
+  }
+}
+
+// A deployment which the command did not admit writes nothing. It hosts the classes of the mapping recorded for it, i.e.
+// when it ran before the command was in use, if their namespaces are still live; the other classes wait for the
+// command.
+function planRecorded (application, catalog, seen, declaration) {
+  const result = {
+    document: catalog,
+    changed: false,
+    stale: false,
+    applyMigrations: false,
+    records: [],
+    unavailable: [],
+    unapplied: [],
+    retired: [],
+    pending: [],
+    changes: [],
+    removable: [],
+    warnings: []
+  }
+  const mapping = seen?.mapping ? catalog.mappings[seen.mapping] : {}
   const names = declaration.kind === 'exports' ? [...declaration.live.keys()] : declaration.classes.map(record => record.className)
 
   for (const name of names) {
-    const namespace = byName(name) ?? live().find(candidate => candidate.aliases.includes(name))
+    const namespace = catalog.namespaces.find(candidate => candidate.state === 'live' && candidate.keyId === mapping[name])
+
+    if (namespace) {
+      const record = recordOf(namespace)
+      record.className = name
+      record.aliases = [...new Set([namespace.name, ...namespace.aliases])].filter(alias => alias !== name)
+      result.records.push(record)
+    } else {
+      result.unapplied.push(name)
+    }
+  }
+
+  if (result.unapplied.length > 0) {
+    result.warnings.push(
+      `This deployment was not applied: run "wattpm ${application}:durable-objects:apply" before rolling it out. Meanwhile, these Durable Object classes are unavailable: ${result.unapplied.join(', ')}.`
+    )
+  }
+
+  collectRetired(catalog, result)
+  return result
+}
+
+// A stale deployment changes nothing. It hosts the namespaces it resolved when it was current, through its recorded
+// mapping, so that it never reaches a namespace created after it, i.e. a class created again with the same name.
+// Without a mapping, it resolves its classes by name, and by previous names. The other classes are unavailable.
+function planStale (declaration, catalog, live, seen, result) {
+  const mapping = seen?.mapping ? catalog.mappings[seen.mapping] : null
+  const names = declaration.kind === 'exports' ? [...declaration.live.keys()] : declaration.classes.map(record => record.className)
+  const declared = declaration.kind === 'migrations' ? new Map(declaration.classes.map(record => [record.className, record.keyId])) : null
+
+  for (const name of names) {
+    let namespace
+
+    if (mapping) {
+      namespace = live().find(candidate => candidate.keyId === mapping[name])
+    } else if (declared) {
+      // The namespaces of migrations are derived from their history
+      namespace = live().find(candidate => candidate.keyId === declared.get(name))
+    } else {
+      namespace = live().find(candidate => candidate.name === name) ?? live().find(candidate => candidate.aliases.includes(name))
+    }
 
     if (namespace) {
       const record = recordOf(namespace)
@@ -216,6 +388,11 @@ function planStale (declaration, live, byName, result) {
 }
 
 function planExports (application, declaration, next, live, byName, change, result, revision) {
+  if (!next.exportsUsed) {
+    next.exportsUsed = true
+    result.changed = true
+  }
+
   const origins = new Map()
 
   for (const [from, to] of declaration.renames) {
@@ -229,7 +406,6 @@ function planExports (application, declaration, next, live, byName, change, resu
     if (source) {
       source.name = to
       source.aliases = [...new Set([...source.aliases, from])]
-      next.exportsLifecycle = true
       change('renamed', { from, to, keyId: source.keyId })
     } else if (target?.aliases.includes(from)) {
       result.removable.push({ className: from, state: 'renamed' })
@@ -248,7 +424,6 @@ function planExports (application, declaration, next, live, byName, change, resu
     if (namespace) {
       namespace.state = 'deleting'
       namespace.deletedRevision = revision
-      next.exportsLifecycle = true
       change('deleted', { className: name, keyId: namespace.keyId, generation: namespace.generation })
     } else if (!next.namespaces.some(candidate => candidate.name === name && candidate.state === 'deleting')) {
       result.removable.push({ className: name, state: 'deleted' })
@@ -288,10 +463,6 @@ function planExports (application, declaration, next, live, byName, change, resu
       createdRevision: revision
     })
 
-    if (generation > 1) {
-      next.exportsLifecycle = true
-    }
-
     change('created', { className: name, generation })
   }
 
@@ -311,9 +482,9 @@ function planExports (application, declaration, next, live, byName, change, resu
 // Applications using migrations keep the catalog current, so that they can move to the exports later. The migrations
 // stay the source of truth: their classes keep the keys derived from their original names.
 function planMigrations (application, declaration, next, change, result, revision) {
-  if (next.exportsLifecycle) {
+  if (next.exportsUsed) {
     throw new CatalogError(
-      'The Durable Object classes were renamed or deleted with the exports of the Wrangler configuration: the application cannot move back to migrations.'
+      'The application declares its Durable Object classes with the exports of the Wrangler configuration: as on Cloudflare, it cannot move back to migrations.'
     )
   }
 
@@ -428,10 +599,10 @@ export function checkExternalBindings (application, declaration, plan, bindings 
 // Loads the catalog, plans against it and commits the plan when it changes the catalog, retrying when another member
 // committed in the meantime. A stale deployment commits nothing. store is { load(), commit(document, version) }. The
 // plan is validated against the bindings of the other applications before anything is written.
-export async function reconcileCatalog ({ store, application, declaration, deployment, externalBindings, attempts = 20 }) {
+export async function reconcileCatalog ({ store, application, declaration, deployment, mode = 'start', externalBindings, attempts = 20 }) {
   for (let attempt = 0; attempt < attempts; attempt++) {
     const { document, version } = await store.load()
-    const plan = planCatalog({ application, declaration, document, deployment })
+    const plan = planCatalog({ application, declaration, document, deployment, mode })
 
     if (!plan.stale) {
       checkExternalBindings(application, declaration, plan, externalBindings)
@@ -450,9 +621,9 @@ export async function reconcileCatalog ({ store, application, declaration, deplo
 }
 
 // Plans against the current catalog without committing anything, i.e. to learn about changes of newer deployments
-export async function readCatalog ({ store, application, declaration, deployment }) {
+export async function readCatalog ({ store, application, declaration, deployment, mode = 'start' }) {
   const { document } = await store.load()
-  return planCatalog({ application, declaration, document, deployment })
+  return planCatalog({ application, declaration, document, deployment, mode })
 }
 
 // Marks the deletion of a namespace as done, once its shared cleanup completed. Returns false when it was already done.

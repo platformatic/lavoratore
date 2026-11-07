@@ -3,7 +3,7 @@
   "entrypoint": "caller",
   "applications": [
     { "id": "objects", "path": "./services/objects", "config": "watt.json" },
-    { "id": "caller", "path": "./services/caller", "config": "watt.json" }
+    { "id": "caller", "path": "./services/caller" }
   ],
   "restartOnError": false
 }

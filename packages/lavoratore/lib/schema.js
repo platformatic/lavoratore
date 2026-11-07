@@ -180,6 +180,12 @@ export const durableObjects = {
         }
       ]
     },
+    apply: {
+      description:
+        'Who applies the renames and deletions of the classes declared in the exports, and their creations again: "command" is the durable-objects:apply command, run once per deployment before its rollout, "start" is the first Watt instance which starts with the configuration. Defaults to "command" with the coordinator placement, "start" otherwise.',
+      type: 'string',
+      enum: ['command', 'start']
+    },
     catalogRefreshInterval: {
       description:
         'Milliseconds between two reads of the catalog of the namespaces, to learn about the classes deleted by newer deployments.',

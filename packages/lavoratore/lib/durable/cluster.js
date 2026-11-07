@@ -42,6 +42,27 @@ class MemberGateway extends RpcTarget {
   alarm (className, id, scheduledTime, retryCount) {
     return this.#node.handle(this.#session, router => router.alarm(this.#node.application, className, id, scheduledTime, retryCount, true))
   }
+
+  // The same, with the namespace key of the object: members of different deployments can know a class by different
+  // names, or have different classes with the same name, i.e. after a class was deleted and created again
+  invokeNamespace (keyId, className, id, name, method, ...args) {
+    return this.#node.handle(this.#session, router => router.invoke(this.#node.application, className, id, name, method, args, true, keyId))
+  }
+
+  alarmNamespace (keyId, className, id, scheduledTime, retryCount) {
+    return this.#node.handle(this.#session, router => router.alarm(this.#node.application, className, id, scheduledTime, retryCount, true, keyId))
+  }
+}
+
+// The namespace key of an object key, "<application>/<namespace key>/<id>"
+function keyIdOf (objectKey) {
+  const parts = objectKey.split('/')
+  return parts[parts.length - 2]
+}
+
+// Members running a version of Lavoratore without the methods above
+function isMissingMethod (err, method) {
+  return err instanceof TypeError && err.message.includes(`'${method}' is not a function`)
 }
 
 // Places objects across the members (Watt instances) of the application, using a ValkeyRegistry, and connects the
@@ -184,11 +205,33 @@ export class ClusterNode {
   }
 
   invoke (owner, objectKey, className, id, name, method, args) {
-    return this.#forward(owner, objectKey, gateway => gateway.invoke(className, id, name, method, ...args))
+    return this.#forward(owner, objectKey, gateway =>
+      this.#withNamespace(owner, objectKey, 'invokeNamespace', () => gateway.invokeNamespace(keyIdOf(objectKey), className, id, name, method, ...args))
+    )
   }
 
   alarm (owner, objectKey, className, id, scheduledTime, retryCount) {
-    return this.#forward(owner, objectKey, gateway => gateway.alarm(className, id, scheduledTime, retryCount))
+    return this.#forward(owner, objectKey, gateway =>
+      this.#withNamespace(owner, objectKey, 'alarmNamespace', () => gateway.alarmNamespace(keyIdOf(objectKey), className, id, scheduledTime, retryCount))
+    )
+  }
+
+  // A member running a Lavoratore without namespace forwarding resolves the class by name, and no name proves which
+  // namespace it reaches there: renames can move a name to another namespace, and classes can be created again. Its
+  // calls are refused until it is upgraded, rather than run on the wrong data.
+  async #withNamespace (owner, objectKey, method, call) {
+    try {
+      return await call()
+    } catch (err) {
+      if (!isMissingMethod(err, method)) {
+        throw err
+      }
+
+      throw unavailable(
+        `The member "${owner.memberId}" runs a version of Lavoratore without namespace forwarding, which cannot receive the calls to the Durable Object "${objectKey}": upgrade it.`,
+        true
+      )
+    }
   }
 
   // Runs a call received from another member

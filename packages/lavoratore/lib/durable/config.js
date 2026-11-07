@@ -136,6 +136,17 @@ export function durableObjectExports (wrangler) {
   return Object.entries(wrangler.exports ?? {}).filter(([, entry]) => entry?.type === 'durable-object')
 }
 
+// Whether the application has Durable Objects to host or to reconcile. An exports map without Durable Objects counts:
+// it is what remains once the last class was deleted and its entry removed, and the catalog must still be followed.
+export function needsDurableObjects (wrangler, options) {
+  return Boolean(
+    wrangler.durable_objects ||
+      wrangler.migrations ||
+      (wrangler.exports !== null && typeof wrangler.exports === 'object') ||
+      options
+  )
+}
+
 // The Durable Object bindings of an application: those of the Wrangler configuration file, overridden by name by those of
 // the application configuration file. Each one references a class of an application, by default the one binding it.
 export function resolveBindings (application, wrangler, options = {}) {
@@ -221,6 +232,20 @@ export function resolveMigrations (application, migrations = []) {
 // Merges the Wrangler configuration with the application configuration, which takes precedence
 // internalClasses are the names of the classes Lavoratore registers to implement other bindings on Durable Objects, such
 // as queues. Their names are not valid JavaScript identifiers, so they never clash with the classes of the Worker.
+// Who applies the changes of the exports. Several Watt instances can run several deployments at once, which only the
+// command orders: "start" is for a single Watt instance.
+function resolveApply (apply, placement) {
+  if (placement.type === 'coordinator') {
+    if (apply === 'start') {
+      throw new Error('The "start" value of "durableObjects.apply" requires the local placement: with the coordinator placement, Watt instances of several deployments run at once, and only the durable-objects:apply command orders them.')
+    }
+
+    return 'command'
+  }
+
+  return apply ?? 'start'
+}
+
 export function resolveDurableObjectsConfig ({ application, applications, root, wrangler, options = {}, internalClasses = [] }) {
   const bindings = resolveBindings(application, wrangler, options)
 
@@ -230,7 +255,10 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
     throw new Error('The Wrangler configuration file declares Durable Objects both in "exports" and in "migrations", which are mutually exclusive.')
   }
 
-  const useExports = !options.migrations && exported.length > 0
+  // An exports map without Durable Objects, i.e. once the last class was deleted and its entry removed, keeps the
+  // application on the exports: the catalog forbids going back to migrations
+  const declaresExports = wrangler.exports !== null && typeof wrangler.exports === 'object' && !(wrangler.migrations?.length > 0)
+  const useExports = !options.migrations && (exported.length > 0 || declaresExports)
   let classes
   let steps
   let declaration
@@ -282,6 +310,7 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
   const secret = options.secret
   const keys = new Map()
   const replication = resolveReplication(options.storage)
+  const placement = resolvePlacement(options.placement, replication !== null, applications)
 
   return {
     application,
@@ -296,7 +325,8 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
     limits: resolveLimits(options.limits),
     leaseTtl: options.placement?.leaseTtl ?? 10000,
     replication,
-    placement: resolvePlacement(options.placement, replication !== null, applications),
+    placement,
+    apply: resolveApply(options.apply, placement),
     // The key used to derive and validate the IDs of the namespaces hosted by an application
     getApplicationKey (target) {
       let key = keys.get(target)

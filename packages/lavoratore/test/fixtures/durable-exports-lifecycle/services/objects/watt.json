@@ -8,6 +8,7 @@
         "replica": "{PLT_TESTS_REPLICA_URL}"
       },
       "placement": { "leaseTtl": 2000 },
+      "apply": "{PLT_TESTS_APPLY}",
       "catalogRefreshInterval": 500
     }
   }

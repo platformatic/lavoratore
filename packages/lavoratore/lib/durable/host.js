@@ -95,6 +95,49 @@ class HostGateway extends RpcTarget {
   forwardedAlarm (className, id, scheduledTime, retryCount) {
     return this.#host.alarm(className, id, scheduledTime, retryCount, true)
   }
+
+  // The same, with the namespace of the object, which takes precedence over the class name
+  invokeNamespace (keyId, className, id, name, method, ...args) {
+    return this.#host.invoke(className, id, name, method, args, false, keyId)
+  }
+
+  alarmNamespace (keyId, className, id, scheduledTime, retryCount) {
+    return this.#host.alarm(className, id, scheduledTime, retryCount, false, keyId)
+  }
+
+  forwardedInvokeNamespace (keyId, className, id, name, method, ...args) {
+    return this.#host.invoke(className, id, name, method, args, true, keyId)
+  }
+
+  forwardedAlarmNamespace (keyId, className, id, scheduledTime, retryCount) {
+    return this.#host.alarm(className, id, scheduledTime, retryCount, true, keyId)
+  }
+}
+
+// What a host serves: its classes with their namespaces and previous names, and the classes waiting for the command
+function classesSignature (records, unapplied) {
+  const classes = records.map(record => `${record.className}=${record.keyId}:${[...record.aliases].sort().join(',')}`).sort()
+  return JSON.stringify([classes, [...unapplied].sort()])
+}
+
+// As on Cloudflare, the live classes must be exported by the Worker, and the deleted ones must not anymore. Used by the
+// hosts and by the durable-objects:apply command.
+export function validateWorkerModule (config, module, internalClasses = new Map()) {
+  const { declaration } = config
+
+  for (const { className, internal } of config.classes.values()) {
+    if (internal ? !internalClasses.has(className) : typeof module[className] !== 'function') {
+      throw new Error(`The Durable Object class "${className}" is not exported by the Worker.`)
+    }
+  }
+
+  if (declaration?.kind === 'exports') {
+    for (const className of declaration.deleted) {
+      if (typeof module[className] === 'function') {
+        throw new Error(`The Durable Object class "${className}" is deleted in the exports, but the Worker still exports it. Remove the class from the Worker first.`)
+      }
+    }
+  }
 }
 
 // Hosts the instances of the Durable Object classes of the application which this thread owns
@@ -127,6 +170,7 @@ export class DurableObjectHost {
   #catalogStore
   #deployment
   #deletedClasses
+  #unappliedClasses
   #retired
   #recordsByKeyId
   #refreshTimer
@@ -153,6 +197,7 @@ export class DurableObjectHost {
     this.#renewing = false
     this.#lastRenewal = 0
     this.#deletedClasses = new Set()
+    this.#unappliedClasses = new Set()
     this.#retired = new Map()
     this.#recordsByKeyId = new Map()
     this.#refreshing = null
@@ -200,9 +245,11 @@ export class DurableObjectHost {
     }
 
     // The classes are resolved against the catalog of the namespaces before anything else uses them
-    await this.#reconcile()
+    const plan = await this.#reconcile()
 
-    const applied = applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
+    // The migrations of the deployment, with their deletions of local data, alarms and replicas, run only when the plan
+    // allows it: a stale deployment, or one the command did not admit, could delete classes the catalog keeps
+    const applied = plan && !plan.applyMigrations ? null : applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
 
     if (this.#replication) {
       await this.#deleteReplicas(applied)
@@ -256,23 +303,8 @@ export class DurableObjectHost {
     this.#refreshTimer = setInterval(() => this.#refreshCatalog(), this.#config.catalogRefreshInterval).unref()
   }
 
-  // As on Cloudflare, the live classes must be exported by the Worker, and the deleted ones must not anymore
   #validateModule () {
-    const { declaration } = this.#config
-
-    for (const { className, internal } of this.#config.classes.values()) {
-      if (internal ? !this.#internalClasses.has(className) : typeof this.#module[className] !== 'function') {
-        throw new Error(`The Durable Object class "${className}" is not exported by the Worker.`)
-      }
-    }
-
-    if (declaration?.kind === 'exports') {
-      for (const className of declaration.deleted) {
-        if (typeof this.#module[className] === 'function') {
-          throw new Error(`The Durable Object class "${className}" is deleted in the exports, but the Worker still exports it. Remove the class from the Worker first.`)
-        }
-      }
-    }
+    validateWorkerModule(this.#config, this.#module, this.#internalClasses)
   }
 
   // The catalog lives where the data is: in the replica, in Valkey with the coordinator placement, in the local
@@ -316,6 +348,7 @@ export class DurableObjectHost {
       application: this.#application,
       declaration,
       deployment: this.#deployment,
+      mode: this.#config.apply === 'command' ? 'follow' : 'start',
       externalBindings: this.#config.externalBindings
     })
     this.#applyPlan(plan)
@@ -324,6 +357,8 @@ export class DurableObjectHost {
     if (this.#isFirstWorker()) {
       this.#report(plan)
     }
+
+    return plan
   }
 
   // Replaces the records of the classes with the ones of the catalog. Internal classes, such as queues, are not in it.
@@ -353,6 +388,7 @@ export class DurableObjectHost {
     }
 
     this.#deletedClasses = new Set(plan.unavailable)
+    this.#unappliedClasses = new Set(plan.unapplied ?? [])
 
     if (declaration?.kind === 'exports') {
       for (const className of declaration.deleted) {
@@ -426,18 +462,35 @@ export class DurableObjectHost {
         store: this.#catalogStore,
         application: this.#application,
         declaration: this.#config.declaration,
-        deployment: this.#deployment
+        deployment: this.#deployment,
+        mode: this.#config.apply === 'command' ? 'follow' : 'start'
       })
 
-      // Only changes made by others matter: this deployment committed its own at startup
-      if (plan.stale) {
-        const live = new Set(plan.records.map(record => record.keyId))
-        const removed = Array.from(this.#config.classes.values()).filter(record => !record.internal && !live.has(record.keyId))
+      // The plan describes the catalog as it is when it changes nothing: then its classes replace the current ones, i.e.
+      // after a newer deployment made this one stale, or after the command applied this one while it was waiting
+      if (plan.stale || plan.changes.length === 0) {
+        const previous = Array.from(this.#config.classes.values()).filter(record => !record.internal)
 
-        this.#applyPlan(plan)
+        if (classesSignature(previous, this.#unappliedClasses) !== classesSignature(plan.records, plan.unapplied ?? [])) {
+          const live = new Set(plan.records.map(record => record.keyId))
+          const known = new Set(previous.map(record => record.keyId))
 
-        for (const record of removed) {
-          this.#logger.warn({ application: this.#application, className: record.className }, `The Durable Object class "${record.className}" was deleted by a newer deployment.`)
+          this.#applyPlan(plan)
+
+          for (const record of previous) {
+            if (!live.has(record.keyId)) {
+              this.#logger.warn({ application: this.#application, className: record.className }, `The Durable Object class "${record.className}" was deleted by a newer deployment.`)
+            }
+          }
+
+          for (const record of plan.records) {
+            if (!known.has(record.keyId)) {
+              this.#logger.info({ application: this.#application, className: record.className }, `The Durable Object class "${record.className}" is available.`)
+            }
+          }
+        } else {
+          this.#retired = new Map(plan.retired.map(namespace => [namespace.keyId, namespace]))
+          this.#pending = plan.pending
         }
       } else {
         this.#retired = new Map(plan.retired.map(namespace => [namespace.keyId, namespace]))
@@ -451,12 +504,35 @@ export class DurableObjectHost {
     }
   }
 
+  // Calls forwarded by other members, and alarms, name the namespace of the object: the class of this deployment hosting
+  // it is found by that, since deployments can name classes differently. A namespace this deployment does not host, i.e.
+  // a class created by a newer deployment, cannot run here.
+  async #findRecordByKey (keyId, className) {
+    let record = this.#recordsByKeyId.get(keyId)
+
+    if (!record && this.#catalogStore && !this.#retired.has(keyId) && Date.now() - this.#lastRefresh > 1000) {
+      this.#lastRefresh = Date.now()
+      await this.#refreshCatalog()
+      record = this.#recordsByKeyId.get(keyId)
+    }
+
+    if (record) {
+      return record
+    }
+
+    if (this.#retired.has(keyId)) {
+      throw classDeleted(this.#application, className)
+    }
+
+    throw unavailable(`The Durable Object class "${className}" (namespace ${keyId}) of the application "${this.#application}" is not hosted by this deployment.`)
+  }
+
   // A member of a newer deployment can call a class by a name this one does not know yet, i.e. after a rename: the
   // catalog is read again, at most once per second, before the class is reported as missing
   async #findRecord (className) {
     let record = this.#config.aliases.get(className)
 
-    if (!record && this.#catalogStore && !this.#deletedClasses.has(className) && Date.now() - this.#lastRefresh > 1000) {
+    if (!record && this.#catalogStore && !this.#deletedClasses.has(className) && !this.#unappliedClasses.has(className) && Date.now() - this.#lastRefresh > 1000) {
       this.#lastRefresh = Date.now()
       await this.#refreshCatalog()
       record = this.#config.aliases.get(className)
@@ -551,8 +627,8 @@ export class DurableObjectHost {
     newMessagePortRpcSession(new PortAdapter(port), new HostGateway(this))
   }
 
-  async invoke (className, id, name, method, args, forwarded = false) {
-    const instance = await this.#getInstance(className, id, name, forwarded)
+  async invoke (className, id, name, method, args, forwarded = false, keyId = null) {
+    const instance = await this.#getInstance(className, id, name, forwarded, keyId)
 
     if (instance.owner) {
       return this.#cluster.invoke(instance.owner, instance.objectKey, className, id, name, method, args)
@@ -575,8 +651,8 @@ export class DurableObjectHost {
 
   // Runs an alarm delivered by a scheduler. Retries are tracked in the alarm index rather than in memory, so that
   // they survive restarts.
-  async alarm (className, id, scheduledTime, retryCount, forwarded = false) {
-    const instance = await this.#getInstance(className, id, undefined, forwarded)
+  async alarm (className, id, scheduledTime, retryCount, forwarded = false, keyId = null) {
+    const instance = await this.#getInstance(className, id, undefined, forwarded, keyId)
 
     if (instance.owner) {
       return this.#cluster.alarm(instance.owner, instance.objectKey, className, id, scheduledTime, retryCount)
@@ -653,15 +729,21 @@ export class DurableObjectHost {
   }
 
   // Returns the local instance of the object, or { owner, objectKey } when another member owns it
-  async #getInstance (className, id, name, forwarded) {
+  async #getInstance (className, id, name, forwarded, keyId = null) {
     if (this.#closing) {
       throw notOwner(`${this.#application}/${id}`)
     }
 
-    const record = await this.#findRecord(className)
+    const record = keyId ? await this.#findRecordByKey(keyId, className) : await this.#findRecord(className)
 
     if (!record && this.#deletedClasses.has(className)) {
       throw classDeleted(this.#application, className)
+    }
+
+    if (!record && this.#unappliedClasses.has(className)) {
+      throw unavailable(
+        `The Durable Object class "${className}" of the application "${this.#application}" needs the changes of this deployment, which "wattpm ${this.#application}:durable-objects:apply" applies.`
+      )
     }
 
     if (!record) {
@@ -1250,9 +1332,10 @@ export class DurableObjectHost {
       return
     }
 
-    const className = this.#recordsByKeyId.get(keyId)?.className ?? namespace
+    const record = this.#recordsByKeyId.get(keyId)
+    const className = record?.className ?? namespace
 
-    this.#router.alarm(this.#application, className, id, time, retry).catch(err => {
+    this.#router.alarm(this.#application, className, id, time, retry, false, record ? keyId : null).catch(err => {
       this.#logger.error({ err: ensureLoggableError(err), objectKey }, 'Cannot deliver the alarm of a Durable Object.')
     })
   }

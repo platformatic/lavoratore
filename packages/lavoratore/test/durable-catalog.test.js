@@ -1,7 +1,7 @@
 import { deepStrictEqual, notStrictEqual, ok, strictEqual, throws } from 'node:assert'
 import { test } from 'node:test'
 import { catalogKeyId, checkExternalBindings, deploymentIdentity, exportsDeclaration, migrationsDeclaration, planCatalog } from '../lib/durable/catalog.js'
-import { externalBindings, resolveMigrations } from '../lib/durable/config.js'
+import { externalBindings, needsDurableObjects, resolveDurableObjectsConfig, resolveMigrations } from '../lib/durable/config.js'
 import { namespaceKeyId } from '../lib/durable/ids.js'
 
 const sqlite = { type: 'durable-object', storage: 'sqlite' }
@@ -13,8 +13,8 @@ function declare (exports) {
 }
 
 // Plans with the exports of a deployment, and returns the plan with its committed catalog
-function apply (document, exports, deployment = 'd1') {
-  const plan = planCatalog({ application: 'app', declaration: declare(exports), document, deployment })
+function apply (document, exports, deployment = 'd1', mode = 'start') {
+  const plan = planCatalog({ application: 'app', declaration: declare(exports), document, deployment, mode })
   return { ...plan, document: plan.changed ? plan.document : document ?? plan.document }
 }
 
@@ -120,7 +120,7 @@ test('a new class can take the previous name of a renamed one', () => {
   strictEqual(a.generation, 2)
   notStrictEqual(a.keyId, b.keyId)
   deepStrictEqual(b.aliases, [])
-  strictEqual(plan.warnings.length, 1)
+  ok(plan.warnings.some(warning => warning.includes('is not reachable by its previous name "A"')), plan.warnings.join('\n'))
 })
 
 test('invalid declarations are rejected before anything changes', () => {
@@ -183,7 +183,7 @@ test('a deployment stays stale after many newer deployments', () => {
   deepStrictEqual(stale.unavailable, ['Counter'])
 
   // Identities are stored hashed, so that the history stays small
-  ok(JSON.stringify(document).length < 502 * 60, `The catalog takes ${JSON.stringify(document).length} bytes`)
+  ok(JSON.stringify(document).length < 502 * 100, `The catalog takes ${JSON.stringify(document).length} bytes`)
 })
 
 test('the deployment identity is the deployment ID, or the fingerprint of the declaration', () => {
@@ -275,4 +275,258 @@ test('the bindings of other applications are those in effect, with the applicati
 
   // Overridden to another application
   deepStrictEqual(externalBindings('caller', 'objects', wrangler, { bindings: { COUNTER: { className: 'Counter', application: 'elsewhere' }, ROOM: 'Room' } }), [])
+})
+
+// Deletes Counter and marks the deletion as done, as the cleanup would
+function deleteCounter (document, exports, deployment, mode) {
+  const plan = apply(document, exports, deployment, mode)
+  const cleaned = structuredClone(plan.document)
+
+  for (const namespace of cleaned.namespaces) {
+    if (namespace.state === 'deleting') {
+      namespace.state = 'deleted'
+    }
+  }
+
+  return cleaned
+}
+
+test('a stale deployment keeps the namespaces it had, never the ones created after it', () => {
+  // Counter is deleted and created again
+  const first = apply(null, { Counter: sqlite, A: sqlite }, 'old')
+  const firstCounter = first.records.find(record => record.className === 'Counter').keyId
+  const firstA = first.records.find(record => record.className === 'A').keyId
+
+  let document = deleteCounter(first.document, { A: sqlite, Counter: deleted }, 'new')
+
+  // A is renamed to B, and a new A is created
+  document = apply(document, { B: sqlite, A: renamed('B') }, 'newer').document
+  const recreated = apply(document, { B: sqlite, A: sqlite, Counter: sqlite }, 'newest')
+  const secondCounter = recreated.records.find(record => record.className === 'Counter').keyId
+  notStrictEqual(secondCounter, firstCounter)
+
+  // The first deployment restarts: its Counter is gone, its A is the namespace now named B
+  const stale = apply(recreated.document, { Counter: sqlite, A: sqlite }, 'old')
+  strictEqual(stale.stale, true)
+  deepStrictEqual(stale.unavailable, ['Counter'])
+  deepStrictEqual(stale.records.map(({ className, keyId }) => ({ className, keyId })), [{ className: 'A', keyId: firstA }])
+})
+
+test('deployments using migrations are ordered by their migrations', () => {
+  const declareMigrations = migrations => {
+    const { classes, steps } = resolveMigrations('app', migrations)
+    return migrationsDeclaration(classes, steps, migrations)
+  }
+
+  const v1 = [{ tag: 'v1', new_sqlite_classes: ['Counter', 'Room'] }]
+  const v2 = [...v1, { tag: 'v2', deleted_classes: ['Counter'] }]
+
+  const first = planCatalog({ application: 'app', declaration: declareMigrations(v1), document: null, deployment: 'm1' })
+  const second = planCatalog({ application: 'app', declaration: declareMigrations(v2), document: first.document, deployment: 'm2' })
+  deepStrictEqual(second.document.appliedMigrations, ['v1', 'v2'])
+
+  // A deployment with only v1 starts for the first time now: its migrations show it is older
+  const late = planCatalog({ application: 'app', declaration: declareMigrations(v1), document: second.document, deployment: 'never-seen' })
+  strictEqual(late.stale, true)
+  deepStrictEqual(late.unavailable, ['Counter'])
+
+  // Diverging migrations cannot be ordered, and change nothing
+  const diverged = planCatalog({ application: 'app', declaration: declareMigrations([...v1, { tag: 'other', deleted_classes: ['Room'] }]), document: second.document, deployment: 'm3' })
+  strictEqual(diverged.stale, true)
+})
+
+test('an exports map without Durable Objects keeps the application on the exports', () => {
+  const config = wrangler => resolveDurableObjectsConfig({ application: 'app', root: '/tmp', wrangler, options: { storage: { path: '.' } }, internalClasses: ['lavoratore:queue'] })
+
+  // Once the last class was deleted and its entry removed, i.e. with a queue keeping the host
+  strictEqual(config({ exports: {} }).declaration.kind, 'exports')
+  strictEqual(config({ exports: { Api: { type: 'worker' } } }).declaration.kind, 'exports')
+  strictEqual(config({}).declaration.kind, 'migrations')
+  strictEqual(config({ exports: {}, migrations: [{ tag: 'v1', new_sqlite_classes: [] }] }).declaration.kind, 'migrations')
+
+  // The catalog accepts it once every class is deleted, and rejects it while one is live
+  const document = deleteCounter(apply(null, { Counter: sqlite }).document, { Counter: deleted }, 'd2')
+  strictEqual(apply(document, {}, 'd3').records.length, 0)
+  throws(() => apply(apply(null, { Counter: sqlite }).document, {}, 'd2'), /"Counter" exists: declare it/)
+})
+
+test('the command admits deployments in order, and their Watt instances follow it', () => {
+  // Each deployment is applied by the command before its rollout
+  const d1 = apply(null, { Counter: sqlite, Room: sqlite }, 'd1', 'admit')
+  const d2 = deleteCounter(d1.document, { Room: sqlite, Counter: deleted }, 'd2', 'admit')
+  strictEqual(d2.admissions, 2)
+
+  // The Watt instances of d2 apply nothing more, those of d1 are stale
+  const current = apply(d2, { Room: sqlite, Counter: deleted }, 'd2', 'follow')
+  strictEqual(current.stale, false)
+  deepStrictEqual(current.changes, [])
+  const old = apply(d2, { Counter: sqlite, Room: sqlite }, 'd1', 'follow')
+  strictEqual(old.stale, true)
+  deepStrictEqual(old.unavailable, ['Counter'])
+
+  // An older deployment cannot be applied again
+  throws(() => apply(d2, { Counter: sqlite, Room: sqlite }, 'd1', 'admit'), /older than the last deployment applied/)
+})
+
+test('a deployment which was not admitted cannot rename, delete or create classes again', () => {
+  const d1 = apply(null, { Counter: sqlite, ChatRoom: sqlite }, 'd1', 'admit').document
+
+  // A rollout which reaches the catalog without the command, i.e. late: its deletion and its rename are not applied
+  const late = apply(d1, { Room: sqlite, ChatRoom: renamed('Room'), Counter: deleted }, 'late', 'follow')
+  strictEqual(late.changed, false)
+  deepStrictEqual(late.unapplied, ['Room'])
+  deepStrictEqual(late.unavailable, [])
+  deepStrictEqual(late.records, [])
+  ok(late.warnings.some(warning => warning.includes('wattpm app:durable-objects:apply')), late.warnings.join('\n'))
+
+  // Once Counter is deleted, a deployment which was not admitted does not create it again: it serves nothing at all
+  const d2 = deleteCounter(d1, { ChatRoom: sqlite, Counter: deleted }, 'd2', 'admit')
+  const old = apply(d2, { Counter: sqlite, ChatRoom: sqlite }, 'never-admitted', 'follow')
+  deepStrictEqual(old.unapplied, ['Counter', 'ChatRoom'])
+  strictEqual(old.changed, false)
+
+  // Creating a class needs the command too
+  const added = apply(d2, { ChatRoom: sqlite, Counter: deleted, Lobby: sqlite }, 'd3', 'follow')
+  strictEqual(added.changed, false)
+  deepStrictEqual(added.unapplied, ['ChatRoom', 'Lobby'])
+  deepStrictEqual(added.records, [])
+
+  // Once applied, its Watt instances host it
+  const applied = apply(d2, { ChatRoom: sqlite, Counter: deleted, Lobby: sqlite }, 'd3', 'admit')
+  deepStrictEqual(apply(applied.document, { ChatRoom: sqlite, Counter: deleted, Lobby: sqlite }, 'd3', 'follow').records.map(record => record.className).sort(), ['ChatRoom', 'Lobby'])
+})
+
+test('a deployment creating a class cannot start after a newer one deleted it, even if the catalog never had it', () => {
+  const d0 = apply(null, { Room: sqlite }, 'd0', 'admit').document
+
+  // A creates Counter, but its Watt instances have not started; B deletes it, before the catalog ever had it
+  const b = apply(d0, { Room: sqlite, Counter: deleted }, 'b', 'admit')
+  deepStrictEqual(b.removable, [{ className: 'Counter', state: 'deleted' }])
+
+  // A finally starts, without having been applied: it does not create Counter
+  const a = apply(b.document, { Room: sqlite, Counter: sqlite }, 'a', 'follow')
+  strictEqual(a.changed, false)
+  deepStrictEqual(a.unapplied, ['Room', 'Counter'])
+
+  // Applying it now makes it the newest deployment: the order of the commands is the order of the deployments
+  strictEqual(apply(b.document, { Room: sqlite, Counter: sqlite }, 'a', 'admit').records.length, 2)
+})
+
+test('the Watt instances which apply the changes themselves order deployments by when they first see them', () => {
+  const d1 = apply(null, { Counter: sqlite }, 'd1').document
+  const d2 = deleteCounter(d1, { Counter: deleted }, 'd2')
+
+  // A deployment never seen looks new: this is the limit of the order of first sight
+  const late = apply(d2, { Counter: sqlite }, 'late')
+  strictEqual(late.stale, false)
+  strictEqual(late.records[0].generation, 2)
+})
+
+test('an admission older than the last one makes a deployment stale, whatever its migrations', () => {
+  const declareMigrations = migrations => {
+    const { classes, steps } = resolveMigrations('app', migrations)
+    return migrationsDeclaration(classes, steps, migrations)
+  }
+
+  const v1 = [{ tag: 'v1', new_sqlite_classes: ['Counter'] }]
+  const v2 = [...v1, { tag: 'v2', new_sqlite_classes: ['Room'] }]
+
+  const first = planCatalog({ application: 'app', declaration: declareMigrations(v2), document: null, deployment: 'old', mode: 'admit' })
+  const second = planCatalog({ application: 'app', declaration: declareMigrations(v2), document: first.document, deployment: 'new', mode: 'admit' })
+
+  // The applied migrations go back to v1, i.e. recorded by a deployment applying them at startup
+  const document = structuredClone(second.document)
+  document.appliedMigrations = ['v1']
+
+  // By its migrations, the old deployment would be newer: its admission says otherwise
+  strictEqual(planCatalog({ application: 'app', declaration: declareMigrations(v2), document, deployment: 'old', mode: 'follow' }).stale, true)
+})
+
+test('an exports map makes the application follow the catalog, even without Durable Objects', () => {
+  strictEqual(needsDurableObjects({ exports: {} }), true)
+  strictEqual(needsDurableObjects({ exports: { Api: { type: 'worker' } } }), true)
+  strictEqual(needsDurableObjects({ migrations: [] }), true)
+  strictEqual(needsDurableObjects({}, { storage: { path: '.' } }), true)
+  strictEqual(needsDurableObjects({}), false)
+  strictEqual(needsDurableObjects({ exports: null }), false)
+})
+
+test('an older deployment never applied does not reach a class created again since', () => {
+  const d1 = apply(null, { Counter: sqlite }, 'd1', 'admit').document
+  const d2 = deleteCounter(d1, { Counter: deleted }, 'd2', 'admit')
+  const d3 = apply(d2, { Counter: sqlite }, 'd3', 'admit')
+  strictEqual(d3.records[0].generation, 2)
+
+  // A deployment never seen, which also declares Counter, matches the current catalog: it still gets nothing
+  const old = apply(d3.document, { Counter: sqlite }, 'old', 'follow')
+  deepStrictEqual(old.records, [])
+  deepStrictEqual(old.unapplied, ['Counter'])
+
+  // A deployment which ran before the command was in use keeps the namespaces recorded for it, while they are live
+  const started = apply(null, { Counter: sqlite, Room: sqlite }, 'early').document
+  const later = apply(deleteCounter(started, { Room: sqlite, Counter: deleted }, 'd2', 'admit'), { Room: sqlite, Counter: sqlite }, 'd3', 'admit').document
+  const early = apply(later, { Counter: sqlite, Room: sqlite }, 'early', 'follow')
+  deepStrictEqual(early.records.map(record => record.className), ['Room'])
+  deepStrictEqual(early.unapplied, ['Counter'])
+})
+
+test('once the exports were used, migrations are rejected, even with migrations never seen', () => {
+  const declareMigrations = migrations => {
+    const { classes, steps } = resolveMigrations('app', migrations)
+    return migrationsDeclaration(classes, steps, migrations)
+  }
+
+  const m1 = [{ tag: 'm1', new_sqlite_classes: ['Counter', 'Room'] }]
+  const m2 = [...m1, { tag: 'm2', deleted_classes: ['Counter'] }]
+
+  const first = planCatalog({ application: 'app', declaration: declareMigrations(m1), document: null, deployment: 'm1', mode: 'admit' })
+
+  // An exports deployment keeps both classes
+  const exported = planCatalog({ application: 'app', declaration: declare({ Counter: sqlite, Room: sqlite }), document: first.document, deployment: 'exports', mode: 'admit' })
+  strictEqual(exported.changes.length, 0)
+
+  // An older deployment extending the migrations starts for the first time: it cannot delete Counter
+  throws(() => planCatalog({ application: 'app', declaration: declareMigrations(m2), document: exported.document, deployment: 'late', mode: 'start' }), /cannot move back to migrations/)
+  throws(() => planCatalog({ application: 'app', declaration: declareMigrations(m2), document: exported.document, deployment: 'late', mode: 'admit' }), /cannot move back to migrations/)
+
+  // With the command, it serves nothing and writes nothing
+  const followed = planCatalog({ application: 'app', declaration: declareMigrations(m2), document: exported.document, deployment: 'late', mode: 'follow' })
+  strictEqual(followed.changed, false)
+  deepStrictEqual(followed.records, [])
+})
+
+test('migrations need no command until the exports are used, and only then lose the permission to run', () => {
+  const declareMigrations = migrations => {
+    const { classes, steps } = resolveMigrations('app', migrations)
+    return migrationsDeclaration(classes, steps, migrations)
+  }
+
+  const m1 = [{ tag: 'm1', new_sqlite_classes: ['Counter', 'Room'] }]
+  const m2 = [...m1, { tag: 'm2', deleted_classes: ['Counter'] }]
+
+  // An application using migrations with the coordinator placement starts as before
+  const first = planCatalog({ application: 'app', declaration: declareMigrations(m1), document: null, deployment: 'm1', mode: 'follow' })
+  deepStrictEqual(first.records.map(record => record.className).sort(), ['Counter', 'Room'])
+  strictEqual(first.applyMigrations, true)
+  const second = planCatalog({ application: 'app', declaration: declareMigrations(m2), document: first.document, deployment: 'm2', mode: 'follow' })
+  strictEqual(second.applyMigrations, true)
+
+  // Once the exports are used, a deployment extending the migrations, never admitted, may not run them
+  const exported = planCatalog({ application: 'app', declaration: declare({ Counter: sqlite, Room: sqlite }), document: first.document, deployment: 'exports', mode: 'admit' })
+  const late = planCatalog({ application: 'app', declaration: declareMigrations(m2), document: exported.document, deployment: 'late', mode: 'follow' })
+  strictEqual(late.applyMigrations, false)
+  strictEqual(late.changed, false)
+
+  // Stale deployments may not either
+  strictEqual(planCatalog({ application: 'app', declaration: declareMigrations(m1), document: second.document, deployment: 'never-seen', mode: 'follow' }).applyMigrations, false)
+})
+
+test('the start value of apply is for a single Watt instance', () => {
+  const config = options => resolveDurableObjectsConfig({ application: 'app', root: '/tmp', wrangler: { exports: {} }, options: { storage: { path: '.' }, ...options } })
+  const coordinator = { type: 'coordinator', redis: 'redis://localhost' }
+
+  strictEqual(config({}).apply, 'start')
+  strictEqual(config({ apply: 'command' }).apply, 'command')
+  strictEqual(config({ placement: coordinator }).apply, 'command')
+  throws(() => config({ placement: coordinator, apply: 'start' }), /requires the local placement/)
 })

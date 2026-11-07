@@ -76,7 +76,7 @@ test('renames and deletions of the exports are accepted, transfers and invalid e
   deepStrictEqual([...classes.keys()], ['B'])
 })
 
-test('the exports record no migration tag, so that the application can move to migrations later', async t => {
+test('the exports record no migration tag in the local registry', async t => {
   const storagePath = await mkdtemp(join(tmpdir(), 'lavoratore-exports-'))
   const registry = new LocalRegistry(join(storagePath, 'registry.db'))
   t.after(async () => {

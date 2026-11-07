@@ -99,19 +99,68 @@ Validation, before any change:
 
 ### Stale deployments
 
-During a rolling update, or with skew protection, pods of the previous deployment keep running and can restart. Their
-configuration must not undo a newer change: an old pod declaring `Counter` live must not create it again after a newer
-deployment deleted it.
+During a rolling update, or with skew protection, pods of several deployments run together and can restart. A pod
+reconciles when it starts, so it must know whether its deployment is newer or older than the last change: an old pod
+declaring `Counter` live must not create it again after a newer deployment deleted it.
 
-Each deployment has an identity: `PLT_DEPLOYMENT_ID` when set (any ID unique per deploy: ICC bakes one into the image
-when the Dockerfile declares it, CI can use a git SHA or an image tag), otherwise a fingerprint of the declaration. The
-catalog records the revision at which each identity was first seen, hashed, and never forgets one: a forgotten
-identity would make an old deployment look new. A deployment is stale when a change was committed by another deployment after it was first seen. Stale
-deployments commit nothing: they resolve their classes from the catalog, and calls to classes the catalog deleted
-fail.
+A stale deployment commits nothing, and resolves its classes through the class-to-namespace mapping recorded for it
+when it was current (mappings are shared by the deployments with the same one, so they grow with the changes, not with
+the deployments). It therefore never reaches a namespace created after it: after `Counter` was deleted and created
+again, or after `A` was renamed to `B` and a new `A` created, its `Counter` is deleted and its `A` is the namespace
+now named `B`. A stale deployment never seen before has no mapping: it resolves by name and previous names, among the
+namespaces created by versions not newer than its own.
 
-Without `PLT_DEPLOYMENT_ID`, a declaration identical to an earlier one is the same deployment: creating a class again
-with exactly the configuration it had before its deletion needs another change, or a deployment ID.
+Pods of different deployments can name classes differently, so calls forwarded between members carry the namespace key
+(`invokeNamespace` and `alarmNamespace` of the member gateway), and the receiving pod resolves the class from it. A
+pod which does not host the namespace refuses the call. Members running a Lavoratore without these methods get the
+calls by class name, detected once per session.
+
+### Ordering deployments
+
+A pod knows when it starts, not when its deployment was made, and a rollout can start late: an older deployment whose
+first pod reaches the catalog after a newer one deleted `Counter` looks new. The order cannot come from the pods.
+
+Decision: as Cloudflare does in `wrangler deploy`, the renames, deletions and creations again are applied by one
+authoritative step per deployment, before its rollout: `wattpm <application>:durable-objects:apply`.
+
+- The command plans in the `admit` mode: it applies the changes, and records the deployment with the next admission
+  number. Before writing, it checks what the pods check at startup: the declaration against the catalog, the exports
+  of the Worker module (imported with the same loader hooks as the runner), and the bindings of the other applications
+  (read from the runtime configuration of the project). Admitting a deployment older than the last admitted one is
+  refused.
+- Pods plan in the `follow` mode. An admitted deployment older than the last admission is stale. A deployment never
+  admitted writes nothing and serves only the mapping recorded for it, i.e. when it ran before the command was in use,
+  for the namespaces still live: matching its declaration with the catalog is not enough, since an older deployment can
+  declare a class deleted and created again since. Its other classes are unavailable (`unapplied`), with an error naming
+  the command. A pod refreshing the catalog replaces its classes whenever the plan changes nothing and differs from what
+  it serves, so the command releases the pods already waiting.
+- Admissions are checked before the order of the migrations, and a stale plan skips the deletions of the migrations of
+  the pod: a new pod of a deployment whose migrations are older or diverge would otherwise apply its own deletions,
+  replicas included.
+- Members of a Lavoratore without namespace forwarding receive no forwarded call: they resolve classes by name, and no
+  name proves the namespace they reach (migrations can rename A to B and C to A, and classes can be created again). A
+  rolling upgrade from such a version makes the objects they own unavailable until they are replaced.
+- An `exports` map without Durable Objects keeps the application on the exports, at startup and in the commands. A
+  Worker whose exports only declare entrypoints hosts nothing, unless it has a catalog to follow.
+- Every plan carries `applyMigrations`, the permission to run the migrations of the deployment with their deletions of
+  local data, alarms and replicas. It is false for stale plans and for deployments the command did not admit, and the
+  host runs migrations only with it.
+- Applications using migrations need no command until a deployment uses the exports (`exportsUsed`): migrations order
+  themselves. From then on migrations are rejected, and the follow mode applies to them as to the exports.
+- `durableObjects.apply` selects `command` (the only value allowed with the `coordinator` placement) or `start` (the default
+  with the `local` placement), where the first pod applies the changes and deployments are ordered by first sight: right for a single
+  Watt instance and local development, where one deployment runs at a time.
+- Migrations need neither: they only grow, so tags which are a prefix of the applied ones are older, and diverging ones
+  cannot be ordered and are treated as stale. The catalog records the applied tags (`appliedMigrations`).
+
+Options considered:
+
+| Option | Order | Cost | Decision |
+| --- | --- | --- | --- |
+| Apply command per deployment, as `wrangler deploy` on Cloudflare | strict: the order of the commands | a step in the pipelines which rename or delete classes | chosen, default with the `coordinator` placement |
+| Version of the application (`package.json`), compared as semver | as good as the version bumps | none when releases bump the version | rejected: correctness depends on every deployment bumping it |
+| Deployment time baked at build or deploy | as good as the time source | someone must set it in every build or deploy | rejected: no natural owner without a platform |
+| First sight only | wrong for late first starts | none | kept as the `start` mode |
 
 ### Importing the migrations
 
@@ -186,6 +235,8 @@ changes of a configuration not deployed yet:
 ## Decisions
 
 1. The catalog of the `coordinator` placement without replica lives in Valkey, with a documented warning.
-2. Deployment identity: `PLT_DEPLOYMENT_ID` when set, otherwise the fingerprint of the declaration, with its
-   limitation documented.
-3. Moving back from exports to migrations is rejected once the exports changed the catalog.
+2. Renames, deletions and creations again are applied by `durable-objects:apply`, once per deployment before its
+   rollout (`apply: "command"`, the default with the `coordinator` placement), or by the first pod (`apply: "start"`).
+   Migrations are ordered by themselves. `PLT_DEPLOYMENT_ID` only identifies deployments.
+3. Once a deployment used the exports, migrations are rejected, as on Cloudflare (`exportsUsed`): an older deployment
+   extending its migrations could otherwise delete classes the exports keep.

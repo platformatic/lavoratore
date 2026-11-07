@@ -8,15 +8,14 @@ import {
   getServerUrl,
   injectViaRequest
 } from '@platformatic/basic'
-import { ensureLoggableError, kMetadata } from '@platformatic/foundation'
+import { ensureLoggableError } from '@platformatic/foundation'
 import { getPrometheus } from '@platformatic/globals'
 import inject from 'light-my-request'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
-import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
-import { durableObjectExports, externalBindings, resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
+import { collectExternalBindings } from './durable/bindings.js'
+import { needsDurableObjects, resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
+import { resolveEntrypoint } from './entrypoint.js'
 import { toRequest, writeResponse } from './http.js'
 import { resolveKVConfig, resolveKVNamespaces } from './kv/config.js'
 import { resolveR2Buckets } from './r2/config.js'
@@ -25,25 +24,6 @@ import { WorkerRunner } from './runner.js'
 import { version } from './schema.js'
 import { UpgradeHandler, writeRawError, writeRawResponse } from './websocket.js'
 import { loadDevVars, loadWranglerConfig } from './wrangler.js'
-
-const entrypointCandidates = ['src/index', 'src/worker', 'index', 'worker'].flatMap(base =>
-  ['js', 'mjs', 'ts', 'mts'].map(ext => `${base}.${ext}`)
-)
-
-async function findEntrypoint (root) {
-  try {
-    const { main } = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf-8'))
-
-    if (typeof main === 'string') {
-      return resolve(root, main)
-    }
-  } catch {
-    // No package.json, continue with autodetection
-  }
-
-  const candidate = entrypointCandidates.find(file => existsSync(resolve(root, file)))
-  return candidate ? resolve(root, candidate) : null
-}
 
 export class LavoratoreCapability extends BaseCapability {
   #runner
@@ -109,15 +89,7 @@ export class LavoratoreCapability extends BaseCapability {
     const options = config.lavoratore
     const { path, config: wrangler } = await loadWranglerConfig(this.root, options.configFile, options.environment)
 
-    // As in Wrangler, the entrypoint in the configuration file is relative to the file itself
-    let entrypoint
-    if (options.main) {
-      entrypoint = resolve(this.root, options.main)
-    } else if (wrangler.main) {
-      entrypoint = resolve(dirname(path), wrangler.main)
-    } else {
-      entrypoint = await findEntrypoint(this.root)
-    }
+    const entrypoint = await resolveEntrypoint(this.root, options, path, wrangler)
 
     if (!entrypoint) {
       throw new Error(
@@ -154,7 +126,7 @@ export class LavoratoreCapability extends BaseCapability {
 
     let durableObjects = null
 
-    if (wrangler.durable_objects || wrangler.migrations || durableObjectExports(wrangler).length > 0 || options.durableObjects || queues) {
+    if (needsDurableObjects(wrangler, options.durableObjects) || queues) {
       durableObjects = resolveDurableObjectsConfig({
         application: this.applicationId,
         applications: this.#applications(),
@@ -332,38 +304,8 @@ export class LavoratoreCapability extends BaseCapability {
     return this.runtimeConfig.applications?.map(application => application.id)
   }
 
-  // Bindings to the Durable Objects of another application are resolved within the Watt instance, so the other
-  // applications of the Watt instance are all the possible callers. Their configurations are read as their threads do,
-  // with the same precedence between the Wrangler and the application configuration files.
-  async #externalBindings () {
-    // Imported lazily, since index.js exports the capability
-    const { loadConfiguration } = await import('../index.js')
-    const references = []
-
-    for (const application of this.runtimeConfig.applications ?? []) {
-      if (application.id === this.applicationId || !application.config) {
-        continue
-      }
-
-      let config
-
-      try {
-        config = await loadConfiguration(application.config)
-      } catch {
-        // Not a Lavoratore application
-        continue
-      }
-
-      if (!config?.lavoratore) {
-        continue
-      }
-
-      const options = config.lavoratore
-      const { config: wrangler } = await loadWranglerConfig(config[kMetadata].root, options.configFile, options.environment)
-      references.push(...externalBindings(application.id, this.applicationId, wrangler, options.durableObjects))
-    }
-
-    return references
+  #externalBindings () {
+    return collectExternalBindings(this.runtimeConfig.applications, this.applicationId)
   }
 
   async #handle (req, res) {
