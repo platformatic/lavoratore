@@ -460,7 +460,11 @@ Every change goes through the command, the first deployment and the creation of 
 
 The command needs what the Watt instances need to reach the catalog: the replica, or Valkey without replica. Run it from the folder of the Watt instance, in the deployment pipeline, with the configuration and the environment of the new deployment, i.e. as a step of the CI job before the rollout, or as a Kubernetes Job such as a Helm `pre-upgrade` hook. An init container does not work: it runs in every Watt instance, which brings back the problem.
 
+wattpm finds the commands of an application through its configuration file. Up to `@platformatic/runtime` 3.77, it only finds them for the applications whose `config` is set in the configuration of the Watt instance, and otherwise reports an unknown command: set it, i.e. `{ "id": "objects", "path": "./services/objects", "config": "watt.json" }`. This applies to every command of this page.
+
 Deployments are identified by `PLT_DEPLOYMENT_ID` when it is set, i.e. a git commit or an image tag, and by their declaration of the classes otherwise: the command and the Watt instances must see the same one. A declaration identical to an earlier one is that earlier deployment: to create a class again with exactly the configuration it had before its deletion, set `PLT_DEPLOYMENT_ID`.
+
+When `PLT_DEPLOYMENT_ID` is baked into the image, run the command and the Watt instances from the same image: both inherit its ID. There is no need to set it again in Kubernetes. See the [example below](#example-deployment-id-baked-into-the-image).
 
 Who applies the changes is the `durableObjects.apply` option:
 
@@ -477,6 +481,101 @@ Every deployment is recorded in the catalog, in less than 100 bytes, so a Watt i
 
 **Alternatives considered.** Lavoratore could order deployments by information they carry, such as the version of the application or a time set at build: no step, but the order is only as good as the version bumps or the time source, and nobody owns setting it on every deploy. The command gives the strict order of Cloudflare, at the cost of a step in the pipelines which rename or delete classes.
 
+#### Example: deployment ID baked into the image
+
+Add these instructions to the final runtime stage of the application's Dockerfile, after its `FROM` instruction. `ARG` accepts the build value, and `ENV` makes it available to the command and to Watt when their containers run:
+
+```dockerfile
+ARG PLT_DEPLOYMENT_ID
+ENV PLT_DEPLOYMENT_ID=${PLT_DEPLOYMENT_ID}
+```
+
+For example, build and push a release with ID `release-abc123`:
+
+```sh
+docker build --build-arg PLT_DEPLOYMENT_ID=release-abc123 \
+  -t registry.example.com/counter:abc123 .
+docker push registry.example.com/counter:abc123
+```
+
+The following manifests assume the image contains the complete Watt project and its dependencies in `/app`, with an application named `objects` using the `coordinator` placement. The existing `counter-runtime` Secret supplies the configuration variables and credentials needed to reach the shared Valkey and replica storage, if configured. It must not define `PLT_DEPLOYMENT_ID`, since that would override the image's value.
+
+Use the same immutable release image for the Job and the Deployment. Keep these manifests in separate files so the pipeline can wait for the Job before starting the rollout:
+
+```yaml
+# apply-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: counter-apply-abc123
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: apply
+          image: registry.example.com/counter:abc123
+          workingDir: /app
+          command: ["./node_modules/.bin/wattpm"]
+          args: ["objects:durable-objects:apply"]
+          envFrom:
+            - secretRef:
+                name: counter-runtime
+```
+
+```yaml
+# deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: counter
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: counter
+  template:
+    metadata:
+      labels:
+        app: counter
+    spec:
+      containers:
+        - name: counter
+          image: registry.example.com/counter:abc123
+          workingDir: /app
+          command: ["./node_modules/.bin/wattpm"]
+          args: ["start"]
+          envFrom:
+            - secretRef:
+                name: counter-runtime
+```
+
+Neither manifest sets `PLT_DEPLOYMENT_ID`: the image supplies `release-abc123` to both. Run the following steps from the deployment pipeline, using the same Kubernetes context and namespace throughout:
+
+```sh
+set -eu
+
+kubectl apply -f apply-job.yaml
+kubectl wait --for=condition=complete job/counter-apply-abc123 --timeout=360s
+
+kubectl apply -f deployment.yaml
+kubectl rollout status deployment/counter --timeout=300s
+```
+
+If the Job fails or the wait times out, the script stops before updating the Deployment. Serialize releases for the same application and environment, and use a new image tag, deployment ID and Job name for each release; do not reuse the tag for a different image. Retries of the same release keep the same ID.
+
+Later, scaling the Deployment requires no new apply Job:
+
+```sh
+kubectl scale deployment/counter --replicas=6
+```
+
+The additional pods inherit the same image and deployment ID, and load the namespace mappings already recorded for that release. The ID belongs to the release, not to an individual pod, and stays the same across restarts and scale-ups.
+
 #### Deleting a class
 
 1. The deletion is committed to the catalog: no Watt instance activates the objects of the class anymore.
@@ -489,7 +588,7 @@ If the cleanup fails or is interrupted, the deletion stays pending, and the next
 
 #### Status
 
-`wattpm <application>:durable-objects:status` shows the catalog: the classes with their state, generation and previous names, the deletions still pending, the entries of the exports which are applied and can be removed, and, for a configuration not deployed yet, the changes it would apply or why it is invalid.
+`wattpm <application>:durable-objects:status` shows the catalog: the classes with their state, generation and previous names, the deletions still pending, the entries of the exports which are applied and can be removed, and, for a configuration not deployed yet, the changes it would apply or why it is invalid. Before the catalog exists, it shows what creates it, the first command or the first start, and the classes the configuration would create.
 
 ## Metrics
 

@@ -85,11 +85,6 @@ export async function loadCatalog (config, options) {
 // configuration would change if it were applied. Nothing is written.
 export async function catalogStatus (config, options) {
   const { document, store } = await loadCatalog(config, options)
-
-  if (!document) {
-    return { store, document: null }
-  }
-
   const deployment = deploymentIdentity(config.declaration)
   let plan = null
   let error = null
@@ -100,14 +95,17 @@ export async function catalogStatus (config, options) {
     error = err.message
   }
 
+  // Without a catalog yet, the changes are planned against an empty one
+  const namespaces = document?.namespaces ?? []
+
   return {
     store,
     document,
-    revision: document.revision,
-    namespaces: document.namespaces.map(({ name, aliases, generation, state, keyId, storage }) => ({ name, aliases, generation, state, keyId, storage })),
-    pending: document.namespaces.filter(namespace => namespace.state === 'deleting').map(namespace => namespace.name),
+    revision: document?.revision ?? 0,
+    namespaces: namespaces.map(({ name, aliases, generation, state, keyId, storage }) => ({ name, aliases, generation, state, keyId, storage })),
+    pending: namespaces.filter(namespace => namespace.state === 'deleting').map(namespace => namespace.name),
     removable: plan?.removable ?? [],
-    admissions: document.admissions ?? 0,
+    admissions: document?.admissions ?? 0,
     // The changes this configuration would apply
     changes: plan?.changes ?? [],
     error

@@ -468,10 +468,24 @@ test('with the command, Watt instances apply no rename nor deletion, and a late 
     return runCommand(t, 'durable-exports-lifecycle', 'apply')
   }
 
+  // Before the first command, the status names who creates the catalog, and what the configuration would create
+  async function firstStatus (mode) {
+    Object.assign(process.env, { PLT_TESTS_DO_STORAGE: storage, PLT_TESTS_WRANGLER: 'wrangler-v1.jsonc', PLT_TESTS_APPLY: mode })
+    const messages = await status(t)
+    ok(Array.isArray(messages), JSON.stringify(messages))
+    ok(messages.some(message => message.includes('would change: {"type":"created","className":"Counter"')), JSON.stringify(messages))
+    return messages
+  }
+
+  ok((await firstStatus('start')).some(message => message.endsWith('it is created by the first start of the application.')))
+  const created = 'it is created by the first "wattpm objects:durable-objects:apply".'
+  ok((await firstStatus('command')).some(message => message.endsWith(created)))
+
   // Even the first deployment, which only creates classes, goes through the command
   const waiting = await start('v1', { storage, deployment: `a-${run}`, apply: 'command' })
   ok((await waiting.call('/COUNTER/a/read')).payload.message.includes('durable-objects:apply'))
   await waiting.runtime.close()
+  ok((await firstStatus('command')).some(message => message.endsWith(created)), 'The Watt instance created the catalog')
   await apply('v1', `a-${run}`)
 
   const v1 = await start('v1', { storage, deployment: `a-${run}`, apply: 'command' })

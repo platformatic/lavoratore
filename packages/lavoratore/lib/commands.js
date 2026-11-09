@@ -93,12 +93,15 @@ async function status (logger, configFile, _args, { application, logFatalError }
 
   const result = await catalogStatus(config, { logger })
 
-  if (!result.document) {
-    logger.info(`The application "${application.id}" has no Durable Objects catalog yet (${result.store}): it is created at the first start.`)
-    return
+  if (result.document) {
+    logger.info(`Durable Objects catalog of the application "${application.id}" (${result.store}), revision ${result.revision}:`)
+  } else {
+    // With the command, the instances of the exports create nothing: the first command creates the catalog
+    const creator = config.declaration.kind === 'exports' && config.apply === 'command'
+      ? `the first "wattpm ${application.id}:durable-objects:apply"`
+      : 'the first start of the application'
+    logger.info(`The application "${application.id}" has no Durable Objects catalog yet (${result.store}): it is created by ${creator}.`)
   }
-
-  logger.info(`Durable Objects catalog of the application "${application.id}" (${result.store}), revision ${result.revision}:`)
 
   for (const { name, aliases, generation, state, storage } of result.namespaces) {
     const previous = aliases.length > 0 ? `, previously ${aliases.join(', ')}` : ''
