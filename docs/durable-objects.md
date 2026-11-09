@@ -460,8 +460,6 @@ Every change goes through the command, the first deployment and the creation of 
 
 The command needs what the Watt instances need to reach the catalog: the replica, or Valkey without replica. Run it from the folder of the Watt instance, in the deployment pipeline, with the configuration and the environment of the new deployment, i.e. as a step of the CI job before the rollout, or as a Kubernetes Job such as a Helm `pre-upgrade` hook. An init container does not work: it runs in every Watt instance, which brings back the problem.
 
-wattpm finds the commands of an application through its configuration file. Up to `@platformatic/runtime` 3.77, it only finds them for the applications whose `config` is set in the configuration of the Watt instance, and otherwise reports an unknown command: set it, i.e. `{ "id": "objects", "path": "./services/objects", "config": "watt.json" }`. This applies to every command of this page.
-
 Deployments are identified by `PLT_DEPLOYMENT_ID` when it is set, i.e. a git commit or an image tag, and by their declaration of the classes otherwise: the command and the Watt instances must see the same one. A declaration identical to an earlier one is that earlier deployment: to create a class again with exactly the configuration it had before its deletion, set `PLT_DEPLOYMENT_ID`.
 
 When `PLT_DEPLOYMENT_ID` is baked into the image, run the command and the Watt instances from the same image: both inherit its ID. There is no need to set it again in Kubernetes. See the [example below](#example-deployment-id-baked-into-the-image).
