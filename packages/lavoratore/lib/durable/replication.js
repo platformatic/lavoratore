@@ -1,7 +1,8 @@
 import { getMessaging } from '@platformatic/globals'
-import { ownershipLost, unavailable } from './errors.js'
+import { kClassDeleted, ownershipLost, unavailable } from './errors.js'
 
 const kGenerationSuperseded = 'ERR_GENERATION_SUPERSEDED'
+const kNamespaceDeleted = 'PLT_LAVORATORE_NAMESPACE_DELETED'
 
 // Replicates the databases of the objects through the replication application, which runs
 // @platformatic/lavoratore-replication in its own thread. Each object has its own replica, whose prefix is the object
@@ -24,6 +25,13 @@ export class Replication {
       if (err.code === kGenerationSuperseded) {
         const error = ownershipLost(objectKey)
         error.generation = Number(err.generation)
+        throw error
+      }
+
+      if (err.code === kNamespaceDeleted) {
+        const error = new Error(`The Durable Object "${objectKey}" belongs to a deleted namespace.`)
+        error.code = kClassDeleted
+        error.notStarted = false
         throw error
       }
 
@@ -65,6 +73,25 @@ export class Replication {
       return result?.deleted ?? null
     } catch (err) {
       throw this.#unavailable(err, `Cannot delete the replicas of the Durable Object namespace "${application}/${keyId}"`)
+    }
+  }
+
+  // The catalog of the namespaces, stored in the replica. Returns { document, version }.
+  async loadCatalog (application) {
+    try {
+      return await this.#send('loadCatalog', { url: this.#url, application })
+    } catch (err) {
+      throw this.#unavailable(err, `Cannot load the Durable Objects catalog of the application "${application}"`)
+    }
+  }
+
+  // Returns whether the catalog was written, i.e. no other writer changed it since version was loaded
+  async commitCatalog (application, document, version) {
+    try {
+      const result = await this.#send('commitCatalog', { url: this.#url, application, document, version })
+      return result.committed
+    } catch (err) {
+      throw this.#unavailable(err, `Cannot write the Durable Objects catalog of the application "${application}"`)
     }
   }
 

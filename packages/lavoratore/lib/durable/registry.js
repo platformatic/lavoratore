@@ -27,10 +27,17 @@ const schema = `
     application TEXT PRIMARY KEY,
     tag TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS catalog (
+    application TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    document TEXT NOT NULL
+  );
 `
 
 // The node local registry, shared by all the threads of the process (and by other processes using the same folder).
-// It holds object leases, the alarm index and the applied migrations. Every operation runs in its own transaction.
+// It holds object leases, the alarm index, the applied migrations and, with the local placement and no replica, the catalog
+// of the namespaces. Every operation runs in its own transaction.
 export class LocalRegistry {
   #db
   #statements
@@ -206,6 +213,41 @@ export class LocalRegistry {
     )
 
     return row?.next ?? null
+  }
+
+  // Deletes the leases and the alarms of the objects whose key starts with the prefix, i.e. all the objects of a
+  // namespace. Their owners lose the lease at the next renewal.
+  deleteObjects (objectKeyPrefix) {
+    this.#transaction(() => {
+      this.#run('DELETE FROM alarms WHERE substr(object_key, 1, ?) = ?', objectKeyPrefix.length, objectKeyPrefix)
+      this.#run('DELETE FROM leases WHERE substr(object_key, 1, ?) = ?', objectKeyPrefix.length, objectKeyPrefix)
+    })
+  }
+
+  // Returns { document, version }, with a null document when the application has no catalog yet
+  loadCatalog (application) {
+    const row = this.#get('SELECT revision, document FROM catalog WHERE application = ?', application)
+    return row ? { document: JSON.parse(row.document), version: row.revision } : { document: null, version: null }
+  }
+
+  // Writes the catalog unless another writer changed it since version was loaded. Returns whether it was written.
+  commitCatalog (application, document, version) {
+    return this.#transaction(() => {
+      const current = this.#get('SELECT revision FROM catalog WHERE application = ?', application)?.revision ?? null
+
+      if (current !== version) {
+        return false
+      }
+
+      this.#run(
+        'INSERT INTO catalog (application, revision, document) VALUES (?, ?, ?) ON CONFLICT (application) DO UPDATE SET revision = excluded.revision, document = excluded.document',
+        application,
+        document.revision,
+        JSON.stringify(document)
+      )
+
+      return true
+    })
   }
 
   deleteNamespaceAlarms (application, namespace) {

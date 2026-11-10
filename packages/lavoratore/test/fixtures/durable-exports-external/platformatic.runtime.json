@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/runtime/3.0.0.json",
+  "entrypoint": "caller",
+  "applications": [
+    { "id": "objects", "path": "./services/objects", "config": "watt.json" },
+    { "id": "caller", "path": "./services/caller" }
+  ],
+  "restartOnError": false
+}

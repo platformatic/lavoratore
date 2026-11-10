@@ -1,0 +1,10 @@
+// Counter is created again
+{
+  "name": "objects",
+  "main": "src/v4.js",
+  "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }, { "name": "ROOM", "class_name": "Room" }] },
+  "exports": {
+    "Room": { "type": "durable-object", "storage": "sqlite" },
+    "Counter": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

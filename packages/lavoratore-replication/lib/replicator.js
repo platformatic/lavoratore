@@ -6,6 +6,18 @@ import { createTarget } from './targets.js'
 
 export { defaultTablePrefix, parseReplicaUrl } from './targets.js'
 export const kGenerationSuperseded = 'ERR_GENERATION_SUPERSEDED'
+export const kNamespaceDeleted = 'PLT_LAVORATORE_NAMESPACE_DELETED'
+
+function namespaceDeleted (prefix) {
+  const error = new Error(`The Durable Object namespace "${prefix}" was deleted.`)
+  error.code = kNamespaceDeleted
+  return error
+}
+
+// The prefix of the namespace of an object: "<application>/<namespace key>/"
+function namespacePrefix (prefix) {
+  return prefix.split('/').slice(0, 2).join('/') + '/'
+}
 
 function inactive (path) {
   const error = new Error(`The database "${path}" is not being replicated.`)
@@ -34,9 +46,11 @@ export class Replicator {
   #retention
   #logger
   #metrics
+  #createTarget
 
   // retention is a boolean, or undefined to enforce it only where deletions are fenced (Postgres, not S3)
-  constructor ({ snapshotTxids = 1000, snapshotInterval = 86400000, retention, logger, metrics = noopMetrics }) {
+  // createTarget is replaceable, for the tests which interleave operations
+  constructor ({ snapshotTxids = 1000, snapshotInterval = 86400000, retention, logger, metrics = noopMetrics, createTarget: create = createTarget }) {
     this.#targets = new Map()
     this.#databases = new Map()
     this.#chains = new Map()
@@ -47,6 +61,7 @@ export class Replicator {
     this.#retention = retention
     this.#logger = logger
     this.#metrics = metrics
+    this.#createTarget = create
   }
 
   // Prepares a database for its new owner, restoring it from the replica unless the local copy is current. Returns
@@ -64,6 +79,13 @@ export class Replicator {
       // Registering first means that no former owner can upload anything the restore below would miss. With S3, it
       // also records the fence which hides the later uploads of former owners, before resolving.
       await client.registerGeneration(BigInt(token))
+
+      // A member which has not learned about the deletion of the namespace yet cannot bring its objects back. The
+      // check follows the registration: a deletion writes its marker before fencing the replicas, so either this
+      // activation sees the marker, or the deletion raises the generation registered above.
+      if (await target.isNamespaceDeleted(namespacePrefix(prefix))) {
+        throw namespaceDeleted(namespacePrefix(prefix))
+      }
 
       const replica = new Replica(path, client)
       const remote = await replica.calcPos()
@@ -180,6 +202,18 @@ export class Replicator {
     return deletion
   }
 
+  // The catalog of the Durable Object namespaces of an application, stored in the replica so that it is as durable as
+  // the data, and shared by all the Watt instances
+  async loadCatalog ({ url, application }) {
+    const target = await this.#getTarget(url)
+    return target.loadCatalog(application)
+  }
+
+  async commitCatalog ({ url, application, document, version }) {
+    const target = await this.#getTarget(url)
+    return { committed: await target.commitCatalog(application, document, version) }
+  }
+
   async close () {
     // Releases received meanwhile may schedule more work
     let maintenance
@@ -224,7 +258,7 @@ export class Replicator {
     if (!ready) {
       ready = Promise.resolve()
         .then(async () => {
-          const target = createTarget(url)
+          const target = this.#createTarget(url)
 
           try {
             await target.init()

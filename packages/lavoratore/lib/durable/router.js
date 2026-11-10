@@ -45,16 +45,29 @@ export class DurableObjectRouter {
   }
 
   // Forwarded calls come from another member, see ClusterNode
-  invoke (application, className, id, name, method, args, forwarded = false) {
-    return this.#call(application, id, forwarded, gateway =>
-      forwarded ? gateway.forwardedInvoke(className, id, name, method, ...args) : gateway.invoke(className, id, name, method, ...args)
-    )
+  // keyId, when given, is the namespace of the object, which takes precedence over the class name
+  invoke (application, className, id, name, method, args, forwarded = false, keyId = null) {
+    return this.#call(application, id, forwarded, gateway => {
+      if (keyId) {
+        return forwarded
+          ? gateway.forwardedInvokeNamespace(keyId, className, id, name, method, ...args)
+          : gateway.invokeNamespace(keyId, className, id, name, method, ...args)
+      }
+
+      return forwarded ? gateway.forwardedInvoke(className, id, name, method, ...args) : gateway.invoke(className, id, name, method, ...args)
+    })
   }
 
-  alarm (application, className, id, scheduledTime, retryCount, forwarded = false) {
-    return this.#call(application, id, forwarded, gateway =>
-      forwarded ? gateway.forwardedAlarm(className, id, scheduledTime, retryCount) : gateway.alarm(className, id, scheduledTime, retryCount)
-    )
+  alarm (application, className, id, scheduledTime, retryCount, forwarded = false, keyId = null) {
+    return this.#call(application, id, forwarded, gateway => {
+      if (keyId) {
+        return forwarded
+          ? gateway.forwardedAlarmNamespace(keyId, className, id, scheduledTime, retryCount)
+          : gateway.alarmNamespace(keyId, className, id, scheduledTime, retryCount)
+      }
+
+      return forwarded ? gateway.forwardedAlarm(className, id, scheduledTime, retryCount) : gateway.alarm(className, id, scheduledTime, retryCount)
+    })
   }
 
   close () {

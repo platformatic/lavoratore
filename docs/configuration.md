@@ -42,7 +42,7 @@ Supported object properties:
   - **`sweepInterval`**: Milliseconds between the deletions of the expired entries, `0` to disable them. Default: `60000`.
 - **`durableObjects`**: Configures [Durable Objects](durable-objects.md). Supported object properties:
   - **`bindings`**: Namespace bindings, as an object mapping the binding name to a class name exported by this application, or to an object with the `className` and `application` (the ID of the Watt application exporting the class) properties. Merged with `durable_objects.bindings` from the Wrangler configuration file, taking precedence.
-  - **`migrations`**: The migrations creating, renaming and deleting the classes exported by this application, in the [Wrangler format](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/). Overrides `migrations` from the Wrangler configuration file.
+  - **`migrations`**: The migrations creating, renaming and deleting the classes exported by this application, in the [Wrangler format](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/). Overrides `migrations` and the Durable Object `exports` from the Wrangler configuration file (see [exports](durable-objects.md#exports)).
   - **`storage.path`**: The folder storing the object databases and the registry, relative to the application root. Default: `.lavoratore/durable-objects`.
   - **`storage.replica`**: The Postgres URL every object is replicated to (see [replication](durable-objects.md#replication)). The `schema` and `tablePrefix` query parameters set where the tables are created.
   - **`storage.replication`**: The ID of the application running `@platformatic/lavoratore-replication`. Default: `lavoratore-replication`.
@@ -69,6 +69,8 @@ Supported object properties:
     - **`maxLikePatternLength`**: Bytes of an SQL `LIKE` or `GLOB` pattern. Default: `50`.
     - **`maxQueuedEvents`**: Events waiting at the input gate of an object, after which new events fail as overloaded. Default: `1000`.
     - **`maxQueueTime`**: Milliseconds after which an object whose oldest waiting event has waited longer rejects new events as overloaded. Default: `30000`.
+  - **`apply`**: Who applies the renames, deletions and creations again of the classes declared in the exports: `command` is `wattpm <application>:durable-objects:apply`, run once per deployment before its rollout, `start` is the first Watt instance which starts with the configuration (see [applying the changes](durable-objects.md#applying-the-changes)). Default: `start` with the `local` placement; the `coordinator` placement only allows `command`. Applications using migrations need no command until a deployment uses the exports.
+  - **`catalogRefreshInterval`**: Milliseconds between two reads of the catalog of the namespaces, by which Watt instances learn about the classes renamed and deleted by newer deployments (see [exports](durable-objects.md#exports)). Default: `10000`.
   - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.
   - **`secret`**: The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID, so they can be forged by anyone who knows it. Applications sharing namespaces must use the same secret. With the `coordinator` placement, it also authenticates the connections between Watt instances.
 

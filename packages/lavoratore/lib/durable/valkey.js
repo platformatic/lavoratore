@@ -102,6 +102,24 @@ const claimDueAlarmsScript = `
   return claimed
 `
 
+// Writes the catalog unless another writer changed it since it was loaded. ARGV[1] is the loaded revision, empty when
+// there was no catalog.
+const commitCatalogScript = `
+  local current = redis.call('HGET', KEYS[1], 'revision')
+
+  if (current == false and ARGV[1] == '') or current == ARGV[1] then
+    redis.call('HSET', KEYS[1], 'revision', ARGV[2], 'document', ARGV[3])
+    return 1
+  end
+
+  return 0
+`
+
+// Glob characters in key prefixes match literally in SCAN patterns
+function escapeGlob (value) {
+  return value.replace(/[*?[\]\\]/g, match => `\\${match}`)
+}
+
 // The registry used for multi-node placement. Members and destinations are managed by @platformatic/coordinator, under
 // the "<keyPrefix>:<application>" prefix, so coordinator registries can read them. Leases, fencing counters and the
 // alarm index are stored next to them, using the same connection, which can be shared with other registries.
@@ -123,6 +141,7 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doAddAlarm', { numberOfKeys: 2, lua: addAlarmScript })
     this.#redis.defineCommand('doRetryAlarm', { numberOfKeys: 2, lua: retryAlarmScript })
     this.#redis.defineCommand('doClaimDueAlarms', { numberOfKeys: 1, lua: claimDueAlarmsScript })
+    this.#redis.defineCommand('doCommitCatalog', { numberOfKeys: 1, lua: commitCatalogScript })
 
     // ClusterNode caches the owners, and only logs reassignments once
     this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy, cache: false })
@@ -237,6 +256,41 @@ export class ValkeyRegistry {
     }
   }
 
+  // The catalog of the namespaces, used by the coordinator placement without replica. Returns { document, version },
+  // with a null document when the application has no catalog yet.
+  async loadCatalog () {
+    const [revision, document] = await this.#redis.hmget(this.#catalogKey(), 'revision', 'document')
+    return document === null ? { document: null, version: null } : { document: JSON.parse(document), version: Number(revision) }
+  }
+
+  // Writes the catalog unless another writer changed it since version was loaded. Returns whether it was written.
+  async commitCatalog (document, version) {
+    const committed = await this.#redis.doCommitCatalog(this.#catalogKey(), version === null ? '' : String(version), String(document.revision), JSON.stringify(document))
+    return committed === 1
+  }
+
+  // Deletes the destinations, leases, fencing counters and alarms of the objects whose key starts with the prefix, i.e.
+  // all the objects of a deleted namespace. Their owners lose the lease at the next renewal, and the namespace key is
+  // never reused, so the fencing counters are not needed anymore.
+  async deleteObjects (objectKeyPrefix) {
+    const pattern = escapeGlob(objectKeyPrefix)
+
+    for (const match of [`${this.#prefix}:destination:${pattern}*`, `${this.#prefix}:do:lease:${pattern}*`, `${this.#prefix}:do:fence:${pattern}*`]) {
+      let cursor = '0'
+
+      do {
+        const [next, keys] = await this.#redis.scan(cursor, 'MATCH', match, 'COUNT', 500)
+        cursor = next
+
+        if (keys.length > 0) {
+          await this.#redis.del(...keys)
+        }
+      } while (cursor !== '0')
+    }
+
+    await this.deleteAlarms(objectKeyPrefix)
+  }
+
   listLiveMembers () {
     return this.#coordinator.listLiveMembers()
   }
@@ -275,6 +329,10 @@ export class ValkeyRegistry {
 
   #alarmsKey () {
     return `${this.#prefix}:do:alarms`
+  }
+
+  #catalogKey () {
+    return `${this.#prefix}:do:catalog`
   }
 
   #alarmKey (objectKey) {

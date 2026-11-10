@@ -1,5 +1,6 @@
 import { importFile } from '@platformatic/basic'
 import { ensureLoggableError } from '@platformatic/foundation'
+import { existsSync } from 'node:fs'
 import { DurableObjectHost } from './durable/host.js'
 import { createMetrics } from './durable/metrics.js'
 import { idFromName } from './durable/ids.js'
@@ -21,6 +22,20 @@ import { wrapFetchForWebSockets } from './websocket.js'
 
 // Bindings which are not supported
 const unsupportedBindings = ['d1_databases']
+
+// An application declaring exports without classes, i.e. only Worker entrypoints, hosts nothing, unless it has a catalog
+// to follow: classes it deleted, a shared catalog, or the storage of earlier classes
+function hostsDurableObjects ({ classes, declaration, replication, placement, storagePath }) {
+  if (classes.size > 0) {
+    return true
+  }
+
+  if (declaration?.kind !== 'exports') {
+    return false
+  }
+
+  return declaration.deleted.size > 0 || declaration.renames.size > 0 || Boolean(replication) || placement.type === 'coordinator' || existsSync(storagePath)
+}
 
 export class WorkerRunner {
   #entrypoint
@@ -141,7 +156,7 @@ export class WorkerRunner {
 
     this.#exports = createExports(this.#module, env)
 
-    if (durableObjects?.classes.size > 0) {
+    if (durableObjects && hostsDurableObjects(durableObjects)) {
       const internalClasses = new Map()
 
       if (this.#queues?.hosted.size > 0) {

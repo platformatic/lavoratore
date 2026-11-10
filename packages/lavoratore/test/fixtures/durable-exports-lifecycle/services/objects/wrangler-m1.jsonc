@@ -1,0 +1,7 @@
+// The same classes as v1, with migrations
+{
+  "name": "objects",
+  "main": "src/v1.js",
+  "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }, { "name": "ROOM", "class_name": "ChatRoom" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter", "ChatRoom"] }]
+}

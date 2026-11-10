@@ -58,7 +58,9 @@ export class ReplicationCapability extends BaseCapability {
       activate: handle(message => replicator.activate(message)),
       sync: handle(message => replicator.sync(message)),
       release: handle(message => replicator.release(message)),
-      deleteNamespace: handle(message => replicator.deleteNamespace(message))
+      deleteNamespace: handle(message => replicator.deleteNamespace(message)),
+      loadCatalog: handle(message => replicator.loadCatalog(message)),
+      commitCatalog: handle(message => replicator.commitCatalog(message))
     })
 
     this.#replicator = replicator

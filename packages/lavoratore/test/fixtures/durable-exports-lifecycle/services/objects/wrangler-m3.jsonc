@@ -1,0 +1,10 @@
+// Migrations which diverge from m2: they delete Counter instead of renaming ChatRoom
+{
+  "name": "objects",
+  "main": "src/v1.js",
+  "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "ChatRoom" }] },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Counter", "ChatRoom"] },
+    { "tag": "other", "deleted_classes": ["Counter"] }
+  ]
+}

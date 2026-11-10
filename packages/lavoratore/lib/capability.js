@@ -13,10 +13,9 @@ import { getPrometheus } from '@platformatic/globals'
 import inject from 'light-my-request'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
-import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
-import { resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
+import { collectExternalBindings } from './durable/bindings.js'
+import { needsDurableObjects, resolveCaposquadra, resolveDurableObjectsConfig } from './durable/config.js'
+import { resolveEntrypoint } from './entrypoint.js'
 import { toRequest, writeResponse } from './http.js'
 import { resolveKVConfig, resolveKVNamespaces } from './kv/config.js'
 import { resolveR2Buckets } from './r2/config.js'
@@ -25,25 +24,6 @@ import { WorkerRunner } from './runner.js'
 import { version } from './schema.js'
 import { UpgradeHandler, writeRawError, writeRawResponse } from './websocket.js'
 import { loadDevVars, loadWranglerConfig } from './wrangler.js'
-
-const entrypointCandidates = ['src/index', 'src/worker', 'index', 'worker'].flatMap(base =>
-  ['js', 'mjs', 'ts', 'mts'].map(ext => `${base}.${ext}`)
-)
-
-async function findEntrypoint (root) {
-  try {
-    const { main } = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf-8'))
-
-    if (typeof main === 'string') {
-      return resolve(root, main)
-    }
-  } catch {
-    // No package.json, continue with autodetection
-  }
-
-  const candidate = entrypointCandidates.find(file => existsSync(resolve(root, file)))
-  return candidate ? resolve(root, candidate) : null
-}
 
 export class LavoratoreCapability extends BaseCapability {
   #runner
@@ -109,15 +89,7 @@ export class LavoratoreCapability extends BaseCapability {
     const options = config.lavoratore
     const { path, config: wrangler } = await loadWranglerConfig(this.root, options.configFile, options.environment)
 
-    // As in Wrangler, the entrypoint in the configuration file is relative to the file itself
-    let entrypoint
-    if (options.main) {
-      entrypoint = resolve(this.root, options.main)
-    } else if (wrangler.main) {
-      entrypoint = resolve(dirname(path), wrangler.main)
-    } else {
-      entrypoint = await findEntrypoint(this.root)
-    }
+    const entrypoint = await resolveEntrypoint(this.root, options, path, wrangler)
 
     if (!entrypoint) {
       throw new Error(
@@ -154,7 +126,7 @@ export class LavoratoreCapability extends BaseCapability {
 
     let durableObjects = null
 
-    if (wrangler.durable_objects || wrangler.migrations || options.durableObjects || queues) {
+    if (needsDurableObjects(wrangler, options.durableObjects) || queues) {
       durableObjects = resolveDurableObjectsConfig({
         application: this.applicationId,
         applications: this.#applications(),
@@ -163,6 +135,12 @@ export class LavoratoreCapability extends BaseCapability {
         options: options.durableObjects,
         internalClasses: queues?.hosted.size > 0 ? [kQueueClass] : []
       })
+    }
+
+    // As on Cloudflare, a class cannot be deleted while another application still binds to it, by any of its names: the
+    // host checks the bindings of the other applications against the plan, which knows the previous names
+    if (durableObjects?.declaration.kind === 'exports' && durableObjects.declaration.deleted.size > 0) {
+      durableObjects.externalBindings = await this.#externalBindings()
     }
 
     // Logged once for the application, by its first worker
@@ -324,6 +302,10 @@ export class LavoratoreCapability extends BaseCapability {
 
   #applications () {
     return this.runtimeConfig.applications?.map(application => application.id)
+  }
+
+  #externalBindings () {
+    return collectExternalBindings(this.runtimeConfig.applications, this.applicationId)
   }
 
   async #handle (req, res) {

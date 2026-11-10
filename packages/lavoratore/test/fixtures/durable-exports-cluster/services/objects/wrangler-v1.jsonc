@@ -1,0 +1,9 @@
+{
+  "name": "objects",
+  "main": "src/v1.js",
+  "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }, { "name": "ROOM", "class_name": "ChatRoom" }] },
+  "exports": {
+    "Counter": { "type": "durable-object", "storage": "sqlite" },
+    "ChatRoom": { "type": "durable-object", "storage": "sqlite" }
+  }
+}
