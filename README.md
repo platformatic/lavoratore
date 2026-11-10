@@ -22,7 +22,7 @@ npm install @platformatic/lavoratore
 
 ## Configuration
 
-See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md), [Workers KV](docs/kv.md), [R2](docs/r2.md), [Queues](docs/queues.md) and the [configuration reference](docs/configuration.md).
+See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md), [Workers KV](docs/kv.md), [R2](docs/r2.md), [Queues](docs/queues.md) and the [configuration reference](docs/configuration.md). [Running a Worker project on Kubernetes](docs/deployment.md) shows how to set up a project with Durable Objects on several pods, with and without ICC.
 
 ## Development
 

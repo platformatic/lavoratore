@@ -320,4 +320,4 @@ TypeScript entrypoints are executed using Node.js [type stripping](https://nodej
 
 ## Configuration
 
-See the [configuration](configuration.md) page.
+See the [configuration](configuration.md) page. To run a project with Durable Objects on several pods, with or without ICC, see [Running a Worker project on Kubernetes](deployment.md).
