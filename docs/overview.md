@@ -65,7 +65,7 @@ A [Wrangler configuration file](https://developers.cloudflare.com/workers/wrangl
 - `triggers.crons`
 - `services`
 - `worker_loaders`
-- `durable_objects` and `migrations`, see [Durable Objects](durable-objects.md)
+- `durable_objects`, `migrations` and the Durable Object entries of `exports`, see [Durable Objects](durable-objects.md)
 - `kv_namespaces`, see [Workers KV](kv.md)
 - `r2_buckets`, see [R2](r2.md)
 - `queues`, see [Queues](queues.md)
