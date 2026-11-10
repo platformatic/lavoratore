@@ -316,7 +316,7 @@ Cron triggers defined in `triggers.crons` (or `lavoratore.crons`) are registered
 
 ## TypeScript
 
-TypeScript entrypoints are executed using Node.js [type stripping](https://nodejs.org/api/typescript.html#type-stripping). If the Worker uses TypeScript features which cannot be stripped, compile it with `application.commands.build` and point `lavoratore.main` to the output.
+TypeScript entrypoints are executed using Node.js [type stripping](https://nodejs.org/api/typescript.html#type-stripping). Unlike Wrangler, which bundles the Worker, Node.js resolves the imports as written: relative imports need the file extension (`import { Room } from './room.ts'`, not `'./room'`). If the Worker uses TypeScript features which cannot be stripped, or imports without extensions, compile it with `application.commands.build` and point `lavoratore.main` to the output.
 
 ## Configuration
 
