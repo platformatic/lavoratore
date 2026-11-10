@@ -424,7 +424,7 @@ The exports can drop their history: Cloudflare lets you remove a rename entry on
 - in Valkey, with the `coordinator` placement without replica. If Valkey loses its data, so does the catalog: the classes renamed by entries which were removed afterwards cannot be found anymore;
 - in `registry.db`, in the storage folder, otherwise.
 
-Every Watt instance resolves its classes against the catalog before serving. The changes of a new configuration are applied by the `durable-objects:apply` command or, with `apply: start`, by the first Watt instance which starts with it (see [applying the changes](#applying-the-changes)). Writes use compare-and-swap, so Watt instances starting together apply each change once.
+Every Watt instance resolves its classes against the catalog before serving. With migrations, every Watt instance runs them when it starts, and the first one to start with new migrations records their changes in the catalog. With the exports, the changes of a new configuration are applied by the `durable-objects:apply` command or, with `apply: start`, by the first Watt instance which starts with it (see [applying the changes](#applying-the-changes)). Writes use compare-and-swap, so Watt instances starting together apply each change once.
 
 A class created again after a deletion is a new namespace (a new generation), whose data never mixes with the deleted one: the deletion cannot reach it, and its objects start empty.
 
