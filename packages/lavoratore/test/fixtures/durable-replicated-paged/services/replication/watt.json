@@ -1,4 +1,4 @@
 {
   "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.1.0.json",
-  "replication": { "pagedRestore": { "minSize": 0, "readAhead": 4 } }
+  "replication": { "pagedRestore": { "minSize": 0, "readAhead": 4, "timeout": "{PLT_TESTS_PAGE_TIMEOUT}" } }
 }

@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Worker } from 'node:worker_threads'
 import { createMetrics, parseReplicaUrl, Replicator } from '../index.js'
+import { createTarget } from '../lib/targets.js'
 import { backends } from './backends.js'
 
 async function setup (t, backend, options) {
@@ -91,6 +92,7 @@ function sqlWorker (t, uri, started) {
     online: once(worker, 'online'),
     all: sql => call({ sql }),
     exec: exec => call({ exec }),
+    checkpoint: async token => (await call({ checkpoint: token }))[0],
     close: () => call({ close: true })
   }
 }
@@ -500,6 +502,67 @@ for (const backend of backends) {
     const db = sqlWorker(t, activation.uri ?? second.path)
     deepStrictEqual(await db.all('SELECT count(*) AS n FROM t'), [{ n: 6000 }])
     await db.close()
+  })
+
+  test(`writes made while a database is restored page by page are replicated and kept (${name})`, { skip }, async t => {
+    // The reads of the background fill, larger than those of the pages a query waits for, are held until released
+    let held = null
+    let release = null
+
+    const holding = url => {
+      const target = createTarget(url)
+      const createClient = target.createClient.bind(target)
+
+      target.createClient = prefix => {
+        const client = createClient(prefix)
+        const openLtxFile = client.openLtxFile.bind(client)
+
+        client.openLtxFile = async options => {
+          if (held && options.size > 512 * 1024) {
+            await held
+          }
+
+          return openLtxFile(options)
+        }
+
+        return client
+      }
+
+      return target
+    }
+
+    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend, { pagedRestore: { minSize: 0 }, createTarget: holding })
+
+    const first = open('first')
+    await replicator.activate({ path: first.path, url, prefix, token: 1 })
+    fillLarge(first.db)
+    await replicator.sync({ path: first.path })
+    await replicator.release({ path: first.path })
+
+    // The new owner writes, replicates and checkpoints while the pages are still missing
+    held = new Promise(resolve => {
+      release = resolve
+    })
+    const second = { path: join(first.path, '..', 'second.sqlite') }
+    const db = sqlWorker(t, databaseUri(second.path))
+    strictEqual((await replicator.activate({ path: second.path, url, prefix, token: 2 })).paged, true)
+    await db.exec("INSERT INTO t (v) VALUES (x'01')")
+    const { txid, checkpoint } = await replicator.sync({ path: second.path, checkpoint: true })
+    strictEqual(txid, '2')
+    strictEqual(await db.checkpoint(checkpoint), true)
+    ok(existsSync(join(`${second.path}-litestream`, 'paged')), 'The pages were restored before the write')
+
+    // The fill resumes and completes, with the write in place
+    release()
+    await waitFor(() => !existsSync(join(`${second.path}-litestream`, 'paged')))
+    deepStrictEqual(await db.all("SELECT count(*) AS n, sum(v = x'01') AS written FROM t"), [{ n: 2001, written: 1 }])
+    await db.close()
+    await replicator.release({ path: second.path })
+
+    // Another owner restores the replica with the write
+    const third = { path: join(first.path, '..', 'third.sqlite') }
+    deepStrictEqual(await replicatorFor({ pagedRestore: { enabled: false } }).activate({ path: third.path, url, prefix, token: 3 }), { restored: true, paged: false, uri: null, txid: '2' })
+    deepStrictEqual(await sqlWorker(t, third.path).all("SELECT count(*) AS n, sum(v = x'01') AS written FROM t"), [{ n: 2001, written: 1 }])
   })
 
   test(`the replicas of a deleted namespace are deleted once (${name})`, { skip }, async t => {
