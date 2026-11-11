@@ -424,7 +424,7 @@ The exports can drop their history: Cloudflare lets you remove a rename entry on
 - in Valkey, with the `coordinator` placement without replica. If Valkey loses its data, so does the catalog: the classes renamed by entries which were removed afterwards cannot be found anymore;
 - in `registry.db`, in the storage folder, otherwise.
 
-Every Watt instance resolves its classes against the catalog before serving, and the first one to start with a new configuration applies its changes. Writes use compare-and-swap, so Watt instances starting together apply each change once.
+Every Watt instance resolves its classes against the catalog before serving. With migrations, every Watt instance runs them when it starts, and the first one to start with new migrations records their changes in the catalog. With the exports, the changes of a new configuration are applied by the `durable-objects:apply` command or, with `apply: start`, by the first Watt instance which starts with it (see [applying the changes](#applying-the-changes)). Writes use compare-and-swap, so Watt instances starting together apply each change once.
 
 A class created again after a deletion is a new namespace (a new generation), whose data never mixes with the deleted one: the deletion cannot reach it, and its objects start empty.
 
@@ -459,6 +459,8 @@ The command reads the configuration of the new deployment and, before writing an
 Every change goes through the command, the first deployment and the creation of a class included: a deployment creating `Counter` whose Watt instances start late, after a newer deployment declared `Counter` deleted, must not create it.
 
 The command needs what the Watt instances need to reach the catalog: the replica, or Valkey without replica. Run it from the folder of the Watt instance, in the deployment pipeline, with the configuration and the environment of the new deployment, i.e. as a step of the CI job before the rollout, or as a Kubernetes Job such as a Helm `pre-upgrade` hook. An init container does not work: it runs in every Watt instance, which brings back the problem.
+
+wattpm runs the commands of an application only when it can load its configuration. Set `config` explicitly on the application in the Watt configuration file (`"config": "watt.json"`): without it, wattpm before 3.78.0 does not find the commands, and 3.78.0 finds them but gives them no configuration file (fixed by [platformatic#5319](https://github.com/platformatic/platformatic/pull/5319)). A configuration which fails to load, for example because a variable it interpolates is not set, makes wattpm report the command as unknown.
 
 Deployments are identified by `PLT_DEPLOYMENT_ID` when it is set, i.e. a git commit or an image tag, and by their declaration of the classes otherwise: the command and the Watt instances must see the same one. A declaration identical to an earlier one is that earlier deployment: to create a class again with exactly the configuration it had before its deletion, set `PLT_DEPLOYMENT_ID`.
 

@@ -65,7 +65,7 @@ A [Wrangler configuration file](https://developers.cloudflare.com/workers/wrangl
 - `triggers.crons`
 - `services`
 - `worker_loaders`
-- `durable_objects` and `migrations`, see [Durable Objects](durable-objects.md)
+- `durable_objects`, `migrations` and the Durable Object entries of `exports`, see [Durable Objects](durable-objects.md)
 - `kv_namespaces`, see [Workers KV](kv.md)
 - `r2_buckets`, see [R2](r2.md)
 - `queues`, see [Queues](queues.md)
@@ -316,8 +316,8 @@ Cron triggers defined in `triggers.crons` (or `lavoratore.crons`) are registered
 
 ## TypeScript
 
-TypeScript entrypoints are executed using Node.js [type stripping](https://nodejs.org/api/typescript.html#type-stripping). If the Worker uses TypeScript features which cannot be stripped, compile it with `application.commands.build` and point `lavoratore.main` to the output.
+TypeScript entrypoints are executed using Node.js [type stripping](https://nodejs.org/api/typescript.html#type-stripping). Unlike Wrangler, which bundles the Worker, Node.js resolves the imports as written: relative imports need the file extension (`import { Room } from './room.ts'`, not `'./room'`). If the Worker uses TypeScript features which cannot be stripped, or imports without extensions, compile it with `application.commands.build` and point `lavoratore.main` to the output.
 
 ## Configuration
 
-See the [configuration](configuration.md) page.
+See the [configuration](configuration.md) page. To run a project with Durable Objects on several pods, with or without ICC, see [Running a Worker project on Kubernetes](deployment.md).
