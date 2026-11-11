@@ -11,6 +11,16 @@ import { GenerationObjectName, S3ReplicaClient } from '@platformatic/sqlite-js-s
 import postgres from 'postgres'
 
 export const defaultTablePrefix = 'plt_ltx'
+export const kGenerationSuperseded = 'ERR_GENERATION_SUPERSEDED'
+
+// Raised when a generation is not above the one registered on a replica, like the error of the replica clients, with
+// the generation registered
+export function superseded (generation) {
+  const error = new Error(`The generation ${generation} is already registered on the replica.`)
+  error.code = kGenerationSuperseded
+  error.generation = generation
+  return error
+}
 
 // Objects with lavoratore's own records, next to the replicas but never under the prefix of a namespace
 const deletionsPrefix = '.lavoratore/deletions'
@@ -179,6 +189,38 @@ export class PostgresTarget {
     return rows.length > 0
   }
 
+  // The generation registered on the replica, or null when none was registered yet
+  async readGeneration (prefix) {
+    const [row] = await this.#sql`SELECT generation FROM ${this.#table('generations')} WHERE prefix = ${prefix}`
+    return row ? BigInt(row.generation) : null
+  }
+
+  // Registers a generation on the replica, above the registered one, and returns the registered one (null when none).
+  // The claims of a replica are serialized: the row is locked until the end of the transaction, and its first insertion
+  // by an advisory lock, so that the generation read is the one replaced, and two owners given the same token, after the
+  // registry lost its counters, cannot both register it, unlike with the replica clients, which accept the registered
+  // generation again. Throws ERR_GENERATION_SUPERSEDED when the generation is not above the registered one.
+  claimGeneration (prefix, generation) {
+    const table = this.#table('generations')
+
+    return this.#sql.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`lavoratore:generation:${prefix}`}))`
+      const [row] = await tx`SELECT generation FROM ${table} WHERE prefix = ${prefix} FOR UPDATE`
+      const previous = row ? BigInt(row.generation) : null
+
+      if (previous !== null && previous >= generation) {
+        throw superseded(previous)
+      }
+
+      await tx`
+        INSERT INTO ${table} (prefix, generation) VALUES (${prefix}, ${generation.toString()})
+        ON CONFLICT (prefix) DO UPDATE SET generation = EXCLUDED.generation
+      `
+
+      return previous
+    })
+  }
+
   createClient (prefix) {
     return new PgReplicaClient({
       sql: this.#sql,
@@ -342,6 +384,61 @@ export class S3Target {
     )
 
     return (result.KeyCount ?? result.Contents?.length ?? 0) > 0
+  }
+
+  // The generation registered on the replica, read from its generation object, or null when none was registered yet
+  async readGeneration (prefix) {
+    const { state } = await this.#readGenerationObject(prefix)
+    return state === null ? null : BigInt(state.generation ?? '0')
+  }
+
+  // As PostgresTarget.claimGeneration(): the generation object is written with a conditional request, so that the
+  // generation read is the one replaced, and the fences recorded by the replica client are kept
+  async claimGeneration (prefix, generation) {
+    const key = joinKey(this.#prefix, prefix, GenerationObjectName)
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const { state, etag } = await this.#readGenerationObject(prefix)
+      const previous = state === null ? null : BigInt(state.generation ?? '0')
+
+      if (previous !== null && previous >= generation) {
+        throw superseded(previous)
+      }
+
+      try {
+        await this.#client.send(
+          new PutObjectCommand({
+            Bucket: this.#bucket,
+            Key: key,
+            Body: JSON.stringify({ generation: generation.toString(), fences: state?.fences ?? [] }),
+            ContentType: 'application/json',
+            ...(etag === null ? { IfNoneMatch: '*' } : { IfMatch: etag })
+          })
+        )
+
+        return previous
+      } catch (err) {
+        // Another owner wrote the object in the meantime: read it again
+        if (statusOf(err) !== 412 && statusOf(err) !== 409) {
+          throw err
+        }
+      }
+    }
+
+    throw new Error(`Cannot register the generation of the replica "${prefix}": too many concurrent writers.`)
+  }
+
+  async #readGenerationObject (prefix) {
+    try {
+      const result = await this.#client.send(new GetObjectCommand({ Bucket: this.#bucket, Key: joinKey(this.#prefix, prefix, GenerationObjectName) }))
+      return { state: JSON.parse(await result.Body.transformToString()), etag: result.ETag }
+    } catch (err) {
+      if (statusOf(err) === 404 || err.name === 'NoSuchKey' || err.name === 'NotFound') {
+        return { state: null, etag: null }
+      }
+
+      throw err
+    }
   }
 
   createClient (prefix) {

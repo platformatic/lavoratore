@@ -7,7 +7,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import postgres from 'postgres'
 import { createMetrics, parseReplicaUrl, Replicator } from '../index.js'
+import { createTarget } from '../lib/targets.js'
 import { backends } from './backends.js'
 
 async function setup (t, backend, options) {
@@ -408,4 +411,154 @@ for (const backend of backends) {
     deepStrictEqual(await late.deleteNamespace({ url, prefix: deleted, tag: 'v4' }), { deleted: 1 })
     deepStrictEqual(await replica.replicas(base), [`${kept}c`])
   })
+
+  test(`a returning owner restores a copy at the position of the replica but with other contents (${name})`, { skip }, async t => {
+    // The uploads of the first owner fail on demand
+    let failUploads = false
+    const faulty = url => {
+      const target = createTarget(url)
+      const createClient = target.createClient.bind(target)
+
+      target.createClient = prefix => {
+        const client = createClient(prefix)
+        const writeLtxFile = client.writeLtxFile.bind(client)
+
+        client.writeLtxFile = async (...args) => {
+          if (failUploads) {
+            throw new Error('The upload failed.')
+          }
+
+          return writeLtxFile(...args)
+        }
+
+        return client
+      }
+
+      return target
+    }
+
+    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend, { createTarget: faulty })
+
+    const first = open('first')
+    await replicator.activate({ path: first.path, url, prefix, token: 1 })
+    first.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, who TEXT)')
+    first.db.exec("INSERT INTO t VALUES (1, 'first')")
+    strictEqual((await replicator.sync({ path: first.path })).txid, '1')
+
+    // The second transaction is built locally, but never reaches the replica
+    first.db.exec("INSERT INTO t VALUES (2, 'first')")
+    failUploads = true
+    await rejects(replicator.sync({ path: first.path }), /The upload failed/)
+    failUploads = false
+
+    // Another owner restores the replica, and uploads a different second transaction
+    const other = replicatorFor()
+    const second = { path: join(first.path, '..', 'second.sqlite') }
+    deepStrictEqual(await other.activate({ path: second.path, url, prefix, token: 2 }), { restored: true, txid: '1' })
+    const reopened = open('second')
+    reopened.db.exec("INSERT INTO t VALUES (2, 'second')")
+    strictEqual((await other.sync({ path: second.path })).txid, '2')
+    await other.release({ path: second.path })
+
+    // The first owner comes back: its copy is at the position of the replica, with other contents
+    first.db.close()
+    deepStrictEqual(await replicator.activate({ path: first.path, url, prefix, token: 3 }), { restored: true, txid: '2' })
+    strictEqual(open('first').db.prepare('SELECT who FROM t WHERE id = 2').get().who, 'second')
+
+    // Once activated under the last generation, the copy is current again
+    await replicator.release({ path: first.path })
+    deepStrictEqual(await replicator.activate({ path: first.path, url, prefix, token: 4 }), { restored: false, txid: '2' })
+  })
+
+  test(`a token issued again after the registry lost its counters cannot reuse the generation (${name})`, { skip }, async t => {
+    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend)
+
+    const first = open('first')
+    await replicator.activate({ path: first.path, url, prefix, token: 1 })
+    first.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, who TEXT)')
+    first.db.exec("INSERT INTO t VALUES (1, 'first')")
+    strictEqual((await replicator.sync({ path: first.path })).txid, '1')
+
+    // The second transaction is built locally, and the owner stops before uploading it
+    first.db.exec("INSERT INTO t VALUES (2, 'first')")
+
+    // The registry lost its counters: another owner gets the token 1 again. The replica refuses it, as it refuses a
+    // lower one, so that the owner raises its token past the generation
+    const other = replicatorFor()
+    const second = { path: join(first.path, '..', 'second.sqlite') }
+    await rejects(other.activate({ path: second.path, url, prefix, token: 1 }), { code: 'ERR_GENERATION_SUPERSEDED', generation: 1n })
+    deepStrictEqual(await other.activate({ path: second.path, url, prefix, token: 2 }), { restored: true, txid: '1' })
+    const reopened = open('second')
+    reopened.db.exec("INSERT INTO t VALUES (2, 'second')")
+    strictEqual((await other.sync({ path: second.path })).txid, '2')
+    await other.release({ path: second.path })
+
+    // The first owner comes back with tokens issued after the reset: refused up to the generation, then restored
+    first.db.close()
+    await rejects(replicator.activate({ path: first.path, url, prefix, token: 1 }), { code: 'ERR_GENERATION_SUPERSEDED' })
+    await rejects(replicator.activate({ path: first.path, url, prefix, token: 2 }), { code: 'ERR_GENERATION_SUPERSEDED', generation: 2n })
+    deepStrictEqual(await replicator.activate({ path: first.path, url, prefix, token: 3 }), { restored: true, txid: '2' })
+    strictEqual(open('first').db.prepare('SELECT who FROM t WHERE id = 2').get().who, 'second')
+  })
+
+  test(`a generation is registered by one owner, above the registered one (${name})`, { skip }, async t => {
+    const { url, prefix } = await setup(t, backend)
+    const targets = [createTarget(url), createTarget(url)]
+    t.after(() => Promise.all(targets.map(target => target.close())))
+    await Promise.all(targets.map(target => target.init()))
+
+    strictEqual(await targets[0].readGeneration(prefix), null)
+    strictEqual(await targets[0].claimGeneration(prefix, 1n), null)
+
+    // Two owners given the same token, after the registry lost its counters: one registers it, the other is refused
+    for (let generation = 2n; generation <= 6n; generation++) {
+      const results = await Promise.allSettled(targets.map(target => target.claimGeneration(prefix, generation)))
+      deepStrictEqual(results.map(result => result.status).sort(), ['fulfilled', 'rejected'])
+      strictEqual(results.find(result => result.status === 'fulfilled').value, generation - 1n)
+      strictEqual(results.find(result => result.status === 'rejected').reason.code, 'ERR_GENERATION_SUPERSEDED')
+    }
+
+    await rejects(targets[1].claimGeneration(prefix, 6n), { code: 'ERR_GENERATION_SUPERSEDED', generation: 6n })
+    await rejects(targets[1].claimGeneration(prefix, 3n), { code: 'ERR_GENERATION_SUPERSEDED', generation: 6n })
+    strictEqual(await targets[1].readGeneration(prefix), 6n)
+  })
 }
+
+const postgresBackend = backends.find(backend => backend.name === 'postgres')
+
+test('a claimed generation is read under the lock of its row (postgres)', { skip: postgresBackend.skip }, async t => {
+  const { url, prefix } = await setup(t, postgresBackend)
+  const targets = [createTarget(url), createTarget(url)]
+  t.after(() => Promise.all(targets.map(target => target.close())))
+  await Promise.all(targets.map(target => target.init()))
+  strictEqual(await targets[0].claimGeneration(prefix, 1n), null)
+
+  // The row is locked while two owners claim different generations: they wait, then run one after the other
+  const { connection, schema, tablePrefix } = parseReplicaUrl(url)
+  const sql = postgres(connection, { onnotice () {} })
+  t.after(() => sql.end({ timeout: 1 }))
+  const table = sql(`${schema}.${tablePrefix}_generations`)
+  let claims
+
+  await sql.begin(async tx => {
+    strictEqual((await tx`SELECT generation FROM ${table} WHERE prefix = ${prefix} FOR UPDATE`).length, 1)
+    claims = Promise.allSettled([targets[0].claimGeneration(prefix, 2n), targets[1].claimGeneration(prefix, 3n)])
+    await sleep(500)
+  })
+
+  const [second, third] = await claims
+  strictEqual(third.status, 'fulfilled')
+
+  if (second.status === 'fulfilled') {
+    // 2 then 3: each claim read the generation it replaced
+    strictEqual(second.value, 1n)
+    strictEqual(third.value, 2n)
+  } else {
+    // 3 then 2: the refused claim reports the generation registered
+    strictEqual(third.value, 1n)
+    strictEqual(second.reason.code, 'ERR_GENERATION_SUPERSEDED')
+    strictEqual(second.reason.generation, 3n)
+  }
+
+  strictEqual(await targets[0].readGeneration(prefix), 3n)
+})

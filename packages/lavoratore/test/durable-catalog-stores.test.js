@@ -108,10 +108,10 @@ test('concurrent reconciliations commit each change once with the local catalog'
 test('the local registry deletes the leases and alarms of a namespace', async t => {
   const { registry } = await localStore(t)
 
-  registry.acquireLease('app/ns1/a', 'owner', 10000)
-  registry.acquireLease('app/ns10/a', 'owner', 10000)
-  registry.setAlarm({ objectKey: 'app/ns1/a', application: 'app', namespace: 'A', id: 'a' }, Date.now())
-  registry.setAlarm({ objectKey: 'app/ns10/a', application: 'app', namespace: 'B', id: 'a' }, Date.now())
+  const first = registry.acquireLease('app/ns1/a', 'owner', 10000)
+  const second = registry.acquireLease('app/ns10/a', 'owner', 10000)
+  registry.setAlarm({ objectKey: 'app/ns1/a', application: 'app', namespace: 'A', id: 'a', owner: 'owner', token: first.token }, Date.now())
+  registry.setAlarm({ objectKey: 'app/ns10/a', application: 'app', namespace: 'B', id: 'a', owner: 'owner', token: second.token }, Date.now())
 
   registry.deleteObjects('app/ns1/')
 
@@ -138,10 +138,10 @@ test('Valkey deletes the destinations, leases, fences and alarms of a namespace'
   const redis = new Redis(valkeyUrl)
   t.after(() => redis.quit())
 
-  await registry.acquireLease('app/ns1/a', 'owner', 10000)
-  await registry.acquireLease('app/ns10/a', 'owner', 10000)
-  await registry.setAlarm({ objectKey: 'app/ns1/a', namespace: 'A', id: 'a' }, Date.now())
-  await registry.setAlarm({ objectKey: 'app/ns10/a', namespace: 'B', id: 'a' }, Date.now())
+  const first = await registry.acquireLease('app/ns1/a', 'owner', 10000)
+  const second = await registry.acquireLease('app/ns10/a', 'owner', 10000)
+  await registry.setAlarm({ objectKey: 'app/ns1/a', namespace: 'A', id: 'a', owner: 'owner', token: first.token }, Date.now())
+  await registry.setAlarm({ objectKey: 'app/ns10/a', namespace: 'B', id: 'a', owner: 'owner', token: second.token }, Date.now())
   await redis.sadd(`${keyPrefix}:app:destination:app/ns1/a`, 'member')
   await redis.sadd(`${keyPrefix}:app:destination:app/ns10/a`, 'member')
 

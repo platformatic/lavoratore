@@ -118,8 +118,8 @@ export class Caposquadra {
   }
 
   // Registers the member of an application, and resolves once its record is written. All the workers of the
-  // application join with the same options.
-  async join (options) {
+  // application join with the same options, and join again when the namespaces they host change.
+  async join ({ namespaces = null, ...options }) {
     const { application } = options
     const existing = this.#squads.get(application)
 
@@ -128,12 +128,18 @@ export class Caposquadra {
         throw new Error(`The workers of the application "${application}" have different placement options.`)
       }
 
+      if (namespaces && !isDeepStrictEqual(existing.namespaces, namespaces)) {
+        existing.namespaces = namespaces
+        await existing.ready
+        await this.#advertise(existing)
+      }
+
       return existing.ready
     }
 
     const { redis, keyPrefix, strategy, memberId, address, ttl } = options
     const registry = new ValkeyRegistry({ redis: this.#connect(redis), keyPrefix, application, strategy })
-    const squad = { options, registry, member: null, load: 0, ready: null, heartbeatTimer: null, alarmTimer: null }
+    const squad = { options, namespaces, registry, member: null, load: 0, ready: null, heartbeatTimer: null, alarmTimer: null }
 
     squad.member = registry.member({ memberId, address, ttl, getLoad: () => squad.load })
     this.#squads.set(application, squad)
@@ -198,9 +204,18 @@ export class Caposquadra {
         squad.load = (await this.#getLoads()).get(application) ?? 0
       }
 
+      await this.#advertise(squad)
       await squad.member.heartbeat()
     } catch (err) {
       this.#logger.debug({ err: ensureLoggableError(err), application }, 'Cannot refresh the member record of an application.')
+    }
+  }
+
+  // The namespaces the application hosts are written before the heartbeat which makes the record live, see
+  // ValkeyRegistry.setMemberNamespaces
+  async #advertise (squad) {
+    if (squad.namespaces) {
+      await squad.registry.setMemberNamespaces(squad.options.memberId, squad.namespaces)
     }
   }
 

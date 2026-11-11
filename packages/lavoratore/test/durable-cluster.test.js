@@ -2,6 +2,7 @@ import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert'
 import { once } from 'node:events'
 import { createServer, connect } from 'node:net'
 import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { call, createCluster, getJSON, valkeyUrl, waitFor } from './cluster.js'
 import { connectWebSocket, joinChat } from './helper.js'
 
@@ -45,7 +46,8 @@ async function createProxy (t) {
   })
 
   return {
-    url: `redis://127.0.0.1:${server.address().port}`,
+    // With the credentials of the Valkey server, if any
+    url: `redis://${target.username || target.password ? `${target.username}:${target.password}@` : ''}127.0.0.1:${server.address().port}`,
     cut () {
       blocked = true
 
@@ -192,6 +194,32 @@ test('Durable Objects stop before their lease expires when Valkey is unreachable
 
   ok(result, 'The object did not recover')
   deepStrictEqual({ value: result.value, member: result.member }, { value: 3, member: a.memberId })
+})
+
+test('alarms set while Valkey is unreachable are indexed once it is reachable again', { skip }, async t => {
+  const cluster = await createCluster(t)
+  const proxy = await createProxy(t)
+  const a = await cluster.start({ redis: proxy.url })
+
+  // The object is active before the outage
+  deepStrictEqual((await getJSON(a, '/alarm/outage/status')).runs, [])
+
+  proxy.cut()
+  const scheduling = call(a, '/alarm/outage/schedule?delay=100')
+  await sleep(1000)
+  proxy.heal()
+
+  // The call is acknowledged once the alarm is indexed, so the alarm runs
+  const { statusCode, payload } = await scheduling
+  strictEqual(statusCode, 200, JSON.stringify(payload))
+
+  const status = await waitFor(async () => {
+    const status = await getJSON(a, '/alarm/outage/status')
+    return status.runs.length === 1 ? status : null
+  }, 10000)
+
+  ok(status, 'The alarm did not run')
+  ok(a.logs.some(({ line }) => line.includes('Cannot update the alarm index of a Durable Object, retrying')), 'The update was not retried')
 })
 
 test('Durable Object WebSockets are forwarded between members', { skip }, async t => {

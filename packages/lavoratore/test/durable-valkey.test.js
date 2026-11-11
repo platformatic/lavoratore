@@ -2,6 +2,7 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { Redis } from 'iovalkey'
 import { ValkeyRegistry } from '../lib/durable/valkey.js'
 
 const url = process.env.PLT_TESTS_VALKEY_URL
@@ -59,11 +60,24 @@ test('Valkey leases are exclusive and fenced', { skip }, async t => {
 test('Valkey alarms are claimed once and retried', { skip }, async t => {
   const registry = createRegistry(t)
   const now = Date.now()
-  const alarm = { objectKey: 'app/ns/1', application: 'app', namespace: 'Counter', id: '1' }
 
-  await registry.setAlarm(alarm, now - 10)
-  await registry.setAlarm({ ...alarm, objectKey: 'app/ns/2', id: '2' }, now + 60000)
-  await registry.setAlarm({ ...alarm, objectKey: 'app/other/3', namespace: 'Other', id: '3' }, now + 60000)
+  // The alarms are set by the owners of the objects, which hold their leases
+  async function lease (objectKey) {
+    const { token } = await registry.acquireLease(objectKey, 'owner', 60000)
+    return { owner: 'owner', token }
+  }
+
+  const alarm = { objectKey: 'app/ns/1', application: 'app', namespace: 'Counter', id: '1', ...(await lease('app/ns/1')) }
+
+  strictEqual(await registry.setAlarm(alarm, now - 10), true)
+  strictEqual(await registry.setAlarm({ ...alarm, objectKey: 'app/ns/2', id: '2', ...(await lease('app/ns/2')) }, now + 60000), true)
+  strictEqual(await registry.setAlarm({ ...alarm, objectKey: 'app/other/3', namespace: 'Other', id: '3', ...(await lease('app/other/3')) }, now + 60000), true)
+
+  // Only the owner holding the lease, with its token, changes the index: a delayed update of a former owner does not
+  strictEqual(await registry.setAlarm({ ...alarm, owner: 'former' }, now), false)
+  strictEqual(await registry.setAlarm({ ...alarm, token: alarm.token - 1 }, now), false)
+  strictEqual(await registry.deleteAlarm('app/ns/1', { owner: 'former', token: alarm.token }), false)
+  deepStrictEqual(await registry.getAlarm('app/ns/1'), { time: now - 10, retry: 0 })
 
   deepStrictEqual(await registry.claimDueAlarms('app', 1000), [
     { objectKey: 'app/ns/1', namespace: 'Counter', id: '1', time: now - 10, retry: 0 }
@@ -85,7 +99,7 @@ test('Valkey alarms are claimed once and retried', { skip }, async t => {
   strictEqual((await registry.claimDueAlarms('app', 1000))[0].retry, 0)
 
   // Retrying a deleted alarm does not recreate it
-  await registry.deleteAlarm('app/ns/1')
+  strictEqual(await registry.deleteAlarm('app/ns/1', { owner: alarm.owner, token: alarm.token }), true)
   await registry.retryAlarm('app/ns/1', now, 1)
   strictEqual(await registry.getAlarm('app/ns/1'), undefined)
 
@@ -119,6 +133,76 @@ test('Valkey destinations have a single owner', { skip }, async t => {
   const owners = await Promise.all(registries.flatMap(registry => [registry.resolve('object', false), registry.resolve('object', false)]))
   strictEqual(new Set(owners.map(owner => owner.memberId)).size, 1)
   ok(['b', 'c'].includes(owners[0].memberId))
+
+  // A released object is placed again
+  await a.releaseDestination('object', owners[0].memberId)
+  ok(['b', 'c'].includes((await a.resolve('object', false)).memberId))
+})
+
+test('Valkey releases the placement of an object for the member releasing it only', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const registry = createRegistry(t, { keyPrefix })
+  const redis = new Redis(url)
+  t.after(() => redis.quit())
+  const destination = `${keyPrefix}:app:destination:object`
+
+  for (const memberId of ['a', 'b']) {
+    await registry.member({ memberId, address: `ws://${memberId}`, ttl: 60, getLoad: () => 0 }).heartbeat()
+  }
+
+  await redis.sadd(destination, 'a')
+  strictEqual((await registry.resolve('object', false)).memberId, 'a')
+
+  // The member, which does not host the object, releases it, and a retry places the object on the other member
+  await registry.releaseDestination('object', 'a')
+  deepStrictEqual(await redis.smembers(destination), [])
+  await redis.sadd(destination, 'b')
+
+  // A second release of the first member, delayed past the new placement, leaves it in place
+  await registry.releaseDestination('object', 'a')
+  strictEqual((await registry.resolve('object', false)).memberId, 'b')
+
+  await registry.releaseDestination('object', 'b')
+  deepStrictEqual(await redis.smembers(destination), [])
+})
+
+test('Valkey places new objects on the members hosting their namespace', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const registry = createRegistry(t, { keyPrefix })
+
+  // a hosts ns1, b hosts nothing yet (its deployment was not applied), c advertises nothing (an older version)
+  await registry.setMemberNamespaces('a', ['ns1'])
+  await registry.member({ memberId: 'a', address: 'ws://a', ttl: 60, getLoad: () => 0 }).heartbeat()
+  await registry.setMemberNamespaces('b', [])
+  await registry.member({ memberId: 'b', address: 'ws://b', ttl: 60, getLoad: () => 0 }).heartbeat()
+  await registry.member({ memberId: 'c', address: 'ws://c', ttl: 60, getLoad: () => 0 }).heartbeat()
+
+  for (let i = 0; i < 6; i++) {
+    ok(['a', 'c'].includes((await registry.resolve(`app/ns1/${i}`, false)).memberId), 'An object was placed on a member not hosting its namespace')
+    strictEqual((await registry.resolve(`app/ns2/${i}`, false)).memberId, 'c')
+  }
+
+  // A member which joined since the namespaces were read is not eligible until they are read again
+  await registry.setMemberNamespaces('d', ['ns1', 'ns2'])
+  await registry.member({ memberId: 'd', address: 'ws://d', ttl: 60, getLoad: () => 0 }).heartbeat()
+
+  for (let i = 0; i < 6; i++) {
+    strictEqual((await registry.resolve(`app/ns2/late-${i}`, false)).memberId, 'c')
+  }
+
+  await sleep(1100)
+  const members = new Set()
+
+  for (let i = 0; i < 12; i++) {
+    members.add((await registry.resolve(`app/ns2/later-${i}`, false)).memberId)
+  }
+
+  deepStrictEqual([...members].sort(), ['c', 'd'])
+
+  // No live member hosts the namespace
+  await registry.setMemberNamespaces('c', [])
+  await sleep(1100)
+  strictEqual(await registry.resolve('app/ns3/1', false), null)
 })
 
 test('Valkey destinations of dead members are reassigned only on request', { skip }, async t => {

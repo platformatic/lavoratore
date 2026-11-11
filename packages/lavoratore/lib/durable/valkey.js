@@ -1,5 +1,5 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { Member, Registry } from '@platformatic/coordinator'
+import { createStrategy, Member, Registry } from '@platformatic/coordinator'
 import { Redis } from 'iovalkey'
 
 // Every script runs atomically, so leases, fencing tokens, claims and destinations never race
@@ -102,6 +102,28 @@ const claimDueAlarmsScript = `
   return claimed
 `
 
+// The alarm index is changed by the owner of the object, while it holds the lease with the token it knows: a delayed
+// command of a former owner cannot change the alarm the new owner scheduled
+const setAlarmScript = `
+  if redis.call('HGET', KEYS[3], 'owner') ~= ARGV[5] or redis.call('HGET', KEYS[3], 'token') ~= ARGV[6] then
+    return 0
+  end
+
+  redis.call('HSET', KEYS[2], 'namespace', ARGV[2], 'id', ARGV[3], 'time', ARGV[4], 'retry', 0)
+  redis.call('ZADD', KEYS[1], ARGV[4], ARGV[1])
+  return 1
+`
+
+const deleteAlarmScript = `
+  if redis.call('HGET', KEYS[3], 'owner') ~= ARGV[2] or redis.call('HGET', KEYS[3], 'token') ~= ARGV[3] then
+    return 0
+  end
+
+  redis.call('DEL', KEYS[2])
+  redis.call('ZREM', KEYS[1], ARGV[1])
+  return 1
+`
+
 // Writes the catalog unless another writer changed it since it was loaded. ARGV[1] is the loaded revision, empty when
 // there was no catalog.
 const commitCatalogScript = `
@@ -120,6 +142,35 @@ function escapeGlob (value) {
   return value.replace(/[*?[\]\\]/g, match => `\\${match}`)
 }
 
+// The namespaces advertised by the members are read at most this often
+const namespacesInterval = 1000
+
+// Picks the member of a new object among those hosting its namespace, which they advertise with their records: not a
+// deployment which was not applied yet, which hosts none, nor an older one which lacks the class. The namespaces are
+// read before resolving, at most once per second: a member which joined since is unknown, and not eligible until they
+// are read again. Members running a version of Lavoratore which advertises nothing (null) are eligible for every
+// namespace. The keys of the objects are "<application>/<namespace key>/<id>".
+class NamespaceStrategy {
+  #strategy
+  #namespaces
+
+  constructor (strategy, namespaces) {
+    this.#strategy = typeof strategy === 'object' && strategy !== null ? strategy : createStrategy(strategy ?? 'least-loaded')
+    this.#namespaces = namespaces
+  }
+
+  pick (candidates, ctx) {
+    const keyId = ctx.destinationId?.split('/')[1]
+    const eligible = keyId === undefined ? candidates : candidates.filter(candidate => this.#hosts(candidate.memberId, keyId))
+    return this.#strategy.pick(eligible, ctx)
+  }
+
+  #hosts (memberId, keyId) {
+    const hosted = this.#namespaces.get(memberId)
+    return hosted === null || (hosted !== undefined && hosted.has(keyId))
+  }
+}
+
 // The registry used for multi-node placement. Members and destinations are managed by @platformatic/coordinator, under
 // the "<keyPrefix>:<application>" prefix, so coordinator registries can read them. Leases, fencing counters and the
 // alarm index are stored next to them, using the same connection, which can be shared with other registries.
@@ -128,6 +179,9 @@ export class ValkeyRegistry {
   #ownsRedis
   #prefix
   #coordinator
+  #namespaces
+  #namespacesAt
+  #namespacesLoading
 
   constructor ({ url, redis, keyPrefix, application, strategy, commandTimeout, logger }) {
     this.#prefix = `${keyPrefix}:${application}`
@@ -138,13 +192,19 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doRenewLeases', { lua: renewLeasesScript })
     this.#redis.defineCommand('doReleaseLease', { numberOfKeys: 1, lua: releaseLeaseScript })
     this.#redis.defineCommand('doRaiseFence', { numberOfKeys: 2, lua: raiseFenceScript })
+    this.#redis.defineCommand('doSetAlarm', { numberOfKeys: 3, lua: setAlarmScript })
+    this.#redis.defineCommand('doDeleteAlarm', { numberOfKeys: 3, lua: deleteAlarmScript })
     this.#redis.defineCommand('doAddAlarm', { numberOfKeys: 2, lua: addAlarmScript })
     this.#redis.defineCommand('doRetryAlarm', { numberOfKeys: 2, lua: retryAlarmScript })
     this.#redis.defineCommand('doClaimDueAlarms', { numberOfKeys: 1, lua: claimDueAlarmsScript })
     this.#redis.defineCommand('doCommitCatalog', { numberOfKeys: 1, lua: commitCatalogScript })
 
+    this.#namespaces = new Map()
+    this.#namespacesAt = 0
+    this.#namespacesLoading = null
+
     // ClusterNode caches the owners, and only logs reassignments once
-    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy, cache: false })
+    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy: new NamespaceStrategy(strategy, this.#namespaces), cache: false })
   }
 
   // Commands must fail quickly when Valkey is unreachable: lease renewals cannot wait longer than the lease
@@ -198,12 +258,11 @@ export class ValkeyRegistry {
     return this.#redis.doRaiseFence(this.#leaseKey(objectKey), this.#fenceKey(objectKey), owner, minimum)
   }
 
-  async setAlarm ({ objectKey, namespace, id }, time) {
-    await this.#redis
-      .multi()
-      .hset(this.#alarmKey(objectKey), { namespace, id, time, retry: 0 })
-      .zadd(this.#alarmsKey(), time, objectKey)
-      .exec()
+  // Sets the alarm of an object, for its owner: returns false when the lease is not held by the owner with the token,
+  // and nothing was changed
+  async setAlarm ({ objectKey, namespace, id, owner, token }, time) {
+    const set = await this.#redis.doSetAlarm(this.#alarmsKey(), this.#alarmKey(objectKey), this.#leaseKey(objectKey), objectKey, namespace, id, time, owner, String(token))
+    return set === 1
   }
 
   // Adds the alarm unless the object already has an entry, which the host keeps current. Returns true when added.
@@ -211,8 +270,16 @@ export class ValkeyRegistry {
     return (await this.#redis.doAddAlarm(this.#alarmsKey(), this.#alarmKey(objectKey), objectKey, namespace, id, time)) === 1
   }
 
-  async deleteAlarm (objectKey) {
-    await this.#redis.multi().del(this.#alarmKey(objectKey)).zrem(this.#alarmsKey(), objectKey).exec()
+  // Deletes the alarm of an object. With the lease of its owner, as setAlarm(); without, i.e. for a deleted object,
+  // unconditionally.
+  async deleteAlarm (objectKey, lease = null) {
+    if (lease === null) {
+      await this.#redis.multi().del(this.#alarmKey(objectKey)).zrem(this.#alarmsKey(), objectKey).exec()
+      return true
+    }
+
+    const deleted = await this.#redis.doDeleteAlarm(this.#alarmsKey(), this.#alarmKey(objectKey), this.#leaseKey(objectKey), objectKey, lease.owner, String(lease.token))
+    return deleted === 1
   }
 
   async getAlarm (objectKey) {
@@ -295,9 +362,25 @@ export class ValkeyRegistry {
     return this.#coordinator.listLiveMembers()
   }
 
+  // Writes the namespaces a member hosts in its record, see NamespaceStrategy. Written before the heartbeat which makes
+  // the record live, so that the member is never eligible for namespaces it does not host; a record which expired
+  // meanwhile is created without a TTL, and gets one from the heartbeat which follows.
+  async setMemberNamespaces (memberId, keyIds) {
+    await this.#redis.hset(this.#memberKey(memberId), 'namespaces', JSON.stringify(keyIds))
+  }
+
+  // Removes a member from the placement of an object, so that the next resolution places it again: used by a member
+  // which does not host the namespace of an object placed on it. Only that member is removed, atomically: a release
+  // delayed past a new placement leaves the new member in place.
+  async releaseDestination (objectKey, memberId) {
+    await this.#redis.srem(`${this.#prefix}:destination:${objectKey}`, memberId)
+  }
+
   // Returns { memberId, address, reassigned, previous } or null when every member owning the object is dead and
-  // reassignment is not allowed, or when there are no live members. Concurrent resolutions agree on a single owner.
+  // reassignment is not allowed, or when there are no live members, or when no live member hosts the namespace of a
+  // new object. Concurrent resolutions agree on a single owner.
   async resolve (objectKey, reassign) {
+    await this.#loadNamespaces()
     const owner = await this.#coordinator.resolveDestination(objectKey, { claimOnMiss: true, reassignOrphans: reassign })
 
     if (!owner) {
@@ -317,6 +400,52 @@ export class ValkeyRegistry {
     } catch {
       this.#redis.disconnect()
     }
+  }
+
+  // The strategy picks synchronously, so the namespaces of the members are read before resolving, at most once per
+  // second. Concurrent resolutions share the read.
+  #loadNamespaces () {
+    if (this.#namespacesLoading) {
+      return this.#namespacesLoading
+    }
+
+    if (Date.now() - this.#namespacesAt < namespacesInterval) {
+      return Promise.resolve()
+    }
+
+    this.#namespacesAt = Date.now()
+    this.#namespacesLoading = this.#readNamespaces().finally(() => {
+      this.#namespacesLoading = null
+    })
+
+    return this.#namespacesLoading
+  }
+
+  async #readNamespaces () {
+    const memberIds = await this.#redis.smembers(`${this.#prefix}:members`)
+    const pipeline = this.#redis.pipeline()
+
+    for (const memberId of memberIds) {
+      pipeline.hget(this.#memberKey(memberId), 'namespaces')
+    }
+
+    const results = await pipeline.exec()
+    this.#namespaces.clear()
+
+    for (let i = 0; i < memberIds.length; i++) {
+      const [err, value] = results[i]
+
+      if (err) {
+        throw err
+      }
+
+      this.#namespaces.set(memberIds[i], value === null ? null : new Set(JSON.parse(value)))
+    }
+  }
+
+  // The record of a member, as @platformatic/coordinator keys it
+  #memberKey (memberId) {
+    return `${this.#prefix}:member:${memberId}`
   }
 
   #leaseKey (objectKey) {

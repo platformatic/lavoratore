@@ -1,11 +1,11 @@
 import { Replica } from '@platformatic/sqlite-js-stream'
 import { existsSync } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import { noopMetrics } from './metrics.js'
-import { createTarget } from './targets.js'
+import { createTarget, kGenerationSuperseded } from './targets.js'
 
-export { defaultTablePrefix, parseReplicaUrl } from './targets.js'
-export const kGenerationSuperseded = 'ERR_GENERATION_SUPERSEDED'
+export { defaultTablePrefix, kGenerationSuperseded, parseReplicaUrl } from './targets.js'
 export const kNamespaceDeleted = 'PLT_LAVORATORE_NAMESPACE_DELETED'
 
 function namespaceDeleted (prefix) {
@@ -23,6 +23,22 @@ function inactive (path) {
   const error = new Error(`The database "${path}" is not being replicated.`)
   error.code = 'PLT_LAVORATORE_REPLICATION_INACTIVE'
   return error
+}
+
+// The generation the local copy of a database was last activated under, kept next to it. A copy whose position matches
+// the replica can still differ from it: an owner whose upload of a transaction failed, then another owner which
+// restored the replica and uploaded a different transaction with the same number. The copy is current only when no
+// other generation registered on the replica since the one recorded here.
+function generationPath (path) {
+  return `${path}-generation`
+}
+
+async function readGeneration (path) {
+  try {
+    return BigInt((await readFile(generationPath(path), 'utf8')).trim())
+  } catch {
+    return null
+  }
 }
 
 // Replicates the databases of Durable Objects with sqlite-js-stream. Each database has its own replica, under its own
@@ -64,8 +80,9 @@ export class Replicator {
     this.#createTarget = create
   }
 
-  // Prepares a database for its new owner, restoring it from the replica unless the local copy is current. Returns
-  // whether the database was restored, and the TXID of the replica.
+  // Prepares a database for its new owner, restoring it from the replica unless the local copy is current: at the
+  // position of the replica, and activated under the last generation registered on it. Returns whether the database
+  // was restored, and the TXID of the replica.
   activate ({ path, url, prefix, token }) {
     return this.#run(path, async previous => {
       if (previous) {
@@ -76,9 +93,19 @@ export class Replicator {
       const target = await this.#getTarget(url)
       const client = target.createClient(prefix)
 
+      // Generations grow with every owner. The one of this activation is claimed above the registered one, atomically
+      // with reading it, so that an owner registering in between is seen as another generation, whose uploads cannot
+      // be mistaken for those of the local copy, and so that two owners given the same token, after the registry lost
+      // its counters, cannot both register it: the second one is refused, like a lower token, and the host raises its
+      // token past the generation. Only the owner which claimed the generation registers it again, when its object
+      // wakes from hibernation.
+      const activated = await readGeneration(path)
+      const generation = BigInt(token)
+      const registered = activated === generation ? await target.readGeneration(prefix) : await target.claimGeneration(prefix, generation)
+
       // Registering first means that no former owner can upload anything the restore below would miss. With S3, it
       // also records the fence which hides the later uploads of former owners, before resolving.
-      await client.registerGeneration(BigInt(token))
+      await client.registerGeneration(generation)
 
       // A member which has not learned about the deletion of the namespace yet cannot bring its objects back. The
       // check follows the registration: a deletion writes its marker before fencing the replicas, so either this
@@ -98,12 +125,15 @@ export class Replicator {
           replica.close()
           await rm(`${path}-litestream`, { recursive: true, force: true })
         }
-      } else if (!existsSync(path) || (await replica.localPos()) !== remote) {
+      } else if (!existsSync(path) || (await replica.localPos()) !== remote || registered === null || activated !== registered) {
         replica.close()
         await replica.restore({ outputPath: path })
         restored = true
       }
 
+      // The folder of a new database does not exist yet
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(generationPath(path), String(token))
       const snapshot = await replica.maxLTXFileInfo(9)
 
       this.#databases.set(path, {

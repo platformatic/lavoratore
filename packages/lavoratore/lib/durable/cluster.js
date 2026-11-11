@@ -5,7 +5,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { WebSocket, WebSocketServer } from 'ws'
-import { kMisrouted, notOwner, unavailable } from './errors.js'
+import { kMisrouted, kUnavailable, notOwner, unavailable } from './errors.js'
 import { relayResult } from './websocket.js'
 
 const kMemberHeader = 'x-lavoratore-member'
@@ -78,6 +78,7 @@ export class ClusterNode {
   #metrics
   #key
   #getLoad
+  #getNamespaces
   #join
   #cache
   #server
@@ -90,7 +91,7 @@ export class ClusterNode {
   #idleWaiters
   #closing
 
-  constructor ({ application, placement, registry, router, logger, metrics, key, getLoad, join }) {
+  constructor ({ application, placement, registry, router, logger, metrics, key, getLoad, getNamespaces = null, join }) {
     this.#application = application
     this.#placement = placement
     this.#registry = registry
@@ -99,6 +100,7 @@ export class ClusterNode {
     this.#metrics = metrics
     this.#key = key
     this.#getLoad = getLoad
+    this.#getNamespaces = getNamespaces
     this.#join = join
     this.#cache = new TTLCache({ ttl: 5000 })
     this.#sessions = new Map()
@@ -204,6 +206,12 @@ export class ClusterNode {
     this.#cache.delete(objectKey)
   }
 
+  // Removes this member from the placement of an object, so that the next resolution places it again
+  async release (objectKey) {
+    this.#cache.delete(objectKey)
+    await this.#registry.releaseDestination(objectKey, this.memberId)
+  }
+
   invoke (owner, objectKey, className, id, name, method, args) {
     return this.#forward(owner, objectKey, gateway =>
       this.#withNamespace(owner, objectKey, 'invokeNamespace', () => gateway.invokeNamespace(keyIdOf(objectKey), className, id, name, method, ...args))
@@ -294,8 +302,18 @@ export class ClusterNode {
     this.#sessions.clear()
   }
 
+  // Refreshes the record of the member now, i.e. when the namespaces it hosts change
+  refresh () {
+    return this.#member ? this.#heartbeat() : Promise.resolve()
+  }
+
   async #heartbeat () {
     try {
+      // The namespaces come first, so that the record is never live without them (see ValkeyRegistry)
+      if (this.#getNamespaces) {
+        await this.#registry.setMemberNamespaces(this.memberId, this.#getNamespaces())
+      }
+
       await this.#member.heartbeat()
     } catch (err) {
       this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot refresh the member record.')
@@ -318,7 +336,7 @@ export class ClusterNode {
     try {
       return relayResult(await fn(gateway))
     } catch (err) {
-      if (err?.code === kMisrouted || err?.notStarted === true) {
+      if (err?.code === kMisrouted || err?.code === kUnavailable || err?.notStarted === true) {
         this.invalidate(objectKey)
       }
 
