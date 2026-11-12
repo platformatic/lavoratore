@@ -1,4 +1,4 @@
-import { deepStrictEqual, ok, strictEqual } from 'node:assert'
+import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -127,10 +127,32 @@ test('Durable Objects input gates prevent interleaving of storage operations', a
   )
 })
 
+test('ctx.id.name is the first name an object is addressed with, on every activation', async t => {
+  const { url } = await createDurableRuntime(t)
+
+  // Addressed by ID first: no name yet
+  const anonymous = await getJSON(url, '/objects/counter/adopted/increment-by-id')
+  strictEqual(anonymous.name, undefined)
+
+  // A call by name reaching the active instance gives it the name
+  strictEqual((await getJSON(url, '/objects/counter/adopted/increment')).name, 'adopted')
+  const again = await getJSON(url, '/objects/counter/adopted/increment-by-id')
+  strictEqual(again.name, 'adopted')
+  strictEqual(again.activation, anonymous.activation)
+
+  // After the idle eviction, an activation by ID reads the name from the storage
+  await sleep(800)
+  const activated = await getJSON(url, '/objects/counter/adopted/increment-by-id')
+  strictEqual(activated.name, 'adopted')
+  notStrictEqual(activated.activation, anonymous.activation)
+})
+
 test('Durable Objects alarms are delivered and retried', async t => {
   const { url } = await createDurableRuntime(t)
 
-  deepStrictEqual(await getJSON(url, '/objects/alarm/once/schedule'), { scheduled: true })
+  // The alarm of "once" fires after the idle eviction (500 ms): the activation it runs in, with no name from a caller,
+  // exposes the name the object was first addressed with, as in workerd
+  deepStrictEqual(await getJSON(url, '/objects/alarm/once/schedule?delay=1000'), { scheduled: true })
   deepStrictEqual(await getJSON(url, '/objects/alarm/retried/schedule?failures=1'), { scheduled: true })
 
   const once = await waitFor(async () => {
@@ -139,7 +161,7 @@ test('Durable Objects alarms are delivered and retried', async t => {
   })
 
   ok(once, 'The alarm did not run')
-  deepStrictEqual({ ...once.runs[0], thread: undefined }, { retryCount: 0, isRetry: false, thread: undefined })
+  deepStrictEqual({ ...once.runs[0], thread: undefined }, { retryCount: 0, isRetry: false, thread: undefined, name: 'once' })
 
   // The first execution fails, the retry happens after 2 seconds
   const retried = await waitFor(async () => {

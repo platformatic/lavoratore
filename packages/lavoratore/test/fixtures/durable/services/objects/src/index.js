@@ -115,7 +115,7 @@ export class Alarmed extends DurableObject {
 
   alarm (info) {
     const runs = this.ctx.storage.kv.get('runs')
-    runs.push({ ...info, thread: threadId })
+    runs.push({ ...info, thread: threadId, name: this.ctx.id.name })
     this.ctx.storage.kv.put('runs', runs)
 
     if (runs.length <= this.ctx.storage.kv.get('failures')) {
@@ -140,6 +140,9 @@ export default {
         switch (action) {
           case 'increment':
             return Response.json(await stub.increment())
+          // The same object, addressed by its ID rather than by its name
+          case 'increment-by-id':
+            return Response.json(await env.COUNTER.get(env.COUNTER.idFromString(env.COUNTER.idFromName(name).toString())).increment())
           case 'read':
             return Response.json(await stub.read())
           case 'fetch':

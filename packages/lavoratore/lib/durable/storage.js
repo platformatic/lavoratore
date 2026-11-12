@@ -86,6 +86,7 @@ export class ObjectStorage {
   #explicitDepth
   #savepoints
   #alarmDirty
+  #pendingName
   #failure
   #sql
   #kv
@@ -259,6 +260,24 @@ export class ObjectStorage {
       this.#guard(() => this.#prepare("DELETE FROM _plt_meta WHERE key = 'alarm'").run())
       this.#alarmDirty = true
     })
+  }
+
+  // The name the object was first addressed with, kept with its storage as workerd does, so that the activations
+  // which do not carry it, by an alarm or by an ID, expose ctx.id.name too. Used by the host before the object runs.
+  readName () {
+    this.#checkFailure()
+    const row = this.#guard(() => this.#prepare("SELECT value FROM _plt_meta WHERE key = 'name'").get())
+    return row ? row.value : null
+  }
+
+  // The name is written with the first transaction of the object rather than in one of its own, so that objects which
+  // never write, and the replicas of the others, see no extra transaction
+  rememberName (name) {
+    if (this.#pendingName !== undefined || this.readName() !== null) {
+      return
+    }
+
+    this.#pendingName = name
   }
 
   transactionSync (fn) {
@@ -514,6 +533,12 @@ export class ObjectStorage {
 
     this.#open = true
     this.#hooks.lock()
+
+    if (this.#pendingName !== undefined) {
+      const name = this.#pendingName
+      this.#pendingName = undefined
+      this.#guard(() => this.#prepare("INSERT INTO _plt_meta (key, value) VALUES ('name', ?) ON CONFLICT (key) DO NOTHING").run(name))
+    }
 
     queueMicrotask(() => {
       if (this.#explicitDepth === 0) {

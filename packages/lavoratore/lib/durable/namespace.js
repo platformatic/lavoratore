@@ -3,6 +3,9 @@ import { afterOutputGate } from './gate.js'
 import { idFromName, isValidId, newUniqueId } from './ids.js'
 import { fromRpcResult } from './websocket.js'
 
+// Sets the name of an ID which had none: the first name an active object is addressed with
+export const kSetName = Symbol('plt.lavoratore.durableObjectId.setName')
+
 export class DurableObjectId {
   #id
   #name
@@ -14,6 +17,10 @@ export class DurableObjectId {
 
   get name () {
     return this.#name
+  }
+
+  [kSetName] (name) {
+    this.#name ??= name
   }
 
   toString () {

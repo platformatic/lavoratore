@@ -16,13 +16,21 @@ async function getJSON (url, path) {
 
 async function createStorage (t) {
   const storage = await mkdtemp(join(tmpdir(), 'lavoratore-modules-'))
-  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
   process.env.PLT_TESTS_DO_STORAGE = storage
+  return storage
+}
+
+// After hooks run in order: the folder is removed after the runtime is closed and the databases released, which
+// Windows requires
+async function createModulesRuntime (t) {
+  const storage = await createStorage(t)
+  const result = await createRuntime(t, 'modules')
+  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
+  return result
 }
 
 test('imports .wasm, .txt, .html, .sql and .bin files as Wrangler does, with the rules of the Wrangler configuration file', async t => {
-  await createStorage(t)
-  const { url } = await createRuntime(t, 'modules')
+  const { url } = await createModulesRuntime(t)
 
   deepStrictEqual(await getJSON(url, '/wasm'), { module: true, answer: 42 })
   deepStrictEqual(await getJSON(url, '/text'), { text: 'hello from a text module\n', html: '<h1>hello</h1>\n', query: 'SELECT 42 AS answer;\n', notes: '# notes\n' })
@@ -31,15 +39,15 @@ test('imports .wasm, .txt, .html, .sql and .bin files as Wrangler does, with the
 })
 
 test('exposes the loopback bindings as the exports of cloudflare:workers', async t => {
-  await createStorage(t)
-  const { url } = await createRuntime(t, 'modules')
+  const { url } = await createModulesRuntime(t)
 
   deepStrictEqual(await getJSON(url, '/exports'), { keys: ['Greeter', 'Stamp'], greeting: 'Hello Alice' })
 })
 
 // The durable-objects:apply command imports the Worker outside of the Watt thread, with the same module rules
 test('the durable-objects:apply command loads the modules of the Worker', async t => {
-  await createStorage(t)
+  const storage = await createStorage(t)
+  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
   await linkPackage()
 
   const cwd = process.cwd()

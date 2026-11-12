@@ -1,6 +1,6 @@
 # Running the Cloudflare Agents SDK on lavoratore
 
-Status: 2026-11-12. Gaps 1 to 3 below are closed on the `feat/codex-harness` branch; gap 4 is a documented
+Status: 2026-11-12. Gaps 1 to 3 and 5 below are closed on the `feat/codex-harness` branch; gap 4 is a documented
 difference from workerd.
 
 ## The question
@@ -117,6 +117,22 @@ after it run against a reset instance. So lavoratore keeps the semantics of work
 Worker contains the exception at the callback boundary: a timer or any other callback which aborts outside of a
 handler wraps the call in a `try`/`catch`, since the reset has happened by the time it throws. Documented in
 `docs/durable-objects.md` as a difference from workerd.
+
+### Gap 5: `ctx.id.name` on alarm activations
+
+`Lifecycle` resolves the name of the object from `ctx.id.name`, with a read-only fallback for objects created by
+old releases, and refuses to run without it: workerd exposes the name on every activation of an object addressed
+by `idFromName()`, alarms included, since early 2026. lavoratore set the name only on the activations which
+carried it, so the first alarm after an eviction or a restart failed with `could not determine its Durable Object
+name`, was retried by lavoratore's alarm scheduler, and the calls which followed failed the same way until the
+object was evicted again. Found running a turn interrupted by a kill and left to the SDK's alarm.
+
+Fixed: the name is kept in the object's storage (`_plt_meta`), written with the first transaction of the object
+rather than in one of its own, so the replicas see no extra transaction; an activation without a name reads it
+before the object is constructed, and a call by name reaching an instance activated without one gives it the name
+in place, so `ctx.id.name` is the same on every activation. Tested in `test/durable.test.js` with an alarm which
+fires after the idle eviction and with an object addressed by ID, then by name, then by ID again after an eviction.
+Documented in `docs/durable-objects.md` (IDs).
 
 ## Running the Codex harness on lavoratore
 

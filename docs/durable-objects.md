@@ -370,6 +370,8 @@ Scanned 1200 Durable Objects of the application "objects": 35 with an alarm, 35 
 
 IDs are 64 hexadecimal characters, signed with a key derived from `durableObjects.secret` and the ID of the application hosting the class. `idFromString()` rejects malformed IDs and IDs of other applications.
 
+`ctx.id.name` is the name the object was first addressed with, on every activation: it is kept with the storage of the object, so an activation by an alarm, by `idFromString()` or by a call forwarded without it sees it too, as in workerd. Objects created with `newUniqueId()` have no name. The name of an object created by an earlier version is kept at its next activation by name.
+
 Unlike on Cloudflare, IDs are scoped to the application hosting the classes rather than to each class. As a consequence `idFromName()` returns the same ID for the same name in two namespaces of the same application (they still address two different objects), and `idFromString()` accepts the IDs of the other namespaces of the same application. This keeps IDs unchanged when classes are renamed, and lets other applications derive IDs without knowing the migrations of the host.
 
 ## Using classes of other applications
