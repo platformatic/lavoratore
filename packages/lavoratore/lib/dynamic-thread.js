@@ -6,7 +6,7 @@ import { workerData } from 'node:worker_threads'
 import { createExports, instantiateEntrypoint, kServiceBindingMarker } from './entrypoints.js'
 import { registerWorkersModule } from './hooks.js'
 import { PortAdapter } from './port.js'
-import { env } from './shims/workers.js'
+import { env, exports as workersExports } from './shims/workers.js'
 
 const kValues = Symbol.for('plt.lavoratore.dynamicModuleValues')
 globalThis[kValues] = new Map()
@@ -161,7 +161,7 @@ class Host extends RpcTarget {
       }
 
       this.#module = await import(new URL(mainModule, base).href)
-      this.#exports = createExports(this.#module, env)
+      this.#exports = createExports(this.#module, env, workersExports)
       this.#ready.resolve()
     } catch (err) {
       this.#ready.reject(err)

@@ -414,6 +414,24 @@ export const lavoratore = {
       type: 'array',
       items: { type: 'string' }
     },
+    rules: {
+      description:
+        'Module rules, in the Wrangler format: the globs of the files imported by the Worker as compiled WebAssembly modules ("CompiledWasm"), strings ("Text") or ArrayBuffers ("Data"). Overrides the "rules" property of the Wrangler configuration file.',
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          type: {
+            type: 'string',
+            enum: ['ESModule', 'CommonJS', 'CompiledWasm', 'Text', 'Data', 'PythonModule', 'PythonRequirement']
+          },
+          globs: { type: 'array', items: { type: 'string' }, minItems: 1 },
+          fallthrough: { type: 'boolean' }
+        },
+        required: ['type', 'globs'],
+        additionalProperties: false
+      }
+    },
     kvNamespaces,
     kv,
     durableObjects,

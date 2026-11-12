@@ -793,8 +793,13 @@ export class DurableObjectHost {
       throw notOwner(key)
     }
 
-    if (instance || !this.#cluster) {
-      return instance ?? this.#activate(record, id, name, key)
+    if (instance) {
+      instance.adoptName(name)
+      return instance
+    }
+
+    if (!this.#cluster) {
+      return this.#activate(record, id, name, key)
     }
 
     // Active instances hold the lease, so the placement is only checked before activating
@@ -809,7 +814,14 @@ export class DurableObjectHost {
     }
 
     // Another call might have activated the object in the meantime
-    return this.#instances.get(key) ?? this.#activate(record, id, name, key)
+    const active = this.#instances.get(key)
+
+    if (active) {
+      active.adoptName(name)
+      return active
+    }
+
+    return this.#activate(record, id, name, key)
   }
 
   // A namespace this deployment does not host cannot run here, but its objects run on the members which host it: the

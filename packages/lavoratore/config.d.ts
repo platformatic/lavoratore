@@ -1159,6 +1159,17 @@ export interface PlatformaticLavoratoreConfig {
      */
     crons?: string[];
     /**
+     * Module rules, in the Wrangler format: the globs of the files imported by the Worker as compiled WebAssembly modules ("CompiledWasm"), strings ("Text") or ArrayBuffers ("Data"). Overrides the "rules" property of the Wrangler configuration file.
+     */
+    rules?: {
+      type: "ESModule" | "CommonJS" | "CompiledWasm" | "Text" | "Data" | "PythonModule" | "PythonRequirement";
+      /**
+       * @minItems 1
+       */
+      globs: [string, ...string[]];
+      fallthrough?: boolean;
+    }[];
+    /**
      * KV namespace bindings, mapping the binding name to the ID of the namespace, or to an object with the ID. Merged with the "kv_namespaces" property of the Wrangler configuration file. Bindings with the same ID use the same data, in every application using the same store.
      */
     kvNamespaces?: {

@@ -56,11 +56,32 @@ The Worker entrypoint is, in order of precedence:
 3. `main` in `package.json`.
 4. The first existing file among `src/index`, `src/worker`, `index` and `worker`, with the `.js`, `.mjs`, `.ts` or `.mts` extension.
 
+## Modules
+
+The Worker and its imports are loaded by Node.js, not bundled. Besides JavaScript and TypeScript modules, the files Wrangler's [default module rules](https://developers.cloudflare.com/workers/wrangler/bundling/#including-non-javascript-modules) cover can be imported as on Cloudflare:
+
+```js
+import kernel from './kernel.wasm' // a compiled WebAssembly.Module, to instantiate with WebAssembly.instantiate(kernel, imports)
+import template from './page.html' // a string, as for .txt and .sql files
+import blob from './blob.bin' // an ArrayBuffer
+```
+
+The `rules` of the Wrangler configuration file, or `lavoratore.rules` in the application configuration file, add or change the globs, with the `CompiledWasm`, `Text` and `Data` types. As in Wrangler, the rules are matched in order, followed by the default ones; a rule without `fallthrough: true` completes its type, so the default rule of that type, and any later rule of that type, is ignored:
+
+```jsonc
+{
+  "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }]
+}
+```
+
+Globs are relative to the application root. The default rules are those of Wrangler: `Text` for `.txt`, `.html` and `.sql`, `Data` for `.bin`, `CompiledWasm` for `.wasm`. The `ESModule` and `CommonJS` rules are not applied, since Node.js loads JavaScript modules by their extension and `package.json`; Python modules are not supported.
+
 ## Wrangler configuration
 
 A [Wrangler configuration file](https://developers.cloudflare.com/workers/wrangler/configuration/) (`wrangler.json`, `wrangler.jsonc` or `wrangler.toml`) is optional. Everything it provides can also be set in the application configuration file, whose values take precedence. When present, the following properties are supported:
 
 - `main`
+- `rules`, see [Modules](#modules)
 - `vars`
 - `triggers.crons`
 - `services`
@@ -157,7 +178,7 @@ Since bindings are Cap'n Web stubs, methods named like the stub built-in methods
 
 ## Loopback bindings
 
-As in Workers, `ctx.exports` contains a factory for each class entrypoint exported by the Worker. `ctx.exports.Greeter({ props: { name: 'Alice' } })` creates an instance of `Greeter` whose `this.ctx.props` is `{ name: 'Alice' }`. Loopback bindings can be passed to [dynamic Workers](#dynamic-workers) to give them custom APIs.
+As in Workers, `ctx.exports` contains a factory for each class entrypoint exported by the Worker. `ctx.exports.Greeter({ props: { name: 'Alice' } })` creates an instance of `Greeter` whose `this.ctx.props` is `{ name: 'Alice' }`. The same object is the `exports` export of `cloudflare:workers`, for code which has no `ctx` at hand. Loopback bindings can be passed to [dynamic Workers](#dynamic-workers) to give them custom APIs.
 
 ## Dynamic Workers
 
@@ -248,7 +269,7 @@ export default {
 }
 ```
 
-- `WebSocketPair` is a global of the Worker thread. The global `WebSocket` is still the client of Node.js.
+- `WebSocketPair` is a global of the Worker thread. The global `WebSocket` is still the client of Node.js, with the `serializeAttachment()` and `deserializeAttachment()` methods of Cloudflare added: `WebSocket.prototype.serializeAttachment.call(ws, value)` works on the ends of a pair too, as in workerd, where every WebSocket is of the same class.
 - The ends of a pair support `accept()`, `send()` with strings, `ArrayBuffer`s and views, `close(code, reason)`, `addEventListener()` and the `on*` properties for `message`, `close` and `error`, `readyState`, `url`, `protocol` and `extensions`. Events received before `accept()` are delivered when it is called. Binary messages are received as `ArrayBuffer`s.
 - Close codes are validated as in workerd: `close()` accepts 1000 to 4999, except 1004, 1005, 1006 and 1015. Close frames are answered automatically, so both ends receive a `close` event.
 - The `Response` constructor of the Worker thread accepts `{ status: 101, webSocket }`, and only together. `response.webSocket` is `null` for other responses. Responses with a WebSocket are still instances of the `Response` class of Node.js.

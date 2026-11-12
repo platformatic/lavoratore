@@ -4,6 +4,7 @@ import { aborted, kOwnershipLost, overloaded } from './errors.js'
 import { instanceStorage, outputGate } from './gate.js'
 import { noopMetrics } from './metrics.js'
 import { kClose, kOnClosed, setWebSocketHooks } from '../shims/websocket.js'
+import { DurableObjectId, kSetName } from './namespace.js'
 import { ObjectStorage } from './storage.js'
 
 export { instanceStorage }
@@ -247,6 +248,17 @@ export class Instance {
     return this.#id
   }
 
+  // A call by name reaching an instance activated without one, by an alarm or by an ID, gives it the name: ctx.id is
+  // the same object the instance was constructed with, so the object sees it too
+  adoptName (name) {
+    if (name === undefined || this.#id.name !== undefined) {
+      return
+    }
+
+    this.#id[kSetName](name)
+    this.#storage?.rememberName(name)
+  }
+
   get record () {
     return this.#record
   }
@@ -305,6 +317,18 @@ export class Instance {
         hasAlarmHandler: () => typeof this.#object?.alarm === 'function'
       }
     })
+
+    // As in workerd, the name an object was first addressed with stays with it: an activation without it, by an alarm
+    // or by an ID, reads it from the storage, so that ctx.id.name is the same on every activation
+    if (this.#id.name === undefined) {
+      const name = this.#storage.readName()
+
+      if (name !== null) {
+        this.#id = new DurableObjectId(this.#id.toString(), name)
+      }
+    } else {
+      this.#storage.rememberName(this.#id.name)
+    }
 
     const ctx = new DurableObjectState(this, this.#id, createStorageApi(this.#storage, this), this.#exports)
 

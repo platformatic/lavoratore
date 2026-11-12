@@ -37,10 +37,9 @@ class ObjectEntrypoint extends RpcTarget {
   }
 }
 
-// Builds ctx.exports: each class entrypoint exported by the module becomes a loopback binding factory
-export function createExports (module, env) {
-  const exports = {}
-
+// Builds ctx.exports: each class entrypoint exported by the module becomes a loopback binding factory. The factories
+// are added to the object given, i.e. the exports of the "cloudflare:workers" module of the thread.
+export function createExports (module, env, exports = {}) {
   for (const [name, value] of Object.entries(module)) {
     if (isEntrypointClass(value)) {
       const Entrypoint = value

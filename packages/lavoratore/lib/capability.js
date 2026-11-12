@@ -151,6 +151,8 @@ export class LavoratoreCapability extends BaseCapability {
     }
 
     const runner = new WorkerRunner({
+      root: this.root,
+      rules: options.rules ?? wrangler.rules,
       entrypoint,
       wrangler,
       vars,

@@ -7,7 +7,7 @@ import { idFromName } from './durable/ids.js'
 import { DurableObjectNamespace } from './durable/namespace.js'
 import { DurableObjectRouter } from './durable/router.js'
 import { createExports, instantiateEntrypoint, isEntrypointClass } from './entrypoints.js'
-import { registerWorkersModule } from './hooks.js'
+import { registerModuleRules, registerWorkersModule } from './hooks.js'
 import { acquireBackend } from './kv/backend.js'
 import { KVNamespace } from './kv/namespace.js'
 import { WorkerLoader } from './loader.js'
@@ -17,7 +17,7 @@ import { WorkerQueue } from './queues/producer.js'
 import { createR2Bindings } from './r2/config.js'
 import { RpcManager } from './rpc.js'
 import { installWebSocketGlobals, setWebSocketHooks } from './shims/websocket.js'
-import { createExecutionContext, drainWaitUntil, env } from './shims/workers.js'
+import { createExecutionContext, drainWaitUntil, env, exports as workersExports } from './shims/workers.js'
 import { wrapFetchForWebSockets } from './websocket.js'
 
 // Bindings which are not supported
@@ -38,6 +38,8 @@ function hostsDurableObjects ({ classes, declaration, replication, placement, st
 }
 
 export class WorkerRunner {
+  #root
+  #rules
   #entrypoint
   #wrangler
   #vars
@@ -60,7 +62,9 @@ export class WorkerRunner {
   #r2Buckets
   #r2
 
-  constructor ({ entrypoint, wrangler, vars, services, loaders, r2Buckets, dynamicWorkerIdleTimeout, durableObjects, kvNamespaces = {}, kv = null, queues, prometheus, logger }) {
+  constructor ({ root, rules, entrypoint, wrangler, vars, services, loaders, r2Buckets, dynamicWorkerIdleTimeout, durableObjects, kvNamespaces = {}, kv = null, queues, prometheus, logger }) {
+    this.#root = root
+    this.#rules = rules
     this.#entrypoint = entrypoint
     this.#wrangler = wrangler
     this.#vars = vars
@@ -146,6 +150,7 @@ export class WorkerRunner {
     }
 
     registerWorkersModule()
+    registerModuleRules({ root: this.#root, rules: this.#rules })
 
     this.#module = await importFile(this.#entrypoint)
     this.#worker = this.#module.default
@@ -154,7 +159,7 @@ export class WorkerRunner {
       throw new Error(`The Worker "${this.#entrypoint}" must have a default export.`)
     }
 
-    this.#exports = createExports(this.#module, env)
+    this.#exports = createExports(this.#module, env, workersExports)
 
     if (durableObjects && hostsDurableObjects(durableObjects)) {
       const internalClasses = new Map()
