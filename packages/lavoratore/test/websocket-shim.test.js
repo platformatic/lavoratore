@@ -141,3 +141,27 @@ test('Messages of the WebSocket client of Node.js wait for the output gate, in o
   strictEqual(await closed.promise, 4000)
   deepStrictEqual(received, ['a', 'second'])
 })
+
+test('the global WebSocket has serializeAttachment() and deserializeAttachment(), for the clients and the ends of a pair', async t => {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(wss, 'listening')
+  t.after(() => wss.close())
+
+  const ws = new GatedWebSocket(`ws://127.0.0.1:${wss.address().port}`)
+  await once(ws, 'open')
+  t.after(() => ws.close())
+
+  strictEqual(ws.deserializeAttachment(), null)
+  ws.serializeAttachment({ name: 'client' })
+  deepStrictEqual(ws.deserializeAttachment(), { name: 'client' })
+  throws(() => ws.serializeAttachment('x'.repeat(16 * 1024)), RangeError)
+  deepStrictEqual(ws.deserializeAttachment(), { name: 'client' })
+
+  // Code written for workerd, where every WebSocket is of the same class, calls the methods of the global on the ends
+  // of a pair: they must reach the attachment of the end
+  const [, server] = Object.values(new WebSocketPair())
+  strictEqual(GatedWebSocket.prototype.deserializeAttachment.call(server), null)
+  GatedWebSocket.prototype.serializeAttachment.call(server, { room: 'lobby' })
+  deepStrictEqual(server.deserializeAttachment(), { room: 'lobby' })
+  deepStrictEqual(GatedWebSocket.prototype.deserializeAttachment.call(server), { room: 'lobby' })
+})

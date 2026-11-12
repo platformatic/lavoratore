@@ -52,6 +52,17 @@ function reportError (err) {
   }
 }
 
+// The attachment of a WebSocket, serialized with the structured clone algorithm and limited as on Cloudflare
+function serializeAttachmentValue (value) {
+  const serialized = serialize(value)
+
+  if (serialized.length > maxAttachmentBytes) {
+    throw new RangeError(`The serialized attachment is ${serialized.length} bytes, larger than the limit of ${maxAttachmentBytes} bytes.`)
+  }
+
+  return serialized
+}
+
 // As in workerd
 function validateCloseCode (code) {
   if (!Number.isInteger(code) || code < 1000 || code >= 5000 || code === 1004 || code === 1005 || code === 1006 || code === 1015) {
@@ -205,13 +216,7 @@ export class WebSocket extends EventTarget {
 
   // Values survive hibernation, since the WebSocket is kept by the host while the object is not active
   serializeAttachment (value) {
-    const serialized = serialize(value)
-
-    if (serialized.length > maxAttachmentBytes) {
-      throw new RangeError(`The serialized attachment is ${serialized.length} bytes, larger than the limit of ${maxAttachmentBytes} bytes.`)
-    }
-
-    this.#attachment = serialized
+    this.#attachment = serializeAttachmentValue(value)
   }
 
   deserializeAttachment () {
@@ -574,8 +579,30 @@ function copyMessage (data) {
   return data
 }
 
+// The attachments of the clients, which are not hibernated: kept for the life of the socket
+const clientAttachments = new WeakMap()
+
 export class GatedWebSocket extends OriginalWebSocket {
   #outgoing = null
+
+  // In workerd the clients and the ends of a pair are one class, so code can call
+  // WebSocket.prototype.serializeAttachment.call(ws, value) on any socket: these methods accept the ends of a pair too
+  serializeAttachment (value) {
+    if (this instanceof WebSocket) {
+      return this.serializeAttachment(value)
+    }
+
+    clientAttachments.set(this, serializeAttachmentValue(value))
+  }
+
+  deserializeAttachment () {
+    if (this instanceof WebSocket) {
+      return this.deserializeAttachment()
+    }
+
+    const serialized = clientAttachments.get(this)
+    return serialized === undefined ? null : deserialize(serialized)
+  }
 
   send (data) {
     // Sending while connecting throws, as usual

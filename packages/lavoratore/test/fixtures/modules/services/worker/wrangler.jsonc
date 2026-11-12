@@ -1,0 +1,7 @@
+{
+  "name": "worker",
+  "main": "src/index.js",
+  "compatibility_date": "2025-01-01",
+  // Markdown files are text modules too. With fallthrough, the default Text rule for .txt and .html still applies.
+  "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }]
+}

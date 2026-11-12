@@ -9,6 +9,10 @@ const pending = new Set()
 
 export const env = {}
 
+// The loopback bindings of the Worker, one factory per class entrypoint, the same object as ctx.exports. Filled by the
+// runtime once the Worker module is loaded.
+export const exports = {}
+
 export function waitUntil (promise) {
   const tracked = Promise.resolve(promise)
     .catch(() => {})
