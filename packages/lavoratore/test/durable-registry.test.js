@@ -88,6 +88,15 @@ test('replicas are stored in Postgres or S3', () => {
   throws(() => replica('s3:///prefix'), /must contain the bucket/)
   throws(() => replica('file:///tmp/replica'), /must be a Postgres or S3 URL/)
   throws(() => replica('not a url'), /must be a Postgres URL or an s3:\/\/bucket\/prefix URL/)
+
+  // The replication application must be in the Watt instance, when its applications are known
+  const withApplications = (applications, replication) =>
+    resolveDurableObjectsConfig({ application: 'app', applications, root: '/root', wrangler: {}, options: { storage: { path: 'data', replica: 'postgres://host/db', replication } } }).replication
+
+  deepStrictEqual(withApplications(['app', 'lavoratore-replication']).application, 'lavoratore-replication')
+  deepStrictEqual(withApplications(['app', 'replicas'], 'replicas').application, 'replicas')
+  throws(() => withApplications(['app']), /needs the application "lavoratore-replication" running @platformatic\/lavoratore-replication, but the Watt instance has no such application/)
+  throws(() => withApplications(['app', 'lavoratore-replication'], 'replicas'), /needs the application "replicas"/)
 })
 
 test('the configuration merges Wrangler and the application configuration', () => {

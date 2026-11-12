@@ -32,9 +32,15 @@ export function resolveLimits (limits = {}) {
 }
 
 // Replication of the objects databases, see Replication
-function resolveReplication (storage = {}) {
+function resolveReplication (storage = {}, applications) {
   if (!storage.replica) {
     return null
+  }
+
+  const application = storage.replication ?? 'lavoratore-replication'
+
+  if (applications && !applications.includes(application)) {
+    throw new Error(`The Durable Objects replica needs the application "${application}" running @platformatic/lavoratore-replication, but the Watt instance has no such application.`)
   }
 
   let url
@@ -57,7 +63,7 @@ function resolveReplication (storage = {}) {
     throw new Error(`The Durable Objects replica must be a Postgres or S3 URL, got "${url.protocol}//…".`)
   }
 
-  return { url: storage.replica, application: storage.replication ?? 'lavoratore-replication' }
+  return { url: storage.replica, application }
 }
 
 // The host other members reach this one at, when placement.address is not set: the first external IPv4 address,
@@ -309,7 +315,7 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
 
   const secret = options.secret
   const keys = new Map()
-  const replication = resolveReplication(options.storage)
+  const replication = resolveReplication(options.storage, applications)
   const placement = resolvePlacement(options.placement, replication !== null, applications)
 
   return {
