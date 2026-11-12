@@ -1,7 +1,9 @@
 import { deepStrictEqual, ok, strictEqual, throws } from 'node:assert'
+import { closeSync, openSync, statSync, writeSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { ObjectStorage } from '../lib/durable/storage.js'
 import { reservedTableError, transactionStatementError } from '../lib/durable/sql.js'
@@ -267,4 +269,34 @@ test('abort discards pending writes and rejects further operations', async t => 
   const { storage: reopened } = await createStorage(t, { dir, token: 2 })
   strictEqual(reopened.kv.get('value'), 1)
   reopened.close()
+})
+
+test('a fatal read inside transactionSync fails with the error of the read', async t => {
+  const { storage, dir } = await createStorage(t)
+  const path = join(dir, 'object.sqlite')
+
+  storage.kv.put('big', Buffer.alloc(100 * 1024, 7))
+  await tick()
+  storage.close()
+
+  // The pages of the value are corrupted on disk, once they are in the main file: reading it fails with SQLITE_CORRUPT,
+  // which is fatal, like the I/O error of a page which cannot be read in time
+  const db = new DatabaseSync(path)
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  db.close()
+  const { size } = statSync(path)
+  const fd = openSync(path, 'r+')
+  writeSync(fd, Buffer.alloc(size - 8 * 4096), 0, size - 8 * 4096, 8 * 4096)
+  closeSync(fd)
+
+  // The instance aborts the storage when it fails, which rolls back the whole transaction, savepoint included
+  const fatal = []
+  let reopened = null
+  reopened = await createStorage(t, { dir, token: 2, hooks: { onFatal: err => { fatal.push(err); reopened.storage.abort(err) } } })
+
+  throws(() => reopened.storage.transactionSync(() => reopened.storage.kv.get('big')), err => err.errcode === 11)
+  strictEqual(fatal.length, 1)
+  strictEqual(fatal[0].errcode, 11)
+  throws(() => reopened.storage.kv.get('big'), fatal[0])
+  reopened.storage.close()
 })

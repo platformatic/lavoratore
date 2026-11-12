@@ -31,6 +31,14 @@ const sqliteLimits = {
 
 const noop = () => {}
 
+// SQLite result codes after which the database cannot be read anymore: an I/O error (a page of a database restored page
+// by page which could not be read in time, i.e. SQLITE_IOERR_READ), a corrupt file, or a file which is not a database
+const fatalResults = new Set([10, 11, 26])
+
+function isFatal (err) {
+  return typeof err?.errcode === 'number' && fatalResults.has(err.errcode & 0xff)
+}
+
 function validateKey (key) {
   if (typeof key !== 'string') {
     throw new TypeError('Durable Object storage keys must be strings.')
@@ -87,7 +95,12 @@ export class ObjectStorage {
   // and hasAlarmHandler.
   //
   // With replicated storage, the WAL is checkpointed only by checkpoint(), once its content was replicated.
-  constructor ({ path, token, objectKey, sql = true, replicated = false, limits = defaultLimits, hooks = {} }) {
+  //
+  // uri, when set, is the URI to open the database with instead of its path: that of the paged VFS of sqlite-js-stream,
+  // for a database the replication application restores page by page. A query then waits for the pages it reads which
+  // are not restored yet, blocking the thread for a round trip to the replica; one that cannot get them fails, which
+  // resets the instance.
+  constructor ({ path, uri = null, token, objectKey, sql = true, replicated = false, limits = defaultLimits, hooks = {} }) {
     mkdirSync(dirname(path), { recursive: true })
 
     this.#path = path
@@ -112,7 +125,7 @@ export class ObjectStorage {
     this.#alarmDirty = false
     this.#failure = null
 
-    this.#db = new DatabaseSync(path)
+    this.#db = new DatabaseSync(uri ?? path)
 
     try {
       this.#db.exec(
@@ -259,7 +272,11 @@ export class ObjectStorage {
       this.#exec(`RELEASE ${savepoint}`)
       return result
     } catch (err) {
-      this.#rollbackTo(savepoint)
+      // A fatal failure aborted the whole transaction, savepoint included: rolling back to it would replace the error
+      if (!this.#failure) {
+        this.#rollbackTo(savepoint)
+      }
+
       throw err
     } finally {
       this.#savepoints--
@@ -421,6 +438,9 @@ export class ObjectStorage {
 
   // SQLite rolls back the whole transaction on some errors, i.e. when the database is full, so the writes coalesced
   // with the failed one are lost too: the instance is reset, as when a commit fails
+  // Runs a statement. A failure which rolled back the implicit transaction, or which means the database cannot be read
+  // anymore (an I/O error, i.e. a page of a database restored page by page which could not be read, or a corrupt file),
+  // is fatal: the instance is reset, and activated again by its next event.
   #guard (fn) {
     try {
       return fn()
@@ -428,6 +448,8 @@ export class ObjectStorage {
       if (this.#open && !this.#db.isTransaction) {
         this.#open = false
         this.#hooks.unlock()
+        this.#fail(err)
+      } else if (isFatal(err)) {
         this.#fail(err)
       }
 
@@ -463,12 +485,12 @@ export class ObjectStorage {
   }
 
   #readFence () {
-    const row = this.#prepare("SELECT value FROM _plt_meta WHERE key = 'fence'").get()
+    const row = this.#guard(() => this.#prepare("SELECT value FROM _plt_meta WHERE key = 'fence'").get())
     return row ? row.value : null
   }
 
   #readAlarm () {
-    const row = this.#prepare("SELECT value FROM _plt_meta WHERE key = 'alarm'").get()
+    const row = this.#guard(() => this.#prepare("SELECT value FROM _plt_meta WHERE key = 'alarm'").get())
     return row ? row.value : null
   }
 
@@ -591,7 +613,7 @@ export class ObjectStorage {
   #getValue (key) {
     this.#checkFailure()
     validateKey(key)
-    const row = this.#prepare('SELECT value FROM _cf_KV WHERE key = ?').get(key)
+    const row = this.#guard(() => this.#prepare('SELECT value FROM _cf_KV WHERE key = ?').get(key))
     return row ? deserialize(row.value) : undefined
   }
 
@@ -657,9 +679,7 @@ export class ObjectStorage {
       params.push(limit)
     }
 
-    return this.#prepare(sql)
-      .all(...params)
-      .map(({ key, value }) => [key, deserialize(value)])
+    return this.#guard(() => this.#prepare(sql).all(...params)).map(({ key, value }) => [key, deserialize(value)])
   }
 
   #execSql (query, bindings) {

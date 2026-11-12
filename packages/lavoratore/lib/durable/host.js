@@ -860,13 +860,15 @@ export class DurableObjectHost {
 
       let token = await this.#acquireLease(instance)
       const path = this.#databasePath(record, id)
+      // The URI to open the database with, when it is restored page by page
+      let uri = null
 
       if (this.#replication) {
-        token = await this.#activateReplica(instance, path, token)
+        ;({ token, uri } = await this.#activateReplica(instance, path, token))
       }
 
       try {
-        await instance.start(path, token)
+        await instance.start(path, token, uri)
       } catch (err) {
         // The database has a newer token than the registry, which can only happen if the registry lost data, since
         // this thread holds the lease
@@ -877,7 +879,7 @@ export class DurableObjectHost {
         }
 
         this.#logger.warn({ objectKey: key }, 'The fencing token of a Durable Object was behind its database. The registry might have lost data.')
-        await instance.start(path, raised)
+        await instance.start(path, raised, uri)
       }
 
       // Rebuild the alarm index entry if it was lost
@@ -933,18 +935,19 @@ export class DurableObjectHost {
   }
 
   // Registers the lease token with the replica, and restores the database unless the local copy is current. Returns
-  // the token, which is raised past the generation of the replica if the registry lost data.
+  // the token, which is raised past the generation of the replica if the registry lost data, and the URI to open the
+  // database with when it is restored page by page (or null).
   async #activateReplica (instance, path, token) {
     const { objectKey, record } = instance
 
     try {
-      const { restored } = await this.#replication.activate({ objectKey, path, token })
+      const { restored, paged = false, uri = null } = await this.#replication.activate({ objectKey, path, token })
 
       if (restored) {
-        this.#metrics.restored(record.className)
+        this.#metrics.restored(record.className, paged)
       }
 
-      return token
+      return { token, uri }
     } catch (err) {
       const raised = err.generation === undefined ? null : await this.#registry.raiseFence(objectKey, this.#owner, err.generation + 1)
 

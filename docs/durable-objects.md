@@ -219,7 +219,7 @@ where `replication/watt.json` is:
 All the `replication` options are optional.
 
 - The changes of each turn are uploaded before the output gate opens: results, `fetch()` requests, calls to other objects and service bindings, and `ctx.storage.sync()` wait for them, so every acknowledged write is in the replica. Turns committed while an upload is in progress are uploaded together by the next one.
-- When an object is activated, the database is restored from the replica unless the local copy is current.
+- When an object is activated, the database is restored from the replica unless the local copy is current. Large databases are restored page by page: see [restoring large objects](#restoring-large-objects).
 - The lease token of the owner is the generation of the replica. A new owner registers it before restoring the object, and the uploads of a former owner fail afterwards: the former owner is reset, and nothing it did after losing the lease is acknowledged. Postgres rejects them; S3 hides them from restores and the former owner learns it right after uploading.
 - The WAL is checkpointed once it is larger than 4 MiB, after a replication covering all of it. The next uploads continue from the new WAL, so they only hold the changes.
 - `placement.orphanPolicy` defaults to `restore`: the objects of a dead member move to another member, which restores them.
@@ -228,6 +228,16 @@ All the `replication` options are optional.
   - Postgres checks the lease token in the transaction which deletes files, so a former owner never deletes anything.
   - S3 deletions are best effort: a former owner that pauses between its check of the generation and its `DeleteObjects` request, for longer than the lease, can delete files after the new owner took over, and a later restore could miss them. Without retention this cannot happen, but the replica grows with every change: snapshots are still taken, and restores read the latest one and the files after it, so only storage grows. Enable it if the storage costs matter more than that window.
 - When an object is evicted, its last changes are uploaded before its lease is released. If it changed since its last snapshot, a snapshot follows in the background, so idle objects need no further work. The snapshot is rejected if another owner took over meanwhile. During shutdown, the replication application stops after these snapshots are done.
+
+### Restoring large objects
+
+Restoring a database fully before the object starts takes time proportional to its size. Databases whose replica files add up to `replication.pagedRestore.minSize` bytes (64 MiB by default) are restored page by page instead, with the paged VFS of sqlite-js-stream:
+
+- The object starts as soon as the schema of its database is restored. Its database is opened through the VFS, and a query that reads a page not restored yet waits while the replication application reads it, with the next `replication.pagedRestore.readAhead` pages (32 by default), in one request to the replica.
+- The other pages are restored in the background. Writes and their replication go on meanwhile, and the first upload after the restore holds only the changes, as after a full restore. Snapshots and retention wait until every page is restored.
+- A query waiting for a page blocks its thread, so the other objects of the thread wait too, for one request to the replica. A query that cannot get a page within `replication.pagedRestore.timeout` milliseconds (30 seconds) fails, which resets the object.
+- When the object is evicted before every page is restored, the restore stops, and the next activation restores the database again. So does a crash: an incomplete database is never used or uploaded.
+- The paged VFS is a native library, prebuilt for Linux (glibc and musl) and macOS. Where it cannot load, on another platform or with the permission model of Node.js, which forbids SQLite extensions, databases are restored fully, with a warning. Set `replication.pagedRestore.enabled` to `false` to always restore them fully.
 
 ## Execution model
 
@@ -607,10 +617,13 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_lease_acquire_wait_seconds` | histogram |
 | `lavoratore_do_alarm_lag_seconds` | histogram |
 | `lavoratore_do_replication_seconds{namespace}` | histogram |
-| `lavoratore_do_restores_total{namespace}` | counter |
+| `lavoratore_do_restores_total{namespace,mode}` | counter (`full`, `paged`) |
 | `lavoratore_do_event_cpu_seconds{namespace}` | histogram |
 | `lavoratore_do_overloaded_total{namespace,reason}` | counter (`queued_events`, `queue_time`) |
 | `lavoratore_do_replication_queue_seconds` | histogram, reported by the replication application: time a sync waits in its thread before it starts |
+| `lavoratore_do_restore_seconds{mode}` | histogram, reported by the replication application: time until a restored database can be opened (`full`, `paged`) |
+| `lavoratore_do_page_miss_seconds` | histogram, reported by the replication application: time a query of an object restored page by page waited for a page |
+| `lavoratore_do_paged_fill_seconds` | histogram, reported by the replication application: time to restore every page of a database restored page by page |
 
 `lavoratore_do_event_cpu_seconds` is the CPU time of each call, fetch and alarm, measured on its thread from the start of the handler to its first `await`. Work done after an `await` is not counted, since other events can run in the meantime, so the values are a lower bound; long synchronous runs, which block the thread, are measured in full. Lavoratore does not limit the CPU time of events, as Cloudflare does with 30 seconds, because a worker thread cannot be interrupted.
 

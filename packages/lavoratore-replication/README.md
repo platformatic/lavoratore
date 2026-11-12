@@ -14,6 +14,11 @@ It runs as its own Watt application, with no HTTP server, and serves all the Lav
 - **`replication.snapshotTxids`**: Number of transactions after which a database is snapshotted. Default: `1000`.
 - **`replication.snapshotInterval`**: Milliseconds after which a database which changed is snapshotted. Default: `86400000`.
 - **`replication.retention`**: Whether to delete the files which are not needed to restore the latest snapshot. Default: `true` with Postgres replicas, `false` with S3 replicas, whose deletions are not fenced. See [replication](https://github.com/platformatic/lavoratore/blob/main/docs/durable-objects.md#replication).
+- **`replication.pagedRestore`**: How large databases are restored page by page, on demand, with [`@platformatic/sqlite-js-stream-paged-vfs`](https://github.com/platformatic/sqlite-js-stream/tree/main/packages/sqlite-js-stream-paged-vfs). See [restoring large objects](https://github.com/platformatic/lavoratore/blob/main/docs/durable-objects.md#restoring-large-objects).
+  - **`enabled`**: Whether to restore large databases page by page. Default: `true`.
+  - **`minSize`**: Size of the replica files to read, in bytes, from which a database is restored page by page. Default: `67108864` (64 MiB).
+  - **`readAhead`**: Number of pages read with each page a query waits for. Default: `32`.
+  - **`timeout`**: Milliseconds a query waits for a page before failing, which resets the object. Default: `30000`.
 
 ## License
 
