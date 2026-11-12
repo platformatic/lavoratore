@@ -464,7 +464,8 @@ for (const backend of backends) {
   test(`large databases are restored page by page (${name})`, { skip }, async t => {
     const registry = new client.Registry()
     const metrics = createMetrics({ client, registry })
-    const { replicator, open, url, prefix } = await setup(t, backend, { metrics, pagedRestore: { minSize: 1024 * 1024 } })
+    const holding = holdingTarget()
+    const { replicator, open, url, prefix } = await setup(t, backend, { metrics, pagedRestore: { minSize: 1024 * 1024 }, createTarget: holding.createTarget })
 
     const first = open('first')
     await replicator.activate({ path: first.path, url, prefix, token: 1 })
@@ -475,19 +476,22 @@ for (const backend of backends) {
     await replicator.release({ path: first.path })
 
     // The new owner opens the database with the URI of the paged VFS, and queries it while it is restored. The
-    // activation resolves as soon as the schema is restored, and this thread, which restores the other pages, is blocked
-    // from then until the query has started: the query waits for pages not restored yet, whatever the speed of the
-    // replica and of the machine.
+    // activation resolves as soon as the schema is restored, and the restore of the other pages is held until the
+    // query has started and this thread has waited a little more: the query waits for pages not restored yet,
+    // whatever the speed of the replica and of the machine.
     const second = { path: join(first.path, '..', 'second.sqlite') }
     const started = new Int32Array(new SharedArrayBuffer(4))
     const db = sqlWorker(t, databaseUri(second.path), started)
     await db.online
 
+    holding.hold()
     const activation = await replicator.activate({ path: second.path, url, prefix, token: 2 })
     deepStrictEqual(activation, { restored: true, paged: true, uri: databaseUri(second.path), txid: '2' })
     const query = db.all("SELECT count(*) AS n, sum(id = 1 AND v = x'00') AS updated FROM t")
-    strictEqual(Atomics.wait(started, 0, 0, 30000), 'ok')
+    // The worker can start the query before this thread waits for it
+    ok(['ok', 'not-equal'].includes(Atomics.wait(started, 0, 0, 30000)), 'The query did not start')
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200)
+    holding.release()
     deepStrictEqual(await query, [{ n: 2000, updated: 1 }])
     await db.exec('INSERT INTO t (v) VALUES (x\'01\')')
     strictEqual((await replicator.sync({ path: second.path })).txid, '3')
