@@ -277,11 +277,13 @@ export class Instance {
   }
 
   // Opens the storage and runs the constructor. The input gate is closed until the constructor and any
-  // blockConcurrencyWhile callback it started have completed.
-  async start (path, token) {
+  // blockConcurrencyWhile callback it started have completed. uri, when set, is the one to open the database with: that
+  // of the paged VFS, for a database restored page by page.
+  async start (path, token, uri = null) {
     this.token = token
     this.#storage = new ObjectStorage({
       path,
+      uri,
       token,
       objectKey: this.#objectKey,
       sql: this.#record.sql,

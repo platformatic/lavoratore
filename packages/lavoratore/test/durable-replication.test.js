@@ -1,11 +1,14 @@
 import { backends } from '@platformatic/lavoratore-replication/test/backends.js'
-import { deepStrictEqual, ok, strictEqual } from 'node:assert'
+import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { readdir, stat } from 'node:fs/promises'
 import { mkdtemp, rm } from 'node:fs/promises'
+import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { namespaceKeyId } from '../lib/durable/ids.js'
 import { call, createCluster, getJSON, valkeyUrl, waitFor } from './cluster.js'
@@ -17,6 +20,61 @@ const linuxOnly = process.platform !== 'linux' ? 'Linux only' : false
 
 // The size of the WAL after which the host checkpoints it
 const checkpointThreshold = 4 * 1024 * 1024
+
+// The markers of the databases of a storage folder whose pages are still being restored
+async function pagedMarkers (folder) {
+  return (await readdir(folder, { recursive: true })).filter(entry => entry.endsWith(join('-litestream', 'paged')))
+}
+
+// A TCP proxy to a Postgres replica, which limits what the replica sends to `bytesPerSecond`: the small queries of an
+// activation and of a write stay fast, while the pages of a database restored page by page arrive slowly, so that the
+// fill takes seconds, and a read of a few pages can take longer than the time a query waits for them
+async function createSlowProxy (t, url) {
+  const target = new URL(url)
+  const upstreamPort = Number(target.port || 5432)
+  const upstreamHost = target.hostname
+  const sockets = new Set()
+  const proxy = { bytesPerSecond: Infinity, url: null }
+
+  const server = createServer(client => {
+    const upstream = connect(upstreamPort, upstreamHost)
+    let chain = Promise.resolve()
+
+    for (const socket of [client, upstream]) {
+      sockets.add(socket)
+      socket.on('close', () => sockets.delete(socket))
+      socket.on('error', () => {})
+    }
+
+    client.pipe(upstream)
+    upstream.on('data', chunk => {
+      chain = chain.then(() => sleep((chunk.length * 1000) / proxy.bytesPerSecond)).then(() => {
+        if (!client.destroyed) {
+          client.write(chunk)
+        }
+      })
+    })
+    upstream.on('end', () => chain.then(() => client.end()))
+    client.on('close', () => upstream.destroy())
+    upstream.on('close', () => chain.then(() => client.destroy()))
+  })
+
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+
+  t.after(() => {
+    for (const socket of sockets) {
+      socket.destroy()
+    }
+
+    server.close()
+  })
+
+  target.hostname = '127.0.0.1'
+  target.port = String(server.address().port)
+  proxy.url = target.toString()
+  return proxy
+}
 
 async function walFiles (folder) {
   const sizes = []
@@ -199,10 +257,97 @@ for (const backend of backends) {
     deepStrictEqual(await restored.json('/counter/big/digest'), expected)
     await restored.runtime.close()
   })
+
+  // The replication application of this fixture restores every database page by page
+  test(`Durable Objects are restored page by page (${name})`, { skip: backend.skip }, async t => {
+    const url = await backend.isolate(t, backend.url, `paged-${randomUUID()}`)
+    // The Postgres replica answers slowly, so that the pages are still being restored when the object writes
+    const proxy = backend.name === 'postgres' ? await createSlowProxy(t, url) : null
+    process.env.PLT_TESTS_REPLICA_URL = proxy?.url ?? url
+    process.env.PLT_TESTS_PAGE_TIMEOUT = '30000'
+    const { start } = migrationsRuntime(t, 'durable-replicated-paged')
+
+    const first = await start()
+
+    for (let i = 0; i < 40; i++) {
+      strictEqual((await first.json('/counter/large/fill')).count, i + 1)
+    }
+
+    const before = await first.json('/counter/large/digest')
+    await first.runtime.close()
+
+    // A Watt instance with empty storage opens the object as soon as its schema is restored, and the object writes,
+    // replicating the write, while its 4 MiB are still being restored (for seconds, at this rate), then reads them as
+    // it needs them
+    if (proxy) {
+      proxy.bytesPerSecond = 512 * 1024
+    }
+
+    const second = await start()
+    strictEqual((await second.json('/counter/large/fill')).count, 41)
+
+    if (proxy) {
+      strictEqual((await pagedMarkers(second.storage)).length, 1, 'The pages were restored before the write')
+    }
+
+    const expected = await second.json('/counter/large/digest')
+    notStrictEqual(expected.digest, before.digest)
+    strictEqual(expected.count, 41)
+
+    if (proxy) {
+      proxy.bytesPerSecond = Infinity
+    }
+
+    const { metrics } = await second.runtime.getMetrics('text')
+    ok(/lavoratore_do_restores_total\{[^}]*mode="paged"[^}]*\} 1\b/.test(metrics), 'Missing paged restores metric')
+    ok(/lavoratore_do_restore_seconds_count\{[^}]*mode="paged"[^}]*\} 1\b/.test(metrics), 'Missing restore time metric')
+    // Whether the object waited for pages depends on the speed of the replica: the replicator tests check it
+    ok(/# TYPE lavoratore_do_page_miss_seconds histogram/.test(metrics), 'Missing page miss metric')
+    await waitFor(async () => (await pagedMarkers(second.storage)).length === 0)
+    await second.runtime.close()
+
+    // The writes made while the object was restored page by page are in the replica
+    const third = await start()
+    deepStrictEqual(await third.json('/counter/large/digest'), expected)
+    await third.runtime.close()
+  })
+
+  test(`a page which cannot be read in time resets the object, which its next event activates again (${name})`, { skip: backend.name === 'postgres' ? backend.skip : 'Postgres only' }, async t => {
+    const proxy = await createSlowProxy(t, await backend.isolate(t, backend.url, `paged-reset-${randomUUID()}`))
+    process.env.PLT_TESTS_REPLICA_URL = proxy.url
+    process.env.PLT_TESTS_PAGE_TIMEOUT = '1000'
+    const { start } = migrationsRuntime(t, 'durable-replicated-paged')
+
+    const first = await start()
+
+    for (let i = 0; i < 40; i++) {
+      strictEqual((await first.json('/counter/large/fill')).count, i + 1)
+    }
+
+    const expected = await first.json('/counter/large/digest')
+    await first.runtime.close()
+
+    // Reading the pages a query waits for (4, at 16 KiB) takes longer than it waits: the first page the object needs
+    // cannot be read, the event fails, and the object is reset rather than left active on a database it cannot read
+    const second = await start()
+    proxy.bytesPerSecond = 8 * 1024
+    notStrictEqual(await second.status('/counter/large/digest'), 200)
+
+    // Once the replica answers in time, the next event activates the object again, restoring it again
+    proxy.bytesPerSecond = Infinity
+    deepStrictEqual(await second.json('/counter/large/digest'), expected)
+
+    // The reset evicted the object, and the next event activated it again (its pages may have been filled meanwhile,
+    // in which case the local copy is used as is)
+    const { metrics } = await second.runtime.getMetrics('text')
+    ok(/lavoratore_do_evictions_total\{[^}]*reason="error"[^}]*\} 1\b/.test(metrics), 'The object was not reset')
+    ok(/lavoratore_do_activations_total\{[^}]*\} 2\b/.test(metrics), 'The object was not activated again')
+    await second.runtime.close()
+  })
 }
 
 // Each start is a Watt instance with its own storage, as a new pod with an emptyDir volume
-function migrationsRuntime (t) {
+function migrationsRuntime (t, fixture = 'durable-replicated-migrations') {
   async function start (version, storage) {
     if (!storage) {
       storage = await mkdtemp(join(tmpdir(), 'lavoratore-do-'))
@@ -214,7 +359,7 @@ function migrationsRuntime (t) {
 
     // Closed by the test, or after it if it fails
     const subtest = { after: fn => t.after(fn) }
-    const { runtime, url } = await createRuntime(subtest, 'durable-replicated-migrations')
+    const { runtime, url } = await createRuntime(subtest, fixture)
 
     async function increment (path) {
       const { statusCode, body } = await request(url + path)
@@ -228,7 +373,13 @@ function migrationsRuntime (t) {
       return payload
     }
 
-    return { runtime, storage, increment, json }
+    async function status (path) {
+      const { statusCode, body } = await request(url + path)
+      await body.text()
+      return statusCode
+    }
+
+    return { runtime, storage, increment, json, status }
   }
 
   return { start }

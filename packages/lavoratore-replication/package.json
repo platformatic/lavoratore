@@ -36,6 +36,7 @@
     "@platformatic/foundation": "^3.75.0",
     "@platformatic/globals": "^3.75.0",
     "@platformatic/sqlite-js-stream": "^0.6.0",
+    "@platformatic/sqlite-js-stream-paged-vfs": "^0.6.0",
     "@platformatic/sqlite-js-stream-pg": "^0.6.0",
     "@platformatic/sqlite-js-stream-s3": "^0.6.0",
     "postgres": "^4.0.0"
