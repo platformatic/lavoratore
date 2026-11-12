@@ -132,9 +132,14 @@ export class LocalRegistry {
   }
 
   // "time" is the time the object scheduled, "due" the time of the next attempt, which differs from it when retrying.
-  // Setting an alarm resets its retries and any claim.
-  setAlarm ({ objectKey, application, namespace, id }, time) {
-    this.#transaction(() => {
+  // Setting an alarm resets its retries and any claim. Set by the owner of the object: returns false, and changes
+  // nothing, when the lease is not held by the owner with the token, see ValkeyRegistry.
+  setAlarm ({ objectKey, application, namespace, id, owner, token }, time) {
+    return this.#transaction(() => {
+      if (!this.#holdsLease(objectKey, owner, token)) {
+        return false
+      }
+
       this.#run(
         `INSERT INTO alarms (object_key, application, namespace, id, time, due, retry, claimed_until) VALUES (?, ?, ?, ?, ?, ?, 0, NULL)
           ON CONFLICT (object_key) DO UPDATE SET time = excluded.time, due = excluded.due, retry = 0, claimed_until = NULL`,
@@ -145,7 +150,14 @@ export class LocalRegistry {
         time,
         time
       )
+
+      return true
     })
+  }
+
+  #holdsLease (objectKey, owner, token) {
+    const lease = this.#get('SELECT owner, token FROM leases WHERE object_key = ?', objectKey)
+    return lease !== undefined && lease.owner === owner && lease.token === token
   }
 
   // Adds the alarm unless the object already has an entry, which the host keeps current. Returns true when added.
@@ -166,8 +178,16 @@ export class LocalRegistry {
     })
   }
 
-  deleteAlarm (objectKey) {
-    this.#transaction(() => this.#run('DELETE FROM alarms WHERE object_key = ?', objectKey))
+  // With the lease of the owner, as setAlarm(); without, unconditionally
+  deleteAlarm (objectKey, lease = null) {
+    return this.#transaction(() => {
+      if (lease !== null && !this.#holdsLease(objectKey, lease.owner, lease.token)) {
+        return false
+      }
+
+      this.#run('DELETE FROM alarms WHERE object_key = ?', objectKey)
+      return true
+    })
   }
 
   getAlarm (objectKey) {

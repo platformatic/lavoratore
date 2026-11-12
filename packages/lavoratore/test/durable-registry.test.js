@@ -88,6 +88,15 @@ test('replicas are stored in Postgres or S3', () => {
   throws(() => replica('s3:///prefix'), /must contain the bucket/)
   throws(() => replica('file:///tmp/replica'), /must be a Postgres or S3 URL/)
   throws(() => replica('not a url'), /must be a Postgres URL or an s3:\/\/bucket\/prefix URL/)
+
+  // The replication application must be in the Watt instance, when its applications are known
+  const withApplications = (applications, replication) =>
+    resolveDurableObjectsConfig({ application: 'app', applications, root: '/root', wrangler: {}, options: { storage: { path: 'data', replica: 'postgres://host/db', replication } } }).replication
+
+  deepStrictEqual(withApplications(['app', 'lavoratore-replication']).application, 'lavoratore-replication')
+  deepStrictEqual(withApplications(['app', 'replicas'], 'replicas').application, 'replicas')
+  throws(() => withApplications(['app']), /needs the application "lavoratore-replication" running @platformatic\/lavoratore-replication, but the Watt instance has no such application/)
+  throws(() => withApplications(['app', 'lavoratore-replication'], 'replicas'), /needs the application "replicas"/)
 })
 
 test('the configuration merges Wrangler and the application configuration', () => {
@@ -210,11 +219,19 @@ test('leases are exclusive and fenced', async t => {
 test('alarms are claimed once and retried', async t => {
   const registry = await createRegistry(t)
   const now = Date.now()
-  const alarm = { objectKey: 'app/ns/1', application: 'app', namespace: 'Counter', id: '1' }
+  // The alarms are set by the owners of the objects, which hold their leases
+  const lease = objectKey => ({ owner: 'owner', token: registry.acquireLease(objectKey, 'owner', 60000).token })
+  const alarm = { objectKey: 'app/ns/1', application: 'app', namespace: 'Counter', id: '1', ...lease('app/ns/1') }
 
-  registry.setAlarm(alarm, now - 10)
-  registry.setAlarm({ ...alarm, objectKey: 'app/ns/2', id: '2' }, now + 60000)
-  registry.setAlarm({ ...alarm, objectKey: 'other/ns/1', application: 'other' }, now - 10)
+  strictEqual(registry.setAlarm(alarm, now - 10), true)
+  strictEqual(registry.setAlarm({ ...alarm, objectKey: 'app/ns/2', id: '2', ...lease('app/ns/2') }, now + 60000), true)
+  strictEqual(registry.setAlarm({ ...alarm, objectKey: 'other/ns/1', application: 'other', ...lease('other/ns/1') }, now - 10), true)
+
+  // Only the owner holding the lease, with its token, changes the index
+  strictEqual(registry.setAlarm({ ...alarm, owner: 'former' }, now), false)
+  strictEqual(registry.setAlarm({ ...alarm, token: alarm.token + 1 }, now), false)
+  strictEqual(registry.deleteAlarm('app/ns/1', { owner: 'former', token: alarm.token }), false)
+  strictEqual(registry.getAlarm('app/ns/1').time, now - 10)
 
   deepStrictEqual(registry.claimDueAlarms('app', 1000), [
     { objectKey: 'app/ns/1', namespace: 'Counter', id: '1', time: now - 10, retry: 0 }
@@ -234,7 +251,7 @@ test('alarms are claimed once and retried', async t => {
   registry.setAlarm(alarm, now - 1)
   deepStrictEqual(registry.claimDueAlarms('app', 1000)[0].retry, 0)
 
-  registry.deleteAlarm('app/ns/1')
+  strictEqual(registry.deleteAlarm('app/ns/1', { owner: alarm.owner, token: alarm.token }), true)
   strictEqual(registry.getAlarm('app/ns/1'), undefined)
 
   registry.deleteNamespaceAlarms('app', 'Counter')
@@ -273,7 +290,8 @@ test('deleted classes lose their data once', async t => {
   const roomData = join(storagePath, 'app', initial.classes.get('Room').keyId)
   await mkdir(counterData, { recursive: true })
   await mkdir(roomData, { recursive: true })
-  registry.setAlarm({ objectKey: 'app/counter/1', application: 'app', namespace: 'Counter', id: '1' }, Date.now())
+  const { token } = registry.acquireLease('app/counter/1', 'owner', 60000)
+  registry.setAlarm({ objectKey: 'app/counter/1', application: 'app', namespace: 'Counter', id: '1', owner: 'owner', token }, Date.now())
 
   const v2 = config([...v1, { tag: 'v2', deleted_classes: ['Counter'] }])
   strictEqual(applyMigrations(registry, v2, logger), 'v2')

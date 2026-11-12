@@ -7,6 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { catalogKeyId, completeDeletion } from '../lib/durable/catalog.js'
 import { namespaceKeyId } from '../lib/durable/ids.js'
@@ -107,7 +108,8 @@ async function applyCluster (t, cluster, version, deployment) {
     PLT_TESTS_KEY_PREFIX: cluster.keyPrefix,
     PLT_TESTS_MEMBER_ID: 'pipeline',
     PLT_TESTS_DO_PORT: '0',
-    PLT_TESTS_DO_STORAGE: storage
+    PLT_TESTS_DO_STORAGE: storage,
+    PLT_TESTS_WORKERS: '2'
   })
 
   if (deployment) {
@@ -631,6 +633,110 @@ test('calls forwarded between members of different deployments reach the namespa
   // The renamed one keeps its data, through both deployments
   strictEqual((await call(c, '/ROOM/n1/read')).payload.value, 3)
   strictEqual((await call(a, '/ROOM/n1/read')).payload.value, 3)
+})
+
+test('new objects are placed on the members which host their class', { skip: !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : linuxOnly }, async t => {
+  const cluster = await createCluster(t, 'durable-exports-cluster')
+  const names = ['e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8']
+
+  async function call (member, path) {
+    const { statusCode, body } = await request(member.url + path)
+    return { statusCode, payload: await body.json() }
+  }
+
+  async function startMember (version, deployment) {
+    process.env.PLT_TESTS_WRANGLER = `wrangler-${version}.jsonc`
+    process.env.PLT_DEPLOYMENT_ID = deployment
+    return cluster.start()
+  }
+
+  // A member of the first deployment, and one of the next, which its pipeline has not applied yet: it is a member, but
+  // hosts no class until then. The first member places objects while the second one joins, so that it has read the
+  // members before the new one appears: a member it has not read yet is not eligible either.
+  await applyCluster(t, cluster, 'v1', `a-${run}`)
+  const a = await startMember('v1', `a-${run}`)
+  const joining = startMember('v2', `b-${run}`)
+  let placed = 0
+
+  while (await Promise.race([joining.then(() => false), sleep(50).then(() => true)])) {
+    const { statusCode, payload } = await call(a, `/ROOM/joining-${placed++}/increment`)
+    strictEqual(statusCode, 200, JSON.stringify(payload))
+  }
+
+  const b = await joining
+
+  // No new object goes to it
+  for (const name of names) {
+    const { statusCode, payload } = await call(a, `/ROOM/${name}/increment`)
+    strictEqual(statusCode, 200, JSON.stringify(payload))
+  }
+
+  // Once it is applied, a newer deployment creates a class the other members lack: its objects all go to its member
+  await applyCluster(t, cluster, 'v2', `b-${run}`)
+  await applyCluster(t, cluster, 'v7', `c-${run}`)
+  const c = await startMember('v7', `c-${run}`)
+  delete process.env.PLT_DEPLOYMENT_ID
+
+  for (const name of names) {
+    const { statusCode, payload } = await call(c, `/CHAT/${name}/increment`)
+    strictEqual(statusCode, 200, JSON.stringify(payload))
+    strictEqual(payload.value, 1)
+  }
+
+  // The applied member serves the class it hosts now
+  ok(await waitFor(async () => (await call(b, '/ROOM/e1/read')).statusCode === 200), 'The applied member does not serve Room')
+  strictEqual((await call(b, '/ROOM/e1/read')).payload.value, 1)
+})
+
+test('alarms claimed by a member which does not host their namespace reach their object', { skip: !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : linuxOnly }, async t => {
+  const cluster = await createCluster(t, 'durable-exports-cluster')
+
+  async function call (member, path) {
+    const { statusCode, body } = await request(member.url + path)
+    return { statusCode, payload: await body.json() }
+  }
+
+  async function startMember (version, deployment, options) {
+    process.env.PLT_TESTS_WRANGLER = `wrangler-${version}.jsonc`
+    process.env.PLT_DEPLOYMENT_ID = deployment
+    return cluster.start(options)
+  }
+
+  // The first member knows ChatRoom as the namespace the later deployments rename to Room, and never learns about the
+  // ChatRoom created afterwards. The member hosting the new one has a single worker, so that stalling one of its
+  // objects stalls its alarm scheduler too.
+  await applyCluster(t, cluster, 'v1', `a-${run}`)
+  const a = await startMember('v1', `a-${run}`)
+  await applyCluster(t, cluster, 'v2', `b-${run}`)
+  await applyCluster(t, cluster, 'v7', `c-${run}`)
+  const c = await startMember('v7', `c-${run}`, { workers: 1 })
+  delete process.env.PLT_DEPLOYMENT_ID
+
+  // Room objects are placed on both members in turn: the first member connects to the second one, and keeps the
+  // connection for the alarm it forwards while the second one is stalled
+  for (const name of ['s1', 's2', 's3', 's4']) {
+    strictEqual((await call(a, `/ROOM/${name}/increment`)).statusCode, 200)
+  }
+
+  // An object of each namespace, with the same name
+  strictEqual((await call(c, '/ROOM/x/increment')).statusCode, 200)
+  strictEqual((await call(c, '/CHAT/x/increment')).statusCode, 200)
+
+  // The alarm of the new ChatRoom comes due while its member is stalled: only the first member can claim it, and it
+  // must deliver it to the object of the namespace it does not know, not to the Room it knows by that name
+  deepStrictEqual((await call(c, '/CHAT/x/schedule')).payload, { scheduled: true })
+  const stalled = call(c, '/CHAT/stall/stall')
+
+  const status = await waitFor(async () => {
+    const { payload } = await call(c, '/CHAT/x/status')
+    return payload.runs?.length === 1 ? payload : null
+  }, 15000)
+
+  await stalled
+  ok(status, 'The alarm did not run on its object')
+  deepStrictEqual(status.runs, [{ member: c.memberId }])
+  deepStrictEqual((await call(c, '/ROOM/x/status')).payload.runs, [])
+  ok(a.logs.every(({ line }) => !line.includes('Cannot deliver the alarm')), 'The first member could not deliver the alarm')
 })
 
 for (const backend of backends) {

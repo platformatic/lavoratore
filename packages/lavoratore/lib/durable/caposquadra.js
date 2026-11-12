@@ -17,8 +17,9 @@ export function memberOptions (config) {
   return { application: config.application, caposquadra, redis, keyPrefix, memberId, address, ttl, strategy, leaseTtl: config.leaseTtl }
 }
 
-// Registers the member of the application with lavoratore-caposquadra, which refreshes its record from now on.
-// Resolves once the record is written, so the Watt instance can receive objects as soon as the application starts.
-export function joinCaposquadra (config) {
-  return getMessaging().send(config.placement.caposquadra, kJoinMessage, memberOptions(config))
+// Registers the member of the application with lavoratore-caposquadra, which refreshes its record from now on, with the
+// namespaces the application hosts. Resolves once the record is written, so the Watt instance can receive objects as
+// soon as the application starts. Called again when the namespaces change.
+export function joinCaposquadra (config, namespaces) {
+  return getMessaging().send(config.placement.caposquadra, kJoinMessage, { ...memberOptions(config), namespaces })
 }

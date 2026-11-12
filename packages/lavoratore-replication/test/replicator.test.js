@@ -10,7 +10,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { Worker } from 'node:worker_threads'
+import postgres from 'postgres'
 import { createMetrics, parseReplicaUrl, Replicator } from '../index.js'
 import { createTarget } from '../lib/targets.js'
 import { backends } from './backends.js'
@@ -101,6 +103,46 @@ function sqlWorker (t, uri, started) {
 function fillLarge (db, rows = 2000) {
   db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)')
   db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${rows}) INSERT INTO t SELECT i, randomblob(3000) FROM n`)
+}
+
+// A target which holds the reads of the background fill of a paged restore, those larger than the pages a query waits
+// for, while hold() is in effect, so that a restore stays incomplete until release()
+function holdingTarget () {
+  let held = null
+  let resume = null
+
+  return {
+    hold () {
+      held = new Promise(resolve => {
+        resume = resolve
+      })
+    },
+    release () {
+      held = null
+      resume?.()
+    },
+    createTarget (url) {
+      const target = createTarget(url)
+      const createClient = target.createClient.bind(target)
+
+      target.createClient = prefix => {
+        const client = createClient(prefix)
+        const openLtxFile = client.openLtxFile.bind(client)
+
+        client.openLtxFile = async options => {
+          if (held && options.size > 512 * 1024) {
+            await held
+          }
+
+          return openLtxFile(options)
+        }
+
+        return client
+      }
+
+      return target
+    }
+  }
 }
 
 async function samples (registry, name) {
@@ -422,7 +464,8 @@ for (const backend of backends) {
   test(`large databases are restored page by page (${name})`, { skip }, async t => {
     const registry = new client.Registry()
     const metrics = createMetrics({ client, registry })
-    const { replicator, open, url, prefix } = await setup(t, backend, { metrics, pagedRestore: { minSize: 1024 * 1024 } })
+    const holding = holdingTarget()
+    const { replicator, open, url, prefix } = await setup(t, backend, { metrics, pagedRestore: { minSize: 1024 * 1024 }, createTarget: holding.createTarget })
 
     const first = open('first')
     await replicator.activate({ path: first.path, url, prefix, token: 1 })
@@ -433,19 +476,22 @@ for (const backend of backends) {
     await replicator.release({ path: first.path })
 
     // The new owner opens the database with the URI of the paged VFS, and queries it while it is restored. The
-    // activation resolves as soon as the schema is restored, and this thread, which restores the other pages, is blocked
-    // from then until the query has started: the query waits for pages not restored yet, whatever the speed of the
-    // replica and of the machine.
+    // activation resolves as soon as the schema is restored, and the restore of the other pages is held until the
+    // query has started and this thread has waited a little more: the query waits for pages not restored yet,
+    // whatever the speed of the replica and of the machine.
     const second = { path: join(first.path, '..', 'second.sqlite') }
     const started = new Int32Array(new SharedArrayBuffer(4))
     const db = sqlWorker(t, databaseUri(second.path), started)
     await db.online
 
+    holding.hold()
     const activation = await replicator.activate({ path: second.path, url, prefix, token: 2 })
     deepStrictEqual(activation, { restored: true, paged: true, uri: databaseUri(second.path), txid: '2' })
     const query = db.all("SELECT count(*) AS n, sum(id = 1 AND v = x'00') AS updated FROM t")
-    strictEqual(Atomics.wait(started, 0, 0, 30000), 'ok')
+    // The worker can start the query before this thread waits for it
+    ok(['ok', 'not-equal'].includes(Atomics.wait(started, 0, 0, 30000)), 'The query did not start')
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200)
+    holding.release()
     deepStrictEqual(await query, [{ n: 2000, updated: 1 }])
     await db.exec('INSERT INTO t (v) VALUES (x\'01\')')
     strictEqual((await replicator.sync({ path: second.path })).txid, '3')
@@ -476,7 +522,8 @@ for (const backend of backends) {
   })
 
   test(`a database released during a paged restore is restored again by its next activation (${name})`, { skip }, async t => {
-    const { replicator, open, url, prefix } = await setup(t, backend, { pagedRestore: { minSize: 0 } })
+    const holding = holdingTarget()
+    const { replicator, open, url, prefix } = await setup(t, backend, { pagedRestore: { minSize: 0 }, createTarget: holding.createTarget })
 
     const first = open('first')
     await replicator.activate({ path: first.path, url, prefix, token: 1 })
@@ -484,54 +531,25 @@ for (const backend of backends) {
     await replicator.sync({ path: first.path })
     await replicator.release({ path: first.path })
 
+    // The fill is held, so the database is released incomplete: the restore stops, and the next activation restores
+    // it again
+    holding.hold()
     const second = { path: join(first.path, '..', 'second.sqlite') }
     strictEqual((await replicator.activate({ path: second.path, url, prefix, token: 2 })).paged, true)
-
-    // Released at once, most likely before its 18 MiB are restored: the restore stops, and the database stays
-    // incomplete, so the next activation restores it again. If the restore completed first, the local copy is used.
     await replicator.release({ path: second.path })
-    const incomplete = existsSync(join(`${second.path}-litestream`, 'paged'))
+    ok(existsSync(join(`${second.path}-litestream`, 'paged')), 'The restore completed before the release')
 
+    holding.release()
     const activation = await replicator.activate({ path: second.path, url, prefix, token: 3 })
-    deepStrictEqual(
-      { ...activation, uri: typeof activation.uri },
-      incomplete
-        ? { restored: true, paged: true, uri: 'string', txid: '1' }
-        : { restored: false, paged: false, uri: 'object', txid: '1' }
-    )
-    const db = sqlWorker(t, activation.uri ?? second.path)
+    deepStrictEqual({ ...activation, uri: typeof activation.uri }, { restored: true, paged: true, uri: 'string', txid: '1' })
+    const db = sqlWorker(t, activation.uri)
     deepStrictEqual(await db.all('SELECT count(*) AS n FROM t'), [{ n: 6000 }])
     await db.close()
   })
 
   test(`writes made while a database is restored page by page are replicated and kept (${name})`, { skip }, async t => {
-    // The reads of the background fill, larger than those of the pages a query waits for, are held until released
-    let held = null
-    let release = null
-
-    const holding = url => {
-      const target = createTarget(url)
-      const createClient = target.createClient.bind(target)
-
-      target.createClient = prefix => {
-        const client = createClient(prefix)
-        const openLtxFile = client.openLtxFile.bind(client)
-
-        client.openLtxFile = async options => {
-          if (held && options.size > 512 * 1024) {
-            await held
-          }
-
-          return openLtxFile(options)
-        }
-
-        return client
-      }
-
-      return target
-    }
-
-    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend, { pagedRestore: { minSize: 0 }, createTarget: holding })
+    const holding = holdingTarget()
+    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend, { pagedRestore: { minSize: 0 }, createTarget: holding.createTarget })
 
     const first = open('first')
     await replicator.activate({ path: first.path, url, prefix, token: 1 })
@@ -540,9 +558,7 @@ for (const backend of backends) {
     await replicator.release({ path: first.path })
 
     // The new owner writes, replicates and checkpoints while the pages are still missing
-    held = new Promise(resolve => {
-      release = resolve
-    })
+    holding.hold()
     const second = { path: join(first.path, '..', 'second.sqlite') }
     const db = sqlWorker(t, databaseUri(second.path))
     strictEqual((await replicator.activate({ path: second.path, url, prefix, token: 2 })).paged, true)
@@ -553,7 +569,7 @@ for (const backend of backends) {
     ok(existsSync(join(`${second.path}-litestream`, 'paged')), 'The pages were restored before the write')
 
     // The fill resumes and completes, with the write in place
-    release()
+    holding.release()
     await waitFor(() => !existsSync(join(`${second.path}-litestream`, 'paged')))
     deepStrictEqual(await db.all("SELECT count(*) AS n, sum(v = x'01') AS written FROM t"), [{ n: 2001, written: 1 }])
     await db.close()
@@ -616,4 +632,154 @@ for (const backend of backends) {
     deepStrictEqual(await late.deleteNamespace({ url, prefix: deleted, tag: 'v4' }), { deleted: 1 })
     deepStrictEqual(await replica.replicas(base), [`${kept}c`])
   })
+
+  test(`a returning owner restores a copy at the position of the replica but with other contents (${name})`, { skip }, async t => {
+    // The uploads of the first owner fail on demand
+    let failUploads = false
+    const faulty = url => {
+      const target = createTarget(url)
+      const createClient = target.createClient.bind(target)
+
+      target.createClient = prefix => {
+        const client = createClient(prefix)
+        const writeLtxFile = client.writeLtxFile.bind(client)
+
+        client.writeLtxFile = async (...args) => {
+          if (failUploads) {
+            throw new Error('The upload failed.')
+          }
+
+          return writeLtxFile(...args)
+        }
+
+        return client
+      }
+
+      return target
+    }
+
+    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend, { createTarget: faulty })
+
+    const first = open('first')
+    await replicator.activate({ path: first.path, url, prefix, token: 1 })
+    first.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, who TEXT)')
+    first.db.exec("INSERT INTO t VALUES (1, 'first')")
+    strictEqual((await replicator.sync({ path: first.path })).txid, '1')
+
+    // The second transaction is built locally, but never reaches the replica
+    first.db.exec("INSERT INTO t VALUES (2, 'first')")
+    failUploads = true
+    await rejects(replicator.sync({ path: first.path }), /The upload failed/)
+    failUploads = false
+
+    // Another owner restores the replica, and uploads a different second transaction
+    const other = replicatorFor()
+    const second = { path: join(first.path, '..', 'second.sqlite') }
+    deepStrictEqual(await other.activate({ path: second.path, url, prefix, token: 2 }), { restored: true, paged: false, uri: null, txid: '1' })
+    const reopened = open('second')
+    reopened.db.exec("INSERT INTO t VALUES (2, 'second')")
+    strictEqual((await other.sync({ path: second.path })).txid, '2')
+    await other.release({ path: second.path })
+
+    // The first owner comes back: its copy is at the position of the replica, with other contents
+    first.db.close()
+    deepStrictEqual(await replicator.activate({ path: first.path, url, prefix, token: 3 }), { restored: true, paged: false, uri: null, txid: '2' })
+    strictEqual(open('first').db.prepare('SELECT who FROM t WHERE id = 2').get().who, 'second')
+
+    // Once activated under the last generation, the copy is current again
+    await replicator.release({ path: first.path })
+    deepStrictEqual(await replicator.activate({ path: first.path, url, prefix, token: 4 }), { restored: false, paged: false, uri: null, txid: '2' })
+  })
+
+  test(`a token issued again after the registry lost its counters cannot reuse the generation (${name})`, { skip }, async t => {
+    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend)
+
+    const first = open('first')
+    await replicator.activate({ path: first.path, url, prefix, token: 1 })
+    first.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, who TEXT)')
+    first.db.exec("INSERT INTO t VALUES (1, 'first')")
+    strictEqual((await replicator.sync({ path: first.path })).txid, '1')
+
+    // The second transaction is built locally, and the owner stops before uploading it
+    first.db.exec("INSERT INTO t VALUES (2, 'first')")
+
+    // The registry lost its counters: another owner gets the token 1 again. The replica refuses it, as it refuses a
+    // lower one, so that the owner raises its token past the generation
+    const other = replicatorFor()
+    const second = { path: join(first.path, '..', 'second.sqlite') }
+    await rejects(other.activate({ path: second.path, url, prefix, token: 1 }), { code: 'ERR_GENERATION_SUPERSEDED', generation: 1n })
+    deepStrictEqual(await other.activate({ path: second.path, url, prefix, token: 2 }), { restored: true, paged: false, uri: null, txid: '1' })
+    const reopened = open('second')
+    reopened.db.exec("INSERT INTO t VALUES (2, 'second')")
+    strictEqual((await other.sync({ path: second.path })).txid, '2')
+    await other.release({ path: second.path })
+
+    // The first owner comes back with tokens issued after the reset: refused up to the generation, then restored
+    first.db.close()
+    await rejects(replicator.activate({ path: first.path, url, prefix, token: 1 }), { code: 'ERR_GENERATION_SUPERSEDED' })
+    await rejects(replicator.activate({ path: first.path, url, prefix, token: 2 }), { code: 'ERR_GENERATION_SUPERSEDED', generation: 2n })
+    deepStrictEqual(await replicator.activate({ path: first.path, url, prefix, token: 3 }), { restored: true, paged: false, uri: null, txid: '2' })
+    strictEqual(open('first').db.prepare('SELECT who FROM t WHERE id = 2').get().who, 'second')
+  })
+
+  test(`a generation is registered by one owner, above the registered one (${name})`, { skip }, async t => {
+    const { url, prefix } = await setup(t, backend)
+    const targets = [createTarget(url), createTarget(url)]
+    t.after(() => Promise.all(targets.map(target => target.close())))
+    await Promise.all(targets.map(target => target.init()))
+
+    strictEqual(await targets[0].readGeneration(prefix), null)
+    strictEqual(await targets[0].claimGeneration(prefix, 1n), null)
+
+    // Two owners given the same token, after the registry lost its counters: one registers it, the other is refused
+    for (let generation = 2n; generation <= 6n; generation++) {
+      const results = await Promise.allSettled(targets.map(target => target.claimGeneration(prefix, generation)))
+      deepStrictEqual(results.map(result => result.status).sort(), ['fulfilled', 'rejected'])
+      strictEqual(results.find(result => result.status === 'fulfilled').value, generation - 1n)
+      strictEqual(results.find(result => result.status === 'rejected').reason.code, 'ERR_GENERATION_SUPERSEDED')
+    }
+
+    await rejects(targets[1].claimGeneration(prefix, 6n), { code: 'ERR_GENERATION_SUPERSEDED', generation: 6n })
+    await rejects(targets[1].claimGeneration(prefix, 3n), { code: 'ERR_GENERATION_SUPERSEDED', generation: 6n })
+    strictEqual(await targets[1].readGeneration(prefix), 6n)
+  })
 }
+
+const postgresBackend = backends.find(backend => backend.name === 'postgres')
+
+test('a claimed generation is read under the lock of its row (postgres)', { skip: postgresBackend.skip }, async t => {
+  const { url, prefix } = await setup(t, postgresBackend)
+  const targets = [createTarget(url), createTarget(url)]
+  t.after(() => Promise.all(targets.map(target => target.close())))
+  await Promise.all(targets.map(target => target.init()))
+  strictEqual(await targets[0].claimGeneration(prefix, 1n), null)
+
+  // The row is locked while two owners claim different generations: they wait, then run one after the other
+  const { connection, schema, tablePrefix } = parseReplicaUrl(url)
+  const sql = postgres(connection, { onnotice () {} })
+  t.after(() => sql.end({ timeout: 1 }))
+  const table = sql(`${schema}.${tablePrefix}_generations`)
+  let claims
+
+  await sql.begin(async tx => {
+    strictEqual((await tx`SELECT generation FROM ${table} WHERE prefix = ${prefix} FOR UPDATE`).length, 1)
+    claims = Promise.allSettled([targets[0].claimGeneration(prefix, 2n), targets[1].claimGeneration(prefix, 3n)])
+    await sleep(500)
+  })
+
+  const [second, third] = await claims
+  strictEqual(third.status, 'fulfilled')
+
+  if (second.status === 'fulfilled') {
+    // 2 then 3: each claim read the generation it replaced
+    strictEqual(second.value, 1n)
+    strictEqual(third.value, 2n)
+  } else {
+    // 3 then 2: the refused claim reports the generation registered
+    strictEqual(third.value, 1n)
+    strictEqual(second.reason.code, 'ERR_GENERATION_SUPERSEDED')
+    strictEqual(second.reason.generation, 3n)
+  }
+
+  strictEqual(await targets[0].readGeneration(prefix), 3n)
+})

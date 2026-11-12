@@ -271,7 +271,8 @@ export class DurableObjectHost {
         // Objects are spread evenly across the threads, so this estimates the load of the member. lavoratore-caposquadra
         // sums the active instances of all the threads instead.
         getLoad: () => (this.#instances.size + this.hibernated.length) * Math.max(getMessaging().getWorkers(this.#application).length, 1),
-        join: placement.caposquadra ? () => joinCaposquadra(this.#config) : null
+        getNamespaces: () => this.#hostedNamespaces(),
+        join: placement.caposquadra ? () => joinCaposquadra(this.#config, this.#hostedNamespaces()) : null
       })
     }
 
@@ -283,7 +284,7 @@ export class DurableObjectHost {
 
     // lavoratore-caposquadra asks for the options of the member when it restarts, and delivers the alarms it claims
     if (placement.caposquadra) {
-      messaging.handle(kPlacementMessage, () => memberOptions(this.#config))
+      messaging.handle(kPlacementMessage, () => ({ ...memberOptions(this.#config), namespaces: this.#hostedNamespaces() }))
       messaging.handle(kAlarmMessage, alarm => this.#deliverAlarm(alarm))
     }
 
@@ -405,6 +406,26 @@ export class DurableObjectHost {
     this.#recordsByKeyId = new Map(Array.from(this.#config.classes.values(), record => [record.keyId, record]))
   }
 
+  // The namespaces this member hosts, advertised with its record so that new objects are placed on members which can run
+  // them: not on a deployment which was not applied yet, which hosts none, nor on an older one which lacks their class
+  // (see ValkeyRegistry)
+  #hostedNamespaces () {
+    return Array.from(this.#recordsByKeyId.keys()).sort()
+  }
+
+  // Advertises them again when they change, i.e. once the command applied this deployment
+  #advertiseNamespaces () {
+    if (!this.#cluster) {
+      return
+    }
+
+    const advertised = this.#config.placement.caposquadra ? joinCaposquadra(this.#config, this.#hostedNamespaces()) : this.#cluster.refresh()
+
+    Promise.resolve(advertised).catch(err => {
+      this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot advertise the Durable Object classes hosted by this member.')
+    })
+  }
+
   #report (plan) {
     const application = this.#application
 
@@ -476,6 +497,7 @@ export class DurableObjectHost {
           const known = new Set(previous.map(record => record.keyId))
 
           this.#applyPlan(plan)
+          this.#advertiseNamespaces()
 
           for (const record of previous) {
             if (!live.has(record.keyId)) {
@@ -505,9 +527,9 @@ export class DurableObjectHost {
   }
 
   // Calls forwarded by other members, and alarms, name the namespace of the object: the class of this deployment hosting
-  // it is found by that, since deployments can name classes differently. A namespace this deployment does not host, i.e.
-  // a class created by a newer deployment, cannot run here.
-  async #findRecordByKey (keyId, className) {
+  // it is found by that, since deployments can name classes differently. Returns null for a namespace this deployment
+  // does not host, i.e. a class created by a newer deployment, see #unhosted.
+  async #findRecordByKey (keyId) {
     let record = this.#recordsByKeyId.get(keyId)
 
     if (!record && this.#catalogStore && !this.#retired.has(keyId) && Date.now() - this.#lastRefresh > 1000) {
@@ -516,15 +538,7 @@ export class DurableObjectHost {
       record = this.#recordsByKeyId.get(keyId)
     }
 
-    if (record) {
-      return record
-    }
-
-    if (this.#retired.has(keyId)) {
-      throw classDeleted(this.#application, className)
-    }
-
-    throw unavailable(`The Durable Object class "${className}" (namespace ${keyId}) of the application "${this.#application}" is not hosted by this deployment.`)
+    return record ?? null
   }
 
   // A member of a newer deployment can call a class by a name this one does not know yet, i.e. after a rename: the
@@ -658,12 +672,15 @@ export class DurableObjectHost {
       return this.#cluster.alarm(instance.owner, instance.objectKey, className, id, scheduledTime, retryCount)
     }
 
-    // A previous delivery whose claim expired is still running
+    // The check follows the activation: two deliveries waiting for a slow restoration would otherwise both pass it, and
+    // run the handler at the same time. runAlarm() sets the flag in the same tick, so no other delivery can slip in
+    // between. A previous delivery whose claim expired is still running.
+    await instance.ready
+
     if (instance.alarmRunning) {
       return
     }
 
-    await instance.ready
     const current = instance.peekAlarm()
 
     // The alarm was deleted or moved after being indexed
@@ -734,7 +751,11 @@ export class DurableObjectHost {
       throw notOwner(`${this.#application}/${id}`)
     }
 
-    const record = keyId ? await this.#findRecordByKey(keyId, className) : await this.#findRecord(className)
+    const record = keyId ? await this.#findRecordByKey(keyId) : await this.#findRecord(className)
+
+    if (!record && keyId) {
+      return this.#unhosted(keyId, className, id, forwarded)
+    }
 
     if (!record && this.#deletedClasses.has(className)) {
       throw classDeleted(this.#application, className)
@@ -791,6 +812,38 @@ export class DurableObjectHost {
     return this.#instances.get(key) ?? this.#activate(record, id, name, key)
   }
 
+  // A namespace this deployment does not host cannot run here, but its objects run on the members which host it: the
+  // alarms this member claims for them are delivered to their owner, found by the key of the object, never by the name
+  // stored with the alarm, which can belong to another namespace in this deployment. Calls forwarded by other members
+  // are not forwarded again.
+  async #unhosted (keyId, className, id, forwarded) {
+    if (this.#retired.has(keyId)) {
+      throw classDeleted(this.#application, className)
+    }
+
+    if (!isValidId(this.#key, id)) {
+      throw new TypeError('Invalid Durable Object ID.')
+    }
+
+    const key = objectKey(this.#application, keyId, id)
+
+    if (this.#cluster) {
+      if (!forwarded) {
+        const owner = await this.#resolveOwner(key)
+
+        if (!this.#cluster.isSelf(owner)) {
+          return { owner, objectKey: key }
+        }
+      }
+
+      // The object was placed on this member, which cannot run it: the placement is released, so that the next call
+      // places it on a member hosting its namespace. Nothing of the object runs here, since its namespace is unknown.
+      await this.#cluster.release(key)
+    }
+
+    throw unavailable(`The Durable Object class "${className}" (namespace ${keyId}) of the application "${this.#application}" is not hosted by this deployment.`, true)
+  }
+
   async #resolveOwner (key, fresh = false) {
     const owner = await this.#cluster.resolve(key, fresh)
 
@@ -827,8 +880,7 @@ export class DurableObjectHost {
 
         this.#evict(instance, reason)
       },
-      onAlarmChange: (instance, time) =>
-        this.#background(() => this.#updateAlarmIndex(instance, time), 'Cannot update the alarm index of a Durable Object.', instance.objectKey),
+      onAlarmChange: (instance, time) => this.#indexAlarm(instance, time),
       renewLease: instance => this.#renewLease(instance),
       hibernation: (instance, create) => this.#hibernationRecord(instance, create),
       replicate: this.#replication ? (instance, options) => this.#replicate(instance, options) : null
@@ -882,10 +934,11 @@ export class DurableObjectHost {
         await instance.start(path, raised, uri)
       }
 
-      // Rebuild the alarm index entry if it was lost
+      // Rebuild the alarm index entry if it was lost, or left behind by an update which failed
       const alarm = instance.peekAlarm()
+      const indexed = (await this.#registry.getAlarm(key)) ?? null
 
-      if (alarm !== null && !(await this.#registry.getAlarm(key))) {
+      if (alarm === null ? indexed !== null : indexed?.time !== alarm) {
         await this.#updateAlarmIndex(instance, alarm)
       }
 
@@ -1284,19 +1337,58 @@ export class DurableObjectHost {
     }
   }
 
+  // The registry changes the index only while the lease is held by this owner, with the token of the instance: a
+  // delayed update of a former owner, i.e. one retried after its lease expired, cannot change the alarm of the new one
   async #updateAlarmIndex (instance, time) {
+    const lease = { owner: this.#owner, token: instance.token }
+    let updated
+
     if (time === null) {
-      await this.#registry.deleteAlarm(instance.objectKey)
+      updated = await this.#registry.deleteAlarm(instance.objectKey, lease)
     } else {
-      await this.#registry.setAlarm(
+      updated = await this.#registry.setAlarm(
         {
           objectKey: instance.objectKey,
           application: this.#application,
           namespace: instance.record.originalName,
-          id: instance.id.toString()
+          id: instance.id.toString(),
+          ...lease
         },
         time
       )
+    }
+
+    if (updated === false) {
+      throw ownershipLost(instance.objectKey)
+    }
+  }
+
+  // Updates the alarm index for an instance, as part of the output gate of the event which changed the alarm (see
+  // Instance): the event is acknowledged once the alarm is indexed, as once its writes are replicated, since an alarm
+  // stored but not indexed never fires. The update is retried until the lease could have expired, so a short outage of
+  // the registry loses nothing. If it still fails, the instance is reset and the event fails; the next activation
+  // indexes the alarm.
+  async #indexAlarm (instance, time) {
+    let delay = 50
+
+    while (true) {
+      try {
+        return await this.#updateAlarmIndex(instance, time)
+      } catch (err) {
+        // Retried while the lease is known to be held, and not once the instance stopped or lost it
+        if (err.code === kOwnershipLost || this.#closing || instance.closing || Date.now() + delay > instance.leaseValidUntil) {
+          throw err
+        }
+
+        this.#logger.warn({ err: ensureLoggableError(err), objectKey: instance.objectKey }, `Cannot update the alarm index of a Durable Object, retrying in ${delay} milliseconds.`)
+        await sleep(delay)
+
+        if (this.#closing || instance.closing) {
+          throw err
+        }
+
+        delay = Math.min(delay * 2, 1000)
+      }
     }
   }
 
@@ -1335,10 +1427,12 @@ export class DurableObjectHost {
       return
     }
 
-    const record = this.#recordsByKeyId.get(keyId)
-    const className = record?.className ?? namespace
+    // Always by the namespace key: the name stored with the alarm can belong to another namespace in this deployment,
+    // after a rename and a creation with the same name. A namespace this member does not host is delivered to the owner
+    // of the object, see #unhosted.
+    const className = this.#recordsByKeyId.get(keyId)?.className ?? namespace
 
-    this.#router.alarm(this.#application, className, id, time, retry, false, record ? keyId : null).catch(err => {
+    this.#router.alarm(this.#application, className, id, time, retry, false, keyId).catch(err => {
       this.#logger.error({ err: ensureLoggableError(err), objectKey }, 'Cannot deliver the alarm of a Durable Object.')
     })
   }

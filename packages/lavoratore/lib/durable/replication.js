@@ -3,6 +3,7 @@ import { kClassDeleted, ownershipLost, unavailable } from './errors.js'
 
 const kGenerationSuperseded = 'ERR_GENERATION_SUPERSEDED'
 const kNamespaceDeleted = 'PLT_LAVORATORE_NAMESPACE_DELETED'
+const defaultWorkersTimeout = 30000
 
 // Replicates the databases of the objects through the replication application, which runs
 // @platformatic/lavoratore-replication in its own thread. Each object has its own replica, whose prefix is the object
@@ -10,10 +11,14 @@ const kNamespaceDeleted = 'PLT_LAVORATORE_NAMESPACE_DELETED'
 export class Replication {
   #application
   #url
+  #messaging
+  #workersTimeout
 
-  constructor ({ application, url }) {
+  constructor ({ application, url, messaging = null, workersTimeout = defaultWorkersTimeout }) {
     this.#application = application
     this.#url = url
+    this.#messaging = messaging
+    this.#workersTimeout = workersTimeout
   }
 
   // Registers the token of the new owner, then restores the database unless the local copy is current. Fails with an
@@ -95,8 +100,35 @@ export class Replication {
     }
   }
 
-  #send (name, message) {
-    return getMessaging().send(this.#application, name, message)
+  // The runtime announces the workers of the other applications to this thread over a channel of its own, which the
+  // replication application, started before this one as its dependency, can reach this thread after the start of this
+  // application: a message sent in between fails with "No workers available". The first messages wait for the
+  // announcement, as do those sent while the replication application restarts; after the timeout they fail as today.
+  async #send (name, message) {
+    const messaging = this.#messaging ?? getMessaging()
+
+    if (messaging.getWorkers(this.#application).length === 0) {
+      await this.#waitForWorkers(messaging)
+    }
+
+    return messaging.send(this.#application, name, message)
+  }
+
+  #waitForWorkers (messaging) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        unsubscribe()
+        reject(new Error('No workers available'))
+      }, this.#workersTimeout)
+
+      const unsubscribe = messaging.onWorkersChange(() => {
+        if (messaging.getWorkers(this.#application).length > 0) {
+          clearTimeout(timer)
+          unsubscribe()
+          resolve()
+        }
+      })
+    })
   }
 
   #unavailable (err, message, notStarted = false) {

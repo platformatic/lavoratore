@@ -166,6 +166,7 @@ export class Instance {
   #commits
   #replicated
   #replicating
+  #indexing
   #gate
   #waiting
   #limits
@@ -224,6 +225,7 @@ export class Instance {
     this.#commits = 0
     this.#replicated = 0
     this.#replicating = null
+    this.#indexing = null
     this.#gate = new InputGate()
     this.#waiting = new Set()
     this.#limits = limits
@@ -299,7 +301,7 @@ export class Instance {
         onCommit: () => {
           this.#commits++
         },
-        onAlarmChange: time => this.#onAlarmChange(this, time),
+        onAlarmChange: time => this.#indexAlarm(time),
         hasAlarmHandler: () => typeof this.#object?.alarm === 'function'
       }
     })
@@ -329,10 +331,11 @@ export class Instance {
     return this.#replicate !== null
   }
 
-  // Resolves when the writes committed so far are durable: committed locally, and replicated with replicated storage
+  // Resolves when the writes committed so far are durable: committed locally, replicated with replicated storage, and
+  // with the alarm they changed indexed
   async durable () {
     this.flush()
-    await this.#waitReplicated()
+    await this.#waitDurable()
   }
 
   // Runs an event (an RPC call, a fetch or an alarm) through the input and output gates. measure is false for internal
@@ -372,7 +375,7 @@ export class Instance {
       try {
         this.#checkFailure()
         this.#storage.flush()
-        await this.#waitReplicated()
+        await this.#waitDurable()
 
         if (Date.now() > this.leaseValidUntil) {
           this.#renewLease(this)
@@ -564,12 +567,12 @@ export class Instance {
   }
 
   // Used by the calls and the WebSocket messages which leave the object: commits the pending writes, and returns a
-  // promise when they must also wait for replication
+  // promise when they must also wait for replication, or for the alarm index
   outputGate () {
     this.flush()
 
-    if (this.#replicate !== null && this.#replicated < this.#commits) {
-      return this.#waitReplicated()
+    if ((this.#replicate !== null && this.#replicated < this.#commits) || this.#indexing !== null) {
+      return this.#waitDurable()
     }
 
     return null
@@ -676,6 +679,41 @@ export class Instance {
       }
 
       await this.#replicating
+    }
+  }
+
+  async #waitDurable () {
+    await this.#waitReplicated()
+    await this.#waitIndexed()
+  }
+
+  // Updates the alarm index after a commit which changed the alarm. The event which changed it waits for the update
+  // like for replication: an alarm stored but not indexed never fires. Updates are chained, so the index ends with the
+  // last change. If the update fails, after the retries of the host, the instance is reset: nothing it did is
+  // acknowledged, and the next activation indexes the alarm.
+  #indexAlarm (time) {
+    const indexing = (this.#indexing ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this.#onAlarmChange(this, time))
+      .then(
+        () => {
+          if (this.#indexing === indexing) {
+            this.#indexing = null
+          }
+        },
+        err => {
+          throw this.fail(err)
+        }
+      )
+
+    // The waiters observe the failure
+    indexing.catch(() => {})
+    this.#indexing = indexing
+  }
+
+  async #waitIndexed () {
+    while (this.#indexing !== null) {
+      await this.#indexing
     }
   }
 

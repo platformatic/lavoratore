@@ -219,7 +219,7 @@ where `replication/watt.json` is:
 All the `replication` options are optional.
 
 - The changes of each turn are uploaded before the output gate opens: results, `fetch()` requests, calls to other objects and service bindings, and `ctx.storage.sync()` wait for them, so every acknowledged write is in the replica. Turns committed while an upload is in progress are uploaded together by the next one.
-- When an object is activated, the database is restored from the replica unless the local copy is current. Large databases are restored page by page: see [restoring large objects](#restoring-large-objects).
+- When an object is activated, the database is restored from the replica unless the local copy is current: at the position of the replica, and last activated under the generation registered on the replica. A copy whose last upload failed, while another owner restored the replica and wrote to it, can be at the same position with other contents: it is restored, not reused. Large databases are restored page by page: see [restoring large objects](#restoring-large-objects).
 - The lease token of the owner is the generation of the replica. A new owner registers it before restoring the object, and the uploads of a former owner fail afterwards: the former owner is reset, and nothing it did after losing the lease is acknowledged. Postgres rejects them; S3 hides them from restores and the former owner learns it right after uploading.
 - The WAL is checkpointed once it is larger than 4 MiB, after a replication covering all of it. The next uploads continue from the new WAL, so they only hold the changes.
 - `placement.orphanPolicy` defaults to `restore`: the objects of a dead member move to another member, which restores them.
@@ -343,7 +343,9 @@ The complete example is the [hibernating chat room fixture](../packages/lavorato
 
 `ctx.storage.setAlarm()` schedules a call to the `alarm({ retryCount, isRetry })` handler of the object, even if the object is not active at that time. Alarms are indexed in the registry and delivered by the worker of the application with the lowest index, or by [lavoratore-caposquadra](#lavoratore-caposquadra) with the `coordinator` placement.
 
-If the handler throws, the alarm is retried with exponential backoff, starting at 2 seconds, up to 6 times. Delivery is at least once.
+The call which sets or deletes an alarm is acknowledged once the alarm index is updated, as once its writes are replicated: an alarm stored but not indexed would never fire. The update is retried while the lease lasts; if it still fails, the object is reset and the call fails. The registry applies an update only while the lease of the object is held by the owner which sent it, with the token it knows, so a delayed update of a former owner cannot change the alarm of the new one. An entry of the index lost or left behind by a failed update is rebuilt when the object is activated again.
+
+If the handler throws, the alarm is retried with exponential backoff, starting at 2 seconds, up to 6 times. Delivery is at least once. With the `coordinator` placement, an alarm claimed by a member which does not host the namespace of its object, i.e. a member of an older deployment, is delivered to the member owning the object, found by its key: never by the name stored with the alarm, which can belong to another namespace there.
 
 ### Rebuilding the alarm index
 
@@ -449,6 +451,8 @@ A deployment older than the last change is stale. It applies nothing, and keeps 
 Watt instances running a version of Lavoratore without these forwarded namespaces resolve classes by name, and no name proves which namespace it reaches there, since renames can move a name to another namespace. During a rolling upgrade from such a version, the calls to the objects owned by the Watt instances not upgraded yet fail, until they are replaced.
 
 Watt instances read the catalog every `catalogRefreshInterval` (10 seconds by default) to learn about the changes of newer deployments: they stop serving the deleted classes, close their objects and delete their local data. A call naming a class or a namespace the Watt instance does not know reads the catalog at once.
+
+Members advertise the namespaces they host with their records, and a new object is placed on a member hosting its namespace: a member whose deployment was not applied yet hosts none and receives no object, and a member of an older deployment receives none of the classes it lacks. The records are read before placing, at most once per second, and a member which joined since is not eligible until they are read again. When no live member hosts the namespace, the call fails as unavailable, and can be retried. An object which was placed on a member not hosting its namespace, i.e. by a version of Lavoratore before these checks, is placed again at its next call.
 
 #### Applying the changes
 
