@@ -1,0 +1,371 @@
+# Design: moving Durable Objects between members
+
+Status: proposal. Nothing is implemented yet.
+
+## Problem
+
+With `coordinator` placement, an object stays on the member that first activated it until that member dies.
+Scale-up therefore leaves existing objects on the old members. Scale-down and deploys make those objects wait for
+membership expiry (`placement.ttl`, 30 seconds by default), then restore them on demand. Under skew protection,
+old pods can keep owning objects and running their old code throughout the overlap.
+
+We need to move objects between live members without losing data or pending events. This proposal adds the move
+primitive, an operator command, draining and a rebalancer with a replaceable policy.
+
+## What exists
+
+- Valkey stores the destination of each object at `<prefix>:destination:<objectKey>`. Members cache owners for
+  5 seconds and invalidate the cache on a misrouted or not-started error.
+- An active object holds a renewable lease with a fencing token. A new owner waits up to `leaseTtl` plus a second
+  for its release. With a replica, eviction uploads the last writes before releasing the lease; the next owner
+  restores the database, page by page for large ones. Without a replica, data stays on the member's volume.
+- `DurableObjectHost.#rebalance` already moves objects between threads: stop accepting calls, finish in-flight
+  events, evict and release the lease. Callers retry on the new owner.
+- `ClusterNode` forwards calls and alarms over Cap'n Web sessions. When present, lavoratore-caposquadra runs the
+  member record and alarm scheduler from one thread and reads application loads from metrics.
+
+All tasks depend on #71 (`fix/durable-objects-review`), which adds namespace advertisements and limits placement to
+members hosting the object's namespace. On `main`, member records contain only address and load. Merge #71 first,
+or base the work on its branch.
+
+## The move primitive
+
+`move(objectKey, to)` has four idempotent steps:
+
+1. Check that `to` is eligible under the shared target rule in [application versions](#application-versions).
+2. Rebind the destination with a Lua compare-and-swap: replace `{from}` with `{to}` only if it still holds exactly
+   `from`. New resolutions return `to`; callers with a cached owner resolve again after a misrouted error.
+3. Call `evict(objectKey)` on `from`. Mark the instance draining, refuse new calls, finish in-flight events within
+   `leaseTtl`, close hibernatable WebSockets with 1012, upload the last writes and release the lease. An inactive
+   object needs no eviction.
+4. Call `prepare(objectKey)` on `to`. It acquires the lease and restores the database before the first call. If
+   preparation fails or is skipped, the next call, alarm or WebSocket activates the object normally. Prepared
+   objects still expire after `idleTimeout` if unused.
+
+Rebind before releasing the lease. Otherwise, a call arriving between those steps could reactivate the object on
+`from` and undo the move.
+
+### Recovery and fencing
+
+The rebind commits the move. It must complete even if the mover dies before asking the source to evict.
+Both `acquireLeaseScript` and `renewLeasesScript` therefore check the destination atomically: only the destination
+member can acquire or renew the lease.
+
+A refused renewal must not delete the lease. The source may still be finishing a read or an outgoing call. It sees
+the refusal within `leaseTtl / 3`, resets the instance, closes its WebSockets and releases the lease after stopping.
+The target waits for release, or for expiry after `leaseTtl` if the source hangs. Two members never hold the lease
+at once. Explicit eviction makes this handover graceful; recovery through renewal refusal takes
+`leaseTtl / 3` plus the time to stop the instance.
+
+The source acknowledges writes only after replication, including writes made after the rebind while its lease is
+valid. The target registers a new replica generation on activation, fencing uploads from the old generation.
+Writes after lease loss must fail rather than be acknowledged and lost.
+
+If the target dies before activation, the existing orphan policy applies. A failed rebind compare-and-swap means
+the object moved meanwhile or was never placed; report the move as not applied and let the caller decide.
+
+Moves require a replica and `orphanPolicy: restore`. Otherwise the target would start with an empty database.
+A later version could change eviction to checkpoint and stream the database over the member session before lease
+release, fenced by the token. Alarms need no transfer: their index is keyed by object, and the scheduler resolves
+the owner. Queues move like other objects.
+
+The implementation belongs in `host.js` (`evict`, `prepare`, instance draining and `moveObject(objectKey, to)`),
+`cluster.js` (gateway methods) and `valkey.js` (`rebindDestination` and the lease checks). The command, drain and
+rebalancer all call `moveObject`.
+
+## The index of the objects of a member
+
+Draining needs every object bound to a member, including inactive ones. Rebalancing needs counts per namespace.
+A reverse index avoids scanning all destinations on every drain or round.
+
+`<prefix>:owned:<memberId>` is a set of object keys, maintained atomically with every destination change:
+`coordinatorResolve` binds and reassigns objects, `rebindDestination` moves them, `releaseDestination` releases
+placements, and `deleteObjects` deletes namespaces. This requires a `Registry.memberIndex` option in
+`@platformatic/coordinator`: its resolve script must `SADD` the new member's entry and `SREM` the old entries.
+Updating the index after resolution leaves gaps on crashes, so the coordinator change must ship first.
+
+Keys contain `<application>/<namespace key>/<id>`. One `SMEMBERS`, grouped in memory, gives counts per namespace;
+the design assumes at most thousands of objects per member.
+
+### Backfill
+
+Existing destinations need a one-time backfill:
+
+- Wait until every live member advertises index support in its `features` field. Older members can still create
+  unindexed destinations.
+- If `<prefix>:owned-index` is absent, one member takes a claim and runs `SCAN` over the application's destination
+  keys.
+  For each key, a script reads the current destination and updates the owned sets atomically, adding it to the
+  current member and removing it from the others. A concurrent move cannot leave a stale entry.
+- Write the marker after the scan completes. A crash restarts the scan; the script is idempotent. All destination
+  writers maintain the index during the scan, so the marker means the index is complete.
+
+Until the index is ready, the drain scans and the rebalancer does not run. The command
+`durable-objects:rebuild-index`, alongside `durable-objects:rebuild-alarms`, runs the same scan manually.
+
+## The command
+
+```sh
+wattpm <application>:durable-objects:move --class <name> --name <object name> --to <memberId>
+wattpm <application>:durable-objects:move --from <memberId> [--to <memberId>] [--limit <n>]
+```
+
+The first form moves one object. The second moves all objects of a member, or up to `limit`, to the specified
+target or targets chosen by the strategy. It can drain a member before an operator scales it down.
+
+The command uses the application's configuration and environment, connects to Valkey and the member sessions,
+and advertises no membership of its own. It reports moved and refused objects and exits non-zero on refusal.
+`durable-objects:status` shows each member's load and owned-object count.
+
+## Draining at shutdown
+
+`placement.drainOnStop` defaults to enabled with a replica. On `DurableObjectHost.close()`:
+
+1. Set `draining=1` in the member record, excluding it from placement and move targets.
+2. Read the owned set and choose targets using the shared eligibility rule. Move active and hibernated objects
+   with bounded concurrency. Rebind idle, evicted objects without `prepare`: their writes are already replicated,
+   and their next event can restore them on demand.
+3. Stop when the termination grace period runs out, then close the host.
+
+Objects left behind must not wait for membership expiry. During resolution, a destination on a draining member
+with no object lease is treated as absent and reassigned atomically to an eligible target. If a lease remains,
+the move primitive handles the handover. This rule requires a replica; without one, draining is disabled and the
+member never sets the flag.
+
+The default `terminationGracePeriodSeconds` stays at 30 seconds, intended for a few hundred small objects per pod.
+Document the cost per object: member round trips, final uploads and target restore. Larger databases or more
+objects may need a longer grace period. The target can serve after restoring, without waiting for `placement.ttl`.
+
+The host also accepts `plt:lavoratore:drain` through watt-extra, using the same drain without sending `SIGTERM`.
+Its completion statuses and ICC retirement rules are defined under [application versions](#application-versions).
+
+## The rebalancer
+
+The rebalancer runs between members with `coordinator` placement. Thread placement stays on rendezvous hashing;
+adding or removing workers already moves the affected objects within a member.
+
+### Policy
+
+`lib/durable/balance/<name>.js` exports a pure function, selected by `placement.rebalance.policy`:
+
+  ```js
+  // members: [{ memberId, draining, namespaces, deployment, objects }], where namespaces are the namespace keys the
+  // member hosts, deployment is { id, admission } (see below) and objects counts the objects bound to the member by
+  // namespace key, from its owned set: { [keyId]: count }
+  // Returns the moves to make now: [{ from, to, keyId, count }]
+  export function plan (members, options)
+  ```
+
+Member records also carry `promoted`, used by the shared eligibility check. The first policy, `even`, plans by
+namespace in two passes, sharing `maxMovesPerRound` across all namespaces:
+
+1. Evacuate objects from older or draining members into eligible members of the newest deployment, spreading them
+   evenly. This works when the new members start empty and the old ones hold every object.
+2. Balance those targets: move from members above `mean * (1 + tolerance)` to those below
+   `mean * (1 - tolerance)`, most loaded to least loaded.
+
+Namespaces without another eligible host stay where they are. The policy chooses counts, not individual objects.
+A policy based on database size or call rate can use the same interface.
+
+### Scheduler
+
+`lib/durable/balance/rebalancer.js` runs from the alarm scheduler's location: the worker with the lowest index, or
+lavoratore-caposquadra. A Valkey claim allows one member per application to rebalance at a time.
+
+On each interval, or sooner when membership changes, it reads member records and owned sets, calls `plan`, then
+asks each source to `moveObjects(keyId, count, to)` over the member session. The source knows which objects are
+busy: it chooses idle objects first (no in-flight events or open WebSockets), then the least recently used, skipping
+those already moving. The scheduler logs and counts the results.
+
+Configuration under `placement.rebalance`:
+
+| Option | Default |
+| --- | --- |
+| `enabled` | `true` with a replica, otherwise `false` |
+| `interval` | 30 seconds |
+| `tolerance` | 0.2 |
+| `maxMovesPerRound` | 20 |
+| `minMembers` | 2 |
+| `cooldown` | 5 minutes; skip objects moved within this window |
+
+Scale-up brings new members into the next round. During deploys, evacuation moves objects while both versions run;
+the shutdown drain handles the remainder. Later rounds balance any uneven distribution left by draining.
+
+## Application versions
+
+### Shared state and target selection
+
+Under ICC skew protection, versions A and B run as separate Deployments but share one Durable Objects cluster.
+They use the same Valkey, `keyPrefix`, Durable Objects application id and replica. Member ids are pod names; member
+records publish pod IPs and placement ports. Network access between pods is required, but membership does not
+depend on Kubernetes Services, ReplicaSets or labels. Changing the prefix, application id or replica would prevent
+the intended shared placement or recovery.
+
+Namespace keys do not include application versions. Each object has one owner, one local database and one replica.
+During overlap, some objects run A's code and others B's. A worker on either version forwards calls to the current
+owner; stale caches are invalidated on not-owner errors. WebSockets closed with 1012 reconnect through the ingress
+and route to that owner. Alarms use the same ownership resolution.
+
+Members advertise `deployment: { id, admission }`. The admission comes from `durable-objects:apply` with
+`apply: command`, or the catalog revision at first appearance with `apply: start`. Placement, rebalancing, draining
+and orphan recovery share one target rule: choose the highest admission among members that are live, host the
+namespace, are promoted and are not draining. This moves objects toward the newest eligible deployment.
+Wrangler `migrations` applications have no admission order: their members count as one deployment, so rollout
+moves rely on draining rather than evacuation by version.
+
+### Staging and promotion
+
+`promoted` defaults to true for plain rolling updates. With ICC, watt-extra starts staged hosts with
+`placement.promoted: false` and sends `plt:lavoratore:promote` on approval. Unpromoted members cannot receive new
+objects, orphans or moves, but their workers can forward calls to eligible owners.
+Staged versions have no default production route; preview requests name them with a header or cookie.
+
+Staging must not apply B's declaration: a deletion or rename would affect A before approval. An unapplied staged
+pod hosts nothing and resolves classes as a client of the production catalog. A live class with the same name
+runs through its owners on A; new objects of that class are also created on A. Classes B creates or renames have
+no preview and fail with the existing error naming the apply command. An already applied but unpromoted member
+uses its recorded namespaces and remains ineligible as a target.
+
+Promotion carries an approval generation, persisted by ICC and increased for every approval of the application.
+All pods and retries for that approval share it. The host applies its configuration using the command's code,
+under a compare-and-swap that checks the catalog's recorded generation:
+
+| Incoming generation | Result |
+| --- | --- |
+| Higher | Apply the declaration and record the generation |
+| Equal | Duplicate; make no change |
+| Lower | Superseded; make no change and log it |
+
+For example, ICC approves B, then C. If C applies before a delayed promotion reaches B, that promotion cannot
+re-admit B above C. Compare-and-swap alone would serialize writes without preserving approval order.
+
+After the check, a pod is promoted only if its identity was admitted, either by itself or a sibling. Otherwise it
+stays client-only. A promoted pod advertises its namespaces and admission; the rebalancer can then evacuate the
+older deployment. ICC does not run the apply command itself.
+
+### Adopting ICC ordering
+
+A catalog has one ordering authority: commands or ICC approvals. In a one-time adoption, the host records
+`ordering: icc` under the catalog's compare-and-swap when starting with `placement.ordering: "icc"`. Watt-extra sets this option and
+registers the pod with ICC only after the host starts. ICC issues approvals only for registered pods, so adoption
+precedes the first approval. A promotion reaching an unadopted catalog is refused and logged.
+
+After adoption, `durable-objects:apply`, with or without `--readmit`, requires `--approval <generation>` issued by
+ICC for that run and uses the same generation gate as promotion. A racing command either commits before adoption,
+or loses the compare-and-swap and is refused on retry. This prevents a command from leaving the generation
+unchanged and letting an older, delayed approval overwrite it.
+
+Deploys without ICC never adopt and continue using the command before rollout. Status and `--check` remain
+read-only on both kinds of catalog.
+
+### Deploying and retiring a version
+
+1. Apply B through the pipeline or its staged approval, following the ordering rules above. Its pods advertise
+   their namespaces, admission and promotion state. A refreshes the catalog every `catalogRefreshInterval` and
+   stops serving deleted classes.
+2. Once B is promoted, the rebalancer moves A's objects to B over successive rounds. New and orphaned objects also
+   prefer B. A can keep serving pinned HTTP requests and forward object calls to B.
+3. ICC requests [drain](#draining-at-shutdown) through `plt:lavoratore:drain` on every pod of A and waits for all to
+   answer `drained` before terminating A. Since no pod has received `SIGTERM`, this drain has no termination deadline.
+
+The drain returns one of these statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `drained` | Owned set empty, no held leases, no pending replica uploads or releases, and no moves in flight |
+| `blocked` | Objects have no eligible target; return their count and namespaces, keep serving them and retry later |
+| `partial` | Other failures, such as refusal, timeout or a lost compare-and-swap; return moved, rebound, failed and remaining counts |
+
+An empty owned set alone is insufficient: rebinding removes entries before eviction releases leases and finishes
+replication. The drain waits for its evictions; repeated requests join the running drain. A lease left afterward
+means `partial`. Retrying drains what remains; after a pod restart it reads the new owned set, which on-demand
+resolution may already have reduced. Shutdown logs the same statuses for whatever its grace period allowed.
+
+ICC records two retirement outcomes:
+
+- **Retired:** after the skew grace period, drain until every pod answers `drained`. Blocked or partial drains keep
+  the version alive and visible with their last counts. Max-alive marks it overdue and alerts; it does not kill it.
+- **Forced:** manual expiry is the only path that terminates before completion. Send `SIGTERM`, let shutdown drain
+  within its grace period, and recover remaining objects on demand. Replicated data survives, but the remaining
+  objects lose the warm handover. Record the outcome and the last drain counts.
+
+Select this expire policy with `plt.dev/durable-objects: "true"`, as the workflow policy uses `plt.dev/workflow`.
+A pod killed mid-drain recovers through the lease and on-demand resolution rules.
+
+ICC integration is deferred to task 9. Until it ships, deployments with or without ICC get a shutdown drain bounded
+by `terminationGracePeriodSeconds`, followed by on-demand recovery. Background evacuation reduces the remaining
+work but cannot remove that deadline. Plain rolling updates keep this behavior; `minReadySeconds` gives evacuation
+more overlap. Apply before rollout, or old pods may waste moves handing objects to other old pods while B has no
+advertised namespaces. Scale-down also uses the shutdown drain unless the operator first runs
+`durable-objects:move --from <memberId>`.
+
+### Database changes and rollbacks
+
+Lavoratore does not version database contents. The class handles schema changes, usually in its constructor or
+`blockConcurrencyWhile`, as on Cloudflare. During overlap the database must remain readable by both versions:
+an object can return to A if no eligible B member survives, or during rollback. Ship additive changes first and
+wait until older versions have stopped before making destructive changes.
+
+Rollback keeps the image's identity: `PLT_DEPLOYMENT_ID`, or the declaration fingerprint when unset. Changing the
+environment alone would leave the image's built `?dpl=` pins and `plt.dev/version` label out of sync. Today, the
+command rejects reapplying A after B; A's admitted pods can still serve their recorded namespaces while live,
+respecting B's deletions and renames and the target preference above.
+
+The proposed re-admission explicitly applies an old identity as a new deployment with a higher admission. Use
+`--readmit` without ICC, or `--readmit --approval <generation>` after adoption. ICC promotes a redeployed version
+with a new approval generation. Restarts never re-admit implicitly, and delayed older approvals stay superseded.
+Pods read and advertise the new admission at their next catalog refresh. Normal catalog rules still apply:
+a class deleted by B and re-declared by A is created empty, as on Cloudflare.
+
+## Metrics and logs
+
+- `lavoratore_do_moves_total{namespace,reason,outcome}`: reasons `command`, `drain`, `rebalance`; outcomes `moved`,
+  `refused`, `failed`.
+- `lavoratore_do_move_seconds{reason}` measures rebind to source lease release.
+- `lavoratore_do_evictions_total` gains reason `moved`.
+- Log each move's object, members and reason at `info`, and each drain's summary.
+
+## Tasks
+
+Implement in order, with tests and documentation for each task. All depend on #71.
+
+1. **Move primitive.** Add the lease destination checks and `rebindDestination` in `valkey.js`, gateway `evict` and
+   `prepare` in `cluster.js`, and `moveObject` with eviction reason `moved` in `host.js`. Check cache invalidation.
+   Cluster tests with Valkey and Postgres cover data and immediate target activation, alarms, WebSocket reconnects,
+   ineligible targets, concurrent moves, missing replicas and recovery after failed `prepare`. Kill the mover after
+   rebind and verify recovery within `leaseTtl / 3` plus source stop. Preserve writes acknowledged before lease loss,
+   including after rebind; reject acknowledgements afterward. Check that the source finishing an in-flight event
+   during refused renewal is never active alongside the target.
+2. **Owned index.** Release coordinator's `memberIndex`, maintain owned sets in all destination scripts, expose
+   them through the registry, and add backfill, its claim, marker, feature gate and rebuild command. Test every
+   destination mutation, existing destinations, single-member backfill, concurrent moves and the mixed-version gate.
+3. **Commands.** Add move and member counts in status through `commands.js`. Test via `loadApplicationsCommands`.
+4. **Drain.** Add the member flag, on-demand rebind without a lease, bounded shutdown drain, message and statuses.
+   Test active and idle handover without membership expiry, interrupted drain recovery, killed-member orphan policy,
+   and rollout targets on the new deployment. Verify `drained` waits for lease release and replication, absent
+   targets return `blocked`, and duplicate requests join the running drain.
+5. **Policy.** Add `lib/durable/balance/even.js`. Test balanced and newly joined members, draining exclusions,
+   namespaces with only one host, evacuation into empty new members, tolerance and the shared move limit.
+6. **Scheduler and deployment ordering.** Add deployment and promotion advertisements, shared target selection,
+   scheduler claim, `moveObjects`, cooldown, configuration and metrics. Implement staged client resolution, catalog
+   adoption at startup, generation-checked promotion, re-admission, and command flags `--readmit` and `--approval`.
+   Test scale-up within an interval, busy-object avoidance, cooldown and evacuation toward newer deployments.
+   Catalog tests must cover:
+
+   - Two pods applying one approval generation only once.
+   - B approved before C, but B's delayed promotion arrives after C applies: C remains newest, whether a sibling
+     applied B earlier or B never applied.
+   - Rollback to B with a new generation re-admits it above C.
+   - At generation 10, reject a command without approval. An ICC-issued generation 12 applies C; delayed B at 11
+     is superseded.
+   - A command committed before adoption stands; the first approval, generation 1, applies above it. A command
+     losing the compare-and-swap to adoption is refused on retry.
+   - Reject promotion on an unadopted catalog.
+
+7. **Caposquadra.** Run the scheduler there when present, using existing loads; skip application-worker schedulers.
+8. **Documentation and demo.** Update `durable-objects.md`, the deployment guide and `configuration.md` with commands,
+   drain cost, grace periods, `minReadySeconds`, versions and schema compatibility. Demonstrate scale-up rebalancing
+   and deployment draining.
+9. **Later work.** Implement ICC/watt-extra adoption before registration, staged startup and promotion, rollback
+   re-admission, and retirement without a deadline, with overdue alerts and recorded forced expiry. Other later
+   work includes database transfer without a replica and policies based on size or traffic.
