@@ -1,0 +1,7 @@
+# The text modules are compared byte by byte by test/modules.test.js: no CRLF conversion on Windows
+*.txt text eol=lf
+*.html text eol=lf
+*.sql text eol=lf
+*.md text eol=lf
+*.bin -text
+*.wasm -text
