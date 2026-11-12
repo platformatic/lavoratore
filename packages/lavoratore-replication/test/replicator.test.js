@@ -109,17 +109,17 @@ function fillLarge (db, rows = 2000) {
 // for, while hold() is in effect, so that a restore stays incomplete until release()
 function holdingTarget () {
   let held = null
-  let resolve = null
+  let resume = null
 
   return {
     hold () {
-      held = new Promise(r => {
-        resolve = r
+      held = new Promise(resolve => {
+        resume = resolve
       })
     },
     release () {
       held = null
-      resolve?.()
+      resume?.()
     },
     createTarget (url) {
       const target = createTarget(url)
