@@ -105,6 +105,46 @@ function fillLarge (db, rows = 2000) {
   db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${rows}) INSERT INTO t SELECT i, randomblob(3000) FROM n`)
 }
 
+// A target which holds the reads of the background fill of a paged restore, those larger than the pages a query waits
+// for, while hold() is in effect, so that a restore stays incomplete until release()
+function holdingTarget () {
+  let held = null
+  let resolve = null
+
+  return {
+    hold () {
+      held = new Promise(r => {
+        resolve = r
+      })
+    },
+    release () {
+      held = null
+      resolve?.()
+    },
+    createTarget (url) {
+      const target = createTarget(url)
+      const createClient = target.createClient.bind(target)
+
+      target.createClient = prefix => {
+        const client = createClient(prefix)
+        const openLtxFile = client.openLtxFile.bind(client)
+
+        client.openLtxFile = async options => {
+          if (held && options.size > 512 * 1024) {
+            await held
+          }
+
+          return openLtxFile(options)
+        }
+
+        return client
+      }
+
+      return target
+    }
+  }
+}
+
 async function samples (registry, name) {
   const metric = await registry.getSingleMetric(name).get()
   return metric.values.filter(value => !value.labels.le)
@@ -478,7 +518,8 @@ for (const backend of backends) {
   })
 
   test(`a database released during a paged restore is restored again by its next activation (${name})`, { skip }, async t => {
-    const { replicator, open, url, prefix } = await setup(t, backend, { pagedRestore: { minSize: 0 } })
+    const holding = holdingTarget()
+    const { replicator, open, url, prefix } = await setup(t, backend, { pagedRestore: { minSize: 0 }, createTarget: holding.createTarget })
 
     const first = open('first')
     await replicator.activate({ path: first.path, url, prefix, token: 1 })
@@ -486,54 +527,25 @@ for (const backend of backends) {
     await replicator.sync({ path: first.path })
     await replicator.release({ path: first.path })
 
+    // The fill is held, so the database is released incomplete: the restore stops, and the next activation restores
+    // it again
+    holding.hold()
     const second = { path: join(first.path, '..', 'second.sqlite') }
     strictEqual((await replicator.activate({ path: second.path, url, prefix, token: 2 })).paged, true)
-
-    // Released at once, most likely before its 18 MiB are restored: the restore stops, and the database stays
-    // incomplete, so the next activation restores it again. If the restore completed first, the local copy is used.
     await replicator.release({ path: second.path })
-    const incomplete = existsSync(join(`${second.path}-litestream`, 'paged'))
+    ok(existsSync(join(`${second.path}-litestream`, 'paged')), 'The restore completed before the release')
 
+    holding.release()
     const activation = await replicator.activate({ path: second.path, url, prefix, token: 3 })
-    deepStrictEqual(
-      { ...activation, uri: typeof activation.uri },
-      incomplete
-        ? { restored: true, paged: true, uri: 'string', txid: '1' }
-        : { restored: false, paged: false, uri: 'object', txid: '1' }
-    )
-    const db = sqlWorker(t, activation.uri ?? second.path)
+    deepStrictEqual({ ...activation, uri: typeof activation.uri }, { restored: true, paged: true, uri: 'string', txid: '1' })
+    const db = sqlWorker(t, activation.uri)
     deepStrictEqual(await db.all('SELECT count(*) AS n FROM t'), [{ n: 6000 }])
     await db.close()
   })
 
   test(`writes made while a database is restored page by page are replicated and kept (${name})`, { skip }, async t => {
-    // The reads of the background fill, larger than those of the pages a query waits for, are held until released
-    let held = null
-    let release = null
-
-    const holding = url => {
-      const target = createTarget(url)
-      const createClient = target.createClient.bind(target)
-
-      target.createClient = prefix => {
-        const client = createClient(prefix)
-        const openLtxFile = client.openLtxFile.bind(client)
-
-        client.openLtxFile = async options => {
-          if (held && options.size > 512 * 1024) {
-            await held
-          }
-
-          return openLtxFile(options)
-        }
-
-        return client
-      }
-
-      return target
-    }
-
-    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend, { pagedRestore: { minSize: 0 }, createTarget: holding })
+    const holding = holdingTarget()
+    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend, { pagedRestore: { minSize: 0 }, createTarget: holding.createTarget })
 
     const first = open('first')
     await replicator.activate({ path: first.path, url, prefix, token: 1 })
@@ -542,9 +554,7 @@ for (const backend of backends) {
     await replicator.release({ path: first.path })
 
     // The new owner writes, replicates and checkpoints while the pages are still missing
-    held = new Promise(resolve => {
-      release = resolve
-    })
+    holding.hold()
     const second = { path: join(first.path, '..', 'second.sqlite') }
     const db = sqlWorker(t, databaseUri(second.path))
     strictEqual((await replicator.activate({ path: second.path, url, prefix, token: 2 })).paged, true)
@@ -555,7 +565,7 @@ for (const backend of backends) {
     ok(existsSync(join(`${second.path}-litestream`, 'paged')), 'The pages were restored before the write')
 
     // The fill resumes and completes, with the write in place
-    release()
+    holding.release()
     await waitFor(() => !existsSync(join(`${second.path}-litestream`, 'paged')))
     deepStrictEqual(await db.all("SELECT count(*) AS n, sum(v = x'01') AS written FROM t"), [{ n: 2001, written: 1 }])
     await db.close()
