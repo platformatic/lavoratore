@@ -1,4 +1,4 @@
-import { WorkerEntrypoint, exports } from 'cloudflare:workers'
+import { DurableObject, WorkerEntrypoint, exports } from 'cloudflare:workers'
 import data from './blob.bin'
 import text from './hello.txt'
 import kernel from './kernel.wasm'
@@ -12,8 +12,16 @@ export class Greeter extends WorkerEntrypoint {
   }
 }
 
+// A Durable Object using the modules: the durable-objects:apply command imports the Worker too
+export class Stamp extends DurableObject {
+  async stamp () {
+    const instance = await WebAssembly.instantiate(kernel, {})
+    return { text, answer: instance.exports.answer() }
+  }
+}
+
 export default {
-  async fetch (request) {
+  async fetch (request, env) {
     const { pathname } = new URL(request.url)
 
     switch (pathname) {
@@ -27,6 +35,8 @@ export default {
         return Response.json({ buffer: data instanceof ArrayBuffer, bytes: Array.from(new Uint8Array(data)) })
       case '/exports':
         return Response.json({ keys: Object.keys(exports), greeting: await exports.Greeter({ props: { name: 'Alice' } }).greet() })
+      case '/stamp':
+        return Response.json(await env.STAMP.getByName('stamp').stamp())
       default:
         return new Response('Not found', { status: 404 })
     }

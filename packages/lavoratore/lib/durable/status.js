@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { resolveEntrypoint } from '../entrypoint.js'
-import { registerWorkersModule } from '../hooks.js'
+import { registerModuleRules, registerWorkersModule } from '../hooks.js'
 import { deploymentIdentity, planCatalog, reconcileCatalog } from './catalog.js'
 import { collectExternalBindings } from './bindings.js'
 import { validateWorkerModule } from './host.js'
@@ -142,6 +142,7 @@ export async function applyCatalog (config, { root, options, wrangler, wranglerP
   }
 
   registerWorkersModule()
+  registerModuleRules({ root, rules: options.rules ?? wrangler.rules })
   validateWorkerModule(config, await importFile(entrypoint))
 
   const bindings = declaration.kind === 'exports' && declaration.deleted.size > 0 ? await loadExternalBindings(application, logger) : []
