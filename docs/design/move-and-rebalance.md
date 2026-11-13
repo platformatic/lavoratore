@@ -1,6 +1,7 @@
 # Design: moving Durable Objects between members
 
-Status: proposal. Nothing is implemented yet.
+Status: in progress. Tasks 1 (move primitive) and 3 (operator command) of the list at the end are implemented;
+the others are not.
 
 ## Problem
 
