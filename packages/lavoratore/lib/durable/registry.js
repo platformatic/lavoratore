@@ -101,11 +101,12 @@ export class LocalRegistry {
     })
   }
 
-  // Extends all the leases of the owner and returns the keys of the objects it still owns
+  // Extends all the leases of the owner and returns { renewed, moved }: the keys of the objects it still owns, and
+  // those of the objects which moved to another member, always empty with the local placement
   renewLeases (owner, ttl) {
     return this.#transaction(() => {
       this.#run('UPDATE leases SET expires_at = ? WHERE owner = ?', Date.now() + ttl, owner)
-      return new Set(this.#all('SELECT object_key FROM leases WHERE owner = ?', owner).map(row => row.object_key))
+      return { renewed: new Set(this.#all('SELECT object_key FROM leases WHERE owner = ?', owner).map(row => row.object_key)), moved: new Set() }
     })
   }
 

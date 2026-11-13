@@ -12,7 +12,7 @@ import { commitDeletion, deploymentIdentity, readCatalog, reconcileCatalog } fro
 import { ClusterNode } from './cluster.js'
 import { classDeleted, kOwnershipLost, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
 import { HibernationRecord } from './hibernation.js'
-import { isValidId, objectKey } from './ids.js'
+import { isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
 import { Instance } from './instance.js'
 import { DurableObjectId } from './namespace.js'
@@ -23,6 +23,12 @@ import { ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
+
+// Moves an object to another member, see moveObject(): sent to the application by the tools of the Watt instance
+export const kMoveMessage = 'plt:lavoratore:durable-objects:move'
+
+// Why objects are moved, i.e. by whom
+const moveReasons = new Set(['command', 'drain', 'rebalance'])
 
 // As on Cloudflare: 6 retries with exponential backoff starting at 2 seconds
 const alarmMaxRetries = 6
@@ -111,6 +117,15 @@ class HostGateway extends RpcTarget {
 
   forwardedAlarmNamespace (keyId, className, id, scheduledTime, retryCount) {
     return this.#host.alarm(className, id, scheduledTime, retryCount, true, keyId)
+  }
+
+  // The steps of a move run in the thread owning the object, see moveObject()
+  evict (objectKey, token) {
+    return this.#host.evictObject(objectKey, token)
+  }
+
+  prepare (objectKey) {
+    return this.#host.prepareObject(objectKey)
   }
 }
 
@@ -281,6 +296,10 @@ export class DurableObjectHost {
     const messaging = getMessaging()
     messaging.handle(kDurableObjectMessage, ({ port }) => this.accept(port))
     this.#unsubscribeWorkers = messaging.onWorkersChange(() => this.#rebalance())
+
+    if (this.#cluster) {
+      messaging.handle(kMoveMessage, message => this.moveObject(message))
+    }
 
     // lavoratore-caposquadra asks for the options of the member when it restarts, and delivers the alarms it claims
     if (placement.caposquadra) {
@@ -745,6 +764,223 @@ export class DurableObjectHost {
     this.#local?.close()
   }
 
+  // Moves an object to another member, from the member it is placed on. The placement is rebound first, atomically with
+  // the checks of the target, then the object is stopped on its previous member (new events are refused, those in flight
+  // complete, the last writes are replicated and the lease released) and, with prepare, activated on the new one, so that
+  // it serves its next event without restoring first. Each step is idempotent: a move interrupted after the rebinding
+  // completes on its own, since the previous member cannot renew the lease anymore (see ValkeyRegistry), and the next
+  // event activates the object on the new member.
+  //
+  // The object is given by its key, or by its class (name or namespace key) and ID. Returns { outcome, ... }, where
+  // outcome is "moved", "unchanged" (the object was on the target already) or "refused" with a reason: "unplaced" (the
+  // object was never placed, or its member is dead), "moved" (it moved meanwhile), "dead", "draining" or "unhosted"
+  // (the target is not live, is draining, or does not host the namespace). A move needs the replica, which the new
+  // member restores the object from.
+  async moveObject ({ objectKey = null, className = null, keyId = null, id = null, to, reason = 'command', prepare = true }) {
+    const { placement } = this.#config
+
+    if (!this.#cluster) {
+      throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
+    }
+
+    if (!this.#replication || placement.orphanPolicy !== 'restore') {
+      throw new Error('Moving a Durable Object requires the "storage.replica" option and the "restore" orphan policy: without them, the new Watt instance would start the object with empty storage.')
+    }
+
+    if (typeof to !== 'string' || to.length === 0) {
+      throw new TypeError('The member to move the Durable Object to is required.')
+    }
+
+    // The reason is a label of the metrics
+    if (!moveReasons.has(reason)) {
+      throw new TypeError(`The reason of the move must be one of ${Array.from(moveReasons).join(', ')}.`)
+    }
+
+    let record = null
+
+    if (objectKey === null) {
+      record = keyId ? await this.#findRecordByKey(keyId) : await this.#findRecord(className)
+
+      if (!record) {
+        throw new TypeError(`The application "${this.#application}" has no Durable Object class named "${keyId ?? className}".`)
+      }
+
+      if (!isValidId(this.#key, id)) {
+        throw new TypeError('Invalid Durable Object ID.')
+      }
+
+      objectKey = objectKeyOf(this.#application, record.keyId, id)
+    } else {
+      record = await this.#findRecordByKey(objectKey.split('/')[1])
+    }
+
+    const namespace = record?.className ?? objectKey.split('/')[1]
+    const start = process.hrtime.bigint()
+    const refused = why => {
+      this.#metrics.moved(namespace, reason, 'refused')
+      this.#logger.info({ objectKey, to, reason, refused: why }, 'A Durable Object was not moved.')
+      return { outcome: 'refused', objectKey, to, reason: why }
+    }
+
+    try {
+      const from = await this.#registry.getDestination(objectKey)
+
+      if (!from) {
+        return refused('unplaced')
+      }
+
+      if (from.memberId === to) {
+        return { outcome: 'unchanged', objectKey, member: to }
+      }
+
+      const target = await this.#registry.getMember(to)
+
+      if (!target) {
+        return refused('dead')
+      }
+
+      const { outcome, token } = await this.#registry.rebindDestination(objectKey, from.memberId, to)
+
+      if (outcome !== 'rebound') {
+        return refused(outcome)
+      }
+
+      // From now on the object belongs to the target: callers with a stale placement learn it on their next call
+      this.#cluster.invalidate(objectKey)
+
+      // The steps run in the thread owning the object on each member: through the router on this member. The eviction
+      // names the activation to stop, with the token of its lease: delivered late, after the object moved back to the
+      // previous member and was activated there again, it changes nothing. Without a lease, there is nothing to stop,
+      // since the previous member cannot activate the object anymore.
+      let evicted = false
+
+      if (token !== null) {
+        try {
+          ;({ evicted } = this.#cluster.isSelf(from) ? await this.#router.evict(this.#application, objectKey, token) : await this.#cluster.evict(from, objectKey, token))
+        } catch (err) {
+          this.#logger.warn({ err: ensureLoggableError(err), objectKey, member: from.memberId }, 'Cannot stop a moved Durable Object on its previous member: it stops when its lease renewal is refused.')
+        }
+      }
+
+      let prepared = false
+
+      if (prepare) {
+        try {
+          const preparation = this.#cluster.isSelf(target) ? await this.#router.prepare(this.#application, objectKey) : await this.#cluster.prepare(target, objectKey)
+          prepared = preparation.prepared
+
+          if (!prepared) {
+            this.#logger.info({ objectKey, member: to, reason: preparation.reason }, 'A moved Durable Object was not activated on its new member: its next event activates it.')
+          }
+        } catch (err) {
+          this.#logger.warn({ err: ensureLoggableError(err), objectKey, member: to }, 'Cannot activate a moved Durable Object on its new member: its next event activates it.')
+        }
+      }
+
+      this.#metrics.moved(namespace, reason, 'moved', start)
+      this.#logger.info({ objectKey, from: from.memberId, to, reason, evicted, prepared }, 'Moved a Durable Object.')
+      return { outcome: 'moved', objectKey, from: from.memberId, to, evicted, prepared }
+    } catch (err) {
+      this.#metrics.moved(namespace, reason, 'failed')
+      throw err
+    }
+  }
+
+  // Stops an object which was moved to another member, in the thread owning it, see #evictMoved(). The token is the
+  // one of the lease held when the placement was rebound: an eviction delivered late, after the object moved back and
+  // was activated here again with a new lease, changes nothing. Returns { evicted } once the lease is released; false
+  // when the activation to stop was not found.
+  async evictObject (objectKey, token) {
+    this.#cluster?.invalidate(objectKey)
+
+    const instance = this.#instances.get(objectKey)
+
+    if (!instance) {
+      const record = this.#hibernations.get(objectKey)
+
+      if (!record?.hibernated || record.token !== token) {
+        return { evicted: false }
+      }
+
+      await this.#dropHibernation(record)
+      return { evicted: true }
+    }
+
+    if (instance.token !== token) {
+      return { evicted: false }
+    }
+
+    await this.#evictMoved(instance)
+    return { evicted: true }
+  }
+
+  // Stops an instance whose object was moved to another member: new events are refused and retried by the callers on
+  // the new member, those in flight complete within the validity of the lease, which cannot be renewed anymore (see
+  // ValkeyRegistry), then the hibernatable WebSockets are closed with 1012, the last writes are replicated and the lease
+  // released. Called by the move, and by the lease renewal when the move did not reach this member. Resolves once the
+  // lease is released.
+  #evictMoved (instance) {
+    if (instance.evicting) {
+      return instance.evicting
+    }
+
+    instance.draining = true
+    instance.drainReason = 'moved'
+
+    instance.evicting = (async () => {
+      if (!instance.closing) {
+        const validity = Math.max(instance.leaseValidUntil - Date.now(), 0)
+        await Promise.race([instance.idle(), sleep(validity, null, { ref: false })])
+        this.#evict(instance, 'moved')
+      }
+
+      await instance.closed
+      await instance.releasing
+    })()
+
+    return instance.evicting
+  }
+
+  // Activates an object which was moved to this member, in the thread owning it, so that it serves its next event
+  // without restoring first. Returns { prepared }: false when this deployment does not host its namespace, or when the
+  // activation failed, in which case the next event activates it as usual.
+  async prepareObject (objectKey) {
+    if (this.#closing) {
+      return { prepared: false, reason: 'closing' }
+    }
+
+    const [, keyId, id] = objectKey.split('/')
+    const record = await this.#findRecordByKey(keyId)
+
+    if (!record) {
+      return { prepared: false, reason: 'unhosted' }
+    }
+
+    if (!this.#isOwner(id)) {
+      return { prepared: false, reason: 'thread' }
+    }
+
+    let instance = this.#instances.get(objectKey)
+
+    while (instance?.closing) {
+      await instance.closed
+      instance = this.#instances.get(objectKey)
+    }
+
+    if (instance?.draining) {
+      return { prepared: false, reason: 'draining' }
+    }
+
+    instance ??= this.#activate(record, id, undefined, objectKey)
+
+    try {
+      await instance.ready
+      return { prepared: true }
+    } catch (err) {
+      return { prepared: false, reason: err.message }
+    }
+  }
+
   // Returns the local instance of the object, or { owner, objectKey } when another member owns it
   async #getInstance (className, id, name, forwarded, keyId = null) {
     if (this.#closing) {
@@ -775,7 +1011,7 @@ export class DurableObjectHost {
       throw new TypeError('Invalid Durable Object ID.')
     }
 
-    const key = objectKey(this.#application, record.keyId, id)
+    const key = objectKeyOf(this.#application, record.keyId, id)
 
     if (!this.#isOwner(id)) {
       throw notOwner(key)
@@ -837,7 +1073,7 @@ export class DurableObjectHost {
       throw new TypeError('Invalid Durable Object ID.')
     }
 
-    const key = objectKey(this.#application, keyId, id)
+    const key = objectKeyOf(this.#application, keyId, id)
 
     if (this.#cluster) {
       if (!forwarded) {
@@ -884,7 +1120,7 @@ export class DurableObjectHost {
       limits: this.#config.limits,
       metrics: this.#metrics,
       logger: this.#logger,
-      onIdle: instance => this.#evict(instance, instance.draining ? 'rebalance' : 'idle'),
+      onIdle: instance => this.#evict(instance, instance.draining ? instance.drainReason : 'idle'),
       onReset: (instance, reason, err) => {
         if (!err.notStarted) {
           this.#logger.warn({ err: ensureLoggableError(err), objectKey: instance.objectKey }, 'Resetting a Durable Object.')
@@ -915,6 +1151,7 @@ export class DurableObjectHost {
         const owner = await this.#resolveOwner(key, true)
 
         if (!this.#cluster.isSelf(owner)) {
+          this.#cluster.invalidate(key)
           throw misrouted(key, owner.memberId)
         }
       }
@@ -973,10 +1210,16 @@ export class DurableObjectHost {
       let lease
 
       try {
-        lease = await this.#registry.acquireLease(instance.objectKey, this.#owner, leaseTtl)
+        lease = await this.#registry.acquireLease(instance.objectKey, this.#owner, leaseTtl, this.#memberId)
       } catch (err) {
         // The cause is not attached, since errors are serialized across Cap'n Web sessions
         throw unavailable(`Cannot acquire the lease of the Durable Object "${instance.objectKey}": ${err.message}`, true)
+      }
+
+      // The object was moved to another member between the resolution and the lease
+      if (lease.misrouted) {
+        this.#cluster?.invalidate(instance.objectKey)
+        throw misrouted(instance.objectKey)
       }
 
       if (lease.token !== undefined) {
@@ -1098,6 +1341,7 @@ export class DurableObjectHost {
         const releasing = hibernate ? this.#replicateLast(instance) : this.#release(instance)
         this.#releasing.add(releasing)
         releasing.finally(() => this.#releasing.delete(releasing))
+        instance.releasing = releasing
 
         if (hibernate) {
           record.hibernated = true
@@ -1143,14 +1387,14 @@ export class DurableObjectHost {
   }
 
   // Closes the WebSockets of an object whose ownership the host gives up, with 1012 as on Cloudflare, and releases the
-  // lease if the object was hibernated
+  // lease if the object was hibernated. Returns the release, or null.
   #dropHibernation (record) {
     if (this.#hibernations.get(record.objectKey) === record) {
       this.#hibernations.delete(record.objectKey)
     }
 
     if (record.dropped) {
-      return
+      return null
     }
 
     record.close(1012, 'Durable Object reset')
@@ -1161,7 +1405,10 @@ export class DurableObjectHost {
       const releasing = Promise.resolve(record.releasing).then(() => this.#releaseLease(record.objectKey))
       this.#releasing.add(releasing)
       releasing.finally(() => this.#releasing.delete(releasing))
+      return releasing
     }
+
+    return null
   }
 
   // Delivers the events of hibernatable WebSockets through the input and output gates of the instance, activating it
@@ -1283,13 +1530,14 @@ export class DurableObjectHost {
     }
 
     const renewedAt = Date.now()
-    let owned
+    let renewed
+    let moved
 
     this.#renewing = true
     this.#lastRenewal = renewedAt
 
     try {
-      owned = await this.#registry.renewLeases(this.#owner, leaseTtl, instances.map(instance => instance.objectKey))
+      ;({ renewed, moved } = await this.#registry.renewLeases(this.#owner, leaseTtl, instances.map(instance => instance.objectKey), this.#memberId))
     } catch (err) {
       // The instances stop writing on their own once the lease could have expired
       this.#logger.error({ err: ensureLoggableError(err) }, 'Cannot renew the leases of the Durable Objects.')
@@ -1303,8 +1551,15 @@ export class DurableObjectHost {
         continue
       }
 
-      if (owned.has(instance.objectKey)) {
+      if (renewed.has(instance.objectKey)) {
         instance.leaseValidUntil = Math.max(instance.leaseValidUntil, renewedAt + leaseTtl - leaseTtl / 5)
+      } else if (moved.has(instance.objectKey)) {
+        // The object moved to another member, and the move did not reach this thread (yet): the lease is still held, so
+        // the activation holding it is stopped as the move would, rather than reset. The activation is resolved again,
+        // by the token of the lease: a hibernated object might have been activated again while the renewal was pending
+        this.evictObject(instance.objectKey, instance.token).catch(err => {
+          this.#logger.error({ err: ensureLoggableError(err), objectKey: instance.objectKey }, 'Cannot stop a moved Durable Object.')
+        })
       } else {
         instance.fail(ownershipLost(instance.objectKey), 'lease_lost')
       }

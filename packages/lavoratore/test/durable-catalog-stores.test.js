@@ -151,7 +151,7 @@ test('Valkey deletes the destinations, leases, fences and alarms of a namespace'
   strictEqual(await registry.getAlarm('app/ns1/a'), undefined)
   strictEqual((await registry.getAlarm('app/ns10/a')).retry, 0)
   strictEqual(await redis.exists(`${keyPrefix}:app:destination:app/ns10/a`), 1)
-  strictEqual((await registry.acquireLease('app/ns10/a', 'other', 10000)).owner, 'owner')
+  strictEqual((await registry.acquireLease('app/ns10/a', 'other', 10000, 'member')).owner, 'owner')
 
   await redis.del(...(await redis.keys(`${keyPrefix}:*`)))
 })

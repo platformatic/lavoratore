@@ -8,6 +8,22 @@ export default {
       return env.COUNTER.getByName(name).fetch(request)
     }
 
+    // Moves a counter to another member, as the tools of the Watt instance do
+    if (kind === 'move') {
+      try {
+        const className = url.searchParams.get('class') ?? 'Counter'
+        const result = await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:durable-objects:move', {
+          className,
+          id: (className === 'Alarmed' ? env.ALARM : env.COUNTER).idFromName(name).toString(),
+          to: url.searchParams.get('to')
+        })
+
+        return Response.json(result)
+      } catch (err) {
+        return Response.json({ code: err.code, message: err.message }, { status: 400 })
+      }
+    }
+
     try {
       switch (`${kind}/${action}`) {
         case 'counter/increment':

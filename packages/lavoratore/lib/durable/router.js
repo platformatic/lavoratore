@@ -9,6 +9,11 @@ import { relayResult } from './websocket.js'
 
 export const kDurableObjectMessage = 'plt:lavoratore:do'
 
+// The ID of an object key, "<application>/<namespace key>/<id>"
+function idOf (objectKey) {
+  return objectKey.slice(objectKey.lastIndexOf('/') + 1)
+}
+
 // The cause is not attached: errors are serialized across Cap'n Web sessions, and its properties might not be
 // serializable
 function connectionError (application, cause) {
@@ -68,6 +73,15 @@ export class DurableObjectRouter {
 
       return forwarded ? gateway.forwardedAlarm(className, id, scheduledTime, retryCount) : gateway.alarm(className, id, scheduledTime, retryCount)
     })
+  }
+
+  // The steps of a move, delivered to the thread owning the object in this member (see DurableObjectHost.moveObject())
+  evict (application, objectKey, token) {
+    return this.#call(application, idOf(objectKey), false, gateway => gateway.evict(objectKey, token))
+  }
+
+  prepare (application, objectKey) {
+    return this.#call(application, idOf(objectKey), false, gateway => gateway.prepare(objectKey))
   }
 
   close () {

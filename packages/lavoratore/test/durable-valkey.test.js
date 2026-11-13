@@ -46,8 +46,8 @@ test('Valkey leases are exclusive and fenced', { skip }, async t => {
 
   // Renewals report the leases the owner still holds
   await registry.acquireLease('other', 'a', 1000)
-  deepStrictEqual(await registry.renewLeases('a', 1000, ['object', 'other', 'missing']), new Set(['object', 'other']))
-  deepStrictEqual(await registry.renewLeases('b', 1000, ['object']), new Set())
+  deepStrictEqual(await registry.renewLeases('a', 1000, ['object', 'other', 'missing']), { renewed: new Set(['object', 'other']), moved: new Set() })
+  deepStrictEqual(await registry.renewLeases('b', 1000, ['object']), { renewed: new Set(), moved: new Set() })
 
   // The fencing counter can be moved past a token found in a database, by the owner only
   strictEqual(await registry.raiseFence('object', 'b', 10), null)
@@ -222,4 +222,90 @@ test('Valkey destinations of dead members are reassigned only on request', { ski
 
   deepStrictEqual(await b.resolve('object', true), { memberId: 'b', address: 'ws://b', reassigned: true, previous: ['a'] })
   deepStrictEqual(await a.resolve('object', false), { memberId: 'b', address: 'ws://b', reassigned: false, previous: null })
+})
+
+test('Valkey moves the placement of an object to an eligible member only, and only from its current member', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const registry = createRegistry(t, { keyPrefix })
+  const redis = new Redis(url)
+  t.after(() => redis.quit())
+
+  // a and b host ns1, c advertises nothing (an older version), d hosts ns2 only, e is draining
+  for (const [memberId, namespaces] of [['a', ['ns1']], ['b', ['ns1']], ['c', null], ['d', ['ns2']], ['e', ['ns1']]]) {
+    if (namespaces) {
+      await registry.setMemberNamespaces(memberId, namespaces)
+    }
+
+    await registry.member({ memberId, address: `ws://${memberId}`, ttl: 60, getLoad: () => 0 }).heartbeat()
+  }
+
+  await redis.hset(`${keyPrefix}:app:member:e`, 'draining', '1')
+
+  strictEqual(await registry.getDestination('app/ns1/1'), null)
+  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'a', 'b'), { outcome: 'moved', token: null })
+
+  await redis.sadd(`${keyPrefix}:app:destination:app/ns1/1`, 'a')
+  deepStrictEqual(await registry.getDestination('app/ns1/1'), { memberId: 'a', address: 'ws://a' })
+  deepStrictEqual(await registry.getMember('b'), { memberId: 'b', address: 'ws://b', namespaces: ['ns1'], draining: false })
+  deepStrictEqual(await registry.getMember('e'), { memberId: 'e', address: 'ws://e', namespaces: ['ns1'], draining: true })
+  strictEqual(await registry.getMember('missing'), null)
+
+  strictEqual((await registry.rebindDestination('app/ns1/1', 'b', 'c')).outcome, 'moved')
+  strictEqual((await registry.rebindDestination('app/ns1/1', 'a', 'missing')).outcome, 'dead')
+  strictEqual((await registry.rebindDestination('app/ns1/1', 'a', 'd')).outcome, 'unhosted')
+  strictEqual((await registry.rebindDestination('app/ns1/1', 'a', 'e')).outcome, 'draining')
+  deepStrictEqual(await registry.getDestination('app/ns1/1'), { memberId: 'a', address: 'ws://a' })
+
+  // The token of the lease held when the placement is rebound identifies the activation to stop
+  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'a', 'b'), { outcome: 'rebound', token: null })
+  deepStrictEqual(await registry.getDestination('app/ns1/1'), { memberId: 'b', address: 'ws://b' })
+  deepStrictEqual(await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000), { token: 1 })
+  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'b', 'c'), { outcome: 'rebound', token: 1 })
+  strictEqual((await registry.resolve('app/ns1/1', false)).memberId, 'c')
+  await registry.releaseLease('app/ns1/1', 'b#0#1#1')
+
+  // Draining members receive no new objects
+  await registry.setMemberNamespaces('a', [])
+  await registry.setMemberNamespaces('b', [])
+  await sleep(1100)
+
+  for (let i = 0; i < 6; i++) {
+    strictEqual((await registry.resolve(`app/ns1/new-${i}`, false)).memberId, 'c')
+  }
+})
+
+test('Valkey leases follow the placement of the objects', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const registry = createRegistry(t, { keyPrefix })
+  const redis = new Redis(url)
+  t.after(() => redis.quit())
+
+  for (const memberId of ['a', 'b']) {
+    await registry.member({ memberId, address: `ws://${memberId}`, ttl: 60, getLoad: () => 0 }).heartbeat()
+  }
+
+  // An object which is not placed can be leased by anyone, as with the local placement
+  deepStrictEqual(await registry.acquireLease('app/ns1/free', 'a#0#1#1', 1000), { token: 1 })
+
+  await redis.sadd(`${keyPrefix}:app:destination:app/ns1/1`, 'a')
+  deepStrictEqual(await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000), { misrouted: true })
+  deepStrictEqual(await registry.acquireLease('app/ns1/1', 'a#0#1#1', 1000), { token: 1 })
+  deepStrictEqual(await registry.renewLeases('a#0#1#1', 1000, ['app/ns1/1', 'app/ns1/free']), { renewed: new Set(['app/ns1/1', 'app/ns1/free']), moved: new Set() })
+
+  // Once the object moves, the lease is not extended, but reported as moved and kept until its owner releases it: the
+  // new member waits for the release, or for the expiry
+  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'a', 'b'), { outcome: 'rebound', token: 1 })
+  deepStrictEqual(await registry.renewLeases('a#0#1#1', 1000, ['app/ns1/1', 'app/ns1/free']), { renewed: new Set(['app/ns1/free']), moved: new Set(['app/ns1/1']) })
+  deepStrictEqual(await registry.acquireLease('app/ns1/1', 'a#0#1#1', 1000), { misrouted: true })
+  strictEqual((await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000)).owner, 'a#0#1#1')
+  deepStrictEqual(await registry.getLease('app/ns1/1'), { owner: 'a#0#1#1', token: 1 })
+  deepStrictEqual(await registry.renewLeases('b#0#1#1', 1000, ['app/ns1/1']), { renewed: new Set(), moved: new Set() })
+
+  await registry.releaseLease('app/ns1/1', 'a#0#1#1')
+  strictEqual(await registry.getLease('app/ns1/1'), null)
+  deepStrictEqual(await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000), { token: 2 })
+
+  // The member is given explicitly by the hosts, and derived from the owner otherwise
+  deepStrictEqual(await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000, 'b'), { token: 2 })
+  deepStrictEqual(await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000, 'a'), { misrouted: true })
 })
