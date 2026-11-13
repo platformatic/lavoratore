@@ -3,3 +3,6 @@ package-lock.json
 coverage
 **/.wrangler
 **/.lavoratore
+
+# Local registries created by test fixtures started without a storage path
+registry.db
