@@ -1,8 +1,47 @@
 import { kMetadata } from '@platformatic/foundation'
 import { needsDurableObjects, resolveDurableObjectsConfig } from './durable/config.js'
+import { idFromName, isValidId, objectKey as objectKeyOf } from './durable/ids.js'
+import { Mover } from './durable/move.js'
 import { rebuildAlarmIndex } from './durable/rebuild.js'
-import { applyCatalog, catalogStatus } from './durable/status.js'
+import { applyCatalog, catalogStatus, loadCatalog } from './durable/status.js'
 import { loadWranglerConfig } from './wrangler.js'
+
+// Why a move was refused, see performMove()
+const refusals = {
+  unplaced: 'it was never activated, or the member it is on is not live',
+  moved: 'it moved meanwhile',
+  dead: to => `the member "${to}" is not live`,
+  draining: to => `the member "${to}" is draining`,
+  unhosted: to => `the member "${to}" does not host its class`
+}
+
+function describeRefusal (reason, to) {
+  const refusal = refusals[reason]
+  return typeof refusal === 'function' ? refusal(to) : (refusal ?? reason)
+}
+
+function describeMove ({ evicted, prepared }, to) {
+  const activation = prepared ? `activated on "${to}"` : `not activated on "${to}" yet: its next event activates it`
+  return evicted ? `stopped on its previous member and ${activation}` : `not active on its previous member, ${activation}`
+}
+
+// The namespace key of a class, by its current name or a previous one. The catalog decides, as for the running Watt
+// instances: the records of the configuration are provisional, computed as if the catalog was empty, and differ from
+// it for a class created again (a new generation) or renamed (the key of the original name). Without a catalog yet,
+// the configuration is all there is.
+async function findKeyId (config, className, logger) {
+  const { document } = await loadCatalog(config, { logger })
+
+  if (document) {
+    // By the current names first: a previous name of a class can be the current name of another, created after the
+    // rename, which is the one the applications reach by that name
+    const live = document.namespaces.filter(namespace => namespace.state === 'live')
+    const namespace = live.find(namespace => namespace.name === className) ?? live.find(namespace => namespace.aliases?.includes(className))
+    return namespace?.keyId ?? null
+  }
+
+  return config.aliases.get(className)?.keyId ?? null
+}
 
 // Resolves the Durable Objects configuration of an application as its threads do, with what it was resolved from
 async function loadApplication (application, configFile) {
@@ -82,6 +121,161 @@ async function rebuildAlarms (logger, configFile, _args, { application, logFatal
   logger.info(`Scanned ${objects} Durable Objects of the application "${application.id}": ${alarms} with an alarm, ${rebuilt} index entries rebuilt.`)
 }
 
+// wattpm <application>:durable-objects:move
+async function move (logger, configFile, args, { application, parseArgs, logFatalError }) {
+  const config = await loadDurableObjectsConfig(application.id, configFile)
+
+  if (!config) {
+    logFatalError(logger, `The application "${application.id}" has no Durable Objects.`)
+    return
+  }
+
+  let values
+
+  try {
+    ;({ values } = parseArgs({
+      args,
+      options: {
+        class: { type: 'string' },
+        name: { type: 'string' },
+        id: { type: 'string' },
+        to: { type: 'string' },
+        from: { type: 'string' },
+        limit: { type: 'string' },
+        prepare: { type: 'boolean', default: true }
+      },
+      allowNegative: true,
+      strict: true
+    }))
+  } catch (err) {
+    logFatalError(logger, err.message)
+    return
+  }
+
+  const usage = `Usage: ${application.id}:durable-objects:move --class <name> (--name <object name> | --id <id>) --to <memberId>, or --from <memberId> [--to <memberId>] [--limit <n>]`
+  const single = values.class !== undefined || values.name !== undefined || values.id !== undefined
+
+  if (single === (values.from !== undefined) || (single && (values.class === undefined || (values.name === undefined) === (values.id === undefined) || values.to === undefined))) {
+    logFatalError(logger, usage)
+    return
+  }
+
+  const limit = values.limit === undefined ? Infinity : Number(values.limit)
+
+  if (!(Number.isInteger(limit) && limit > 0) && limit !== Infinity) {
+    logFatalError(logger, 'The limit must be a positive integer.')
+    return
+  }
+
+  if (config.placement.type !== 'coordinator') {
+    logFatalError(logger, 'Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
+    return
+  }
+
+  if (!config.replication || config.placement.orphanPolicy !== 'restore') {
+    logFatalError(logger, 'Moving a Durable Object requires the "storage.replica" option and the "restore" orphan policy: without them, the new Watt instance would start the object with empty storage.')
+    return
+  }
+
+  const { prepare } = values
+  const mover = new Mover(config, { logger })
+
+  try {
+    if (values.from !== undefined) {
+      const { from, to = null } = values
+      const objectKeys = await mover.placedOn(from, limit)
+      let moved = 0
+      let refused = 0
+
+      for (const objectKey of objectKeys) {
+        const target = to ?? (await mover.pickTarget(objectKey, from))?.memberId
+
+        if (!target) {
+          logger.warn(`The Durable Object ${objectKey} was not moved: no other live member hosts its class.`)
+          refused++
+          continue
+        }
+
+        // The object is moved from the member it was found on: moved meanwhile by someone else, it is left alone
+        const result = await mover.moveObject(objectKey, target, { prepare, from })
+
+        if (result.outcome === 'moved') {
+          logger.info(`Moved the Durable Object ${objectKey} from "${from}" to "${target}": ${describeMove(result, target)}.`)
+          moved++
+        } else if (result.outcome === 'refused') {
+          logger.warn(`The Durable Object ${objectKey} was not moved to "${target}": ${describeRefusal(result.reason, target)}.`)
+          refused++
+        }
+      }
+
+      logger.info(`Moved ${moved} of the ${objectKeys.length} Durable Objects of the application "${application.id}" placed on the member "${from}"${limit === Infinity ? '' : ` (up to ${limit})`}: ${refused} not moved.`)
+
+      if (refused > 0) {
+        logFatalError(logger, `${refused} Durable Objects were not moved.`)
+      }
+
+      return
+    }
+
+    const key = config.getApplicationKey(application.id)
+    const keyId = await findKeyId(config, values.class, logger)
+
+    if (!keyId) {
+      logFatalError(logger, `The application "${application.id}" has no Durable Object class named "${values.class}".`)
+      return
+    }
+
+    if (values.id !== undefined && !isValidId(key, values.id)) {
+      logFatalError(logger, `The ID "${values.id}" is not a valid Durable Object ID of the application "${application.id}".`)
+      return
+    }
+
+    const id = values.id ?? idFromName(key, values.name)
+    const objectKey = objectKeyOf(application.id, keyId, id)
+    const label = `"${values.class}" ${values.name !== undefined ? `named "${values.name}"` : `with ID ${id}`} (${objectKey})`
+    const result = await mover.moveObject(objectKey, values.to, { prepare })
+
+    switch (result.outcome) {
+      case 'moved':
+        logger.info(`Moved the Durable Object ${label} from "${result.from}" to "${result.to}": ${describeMove(result, result.to)}.`)
+        break
+      case 'unchanged':
+        logger.info(`The Durable Object ${label} is on the member "${result.member}" already.`)
+        break
+      default:
+        logFatalError(logger, `The Durable Object ${label} was not moved to "${values.to}": ${describeRefusal(result.reason, values.to)}.`)
+    }
+  } finally {
+    await mover.close()
+  }
+}
+
+// The live members of the application, with the objects placed on each (wattpm <application>:durable-objects:status)
+async function logMembers (logger, config, application) {
+  const mover = new Mover(config, { logger })
+  let members
+
+  try {
+    members = await mover.members()
+  } catch (err) {
+    logger.warn(`Cannot list the members of the application "${application}": ${err.message}`)
+    return
+  } finally {
+    await mover.close()
+  }
+
+  if (members.length === 0) {
+    logger.info(`The application "${application}" has no live member.`)
+    return
+  }
+
+  logger.info(`Live members of the application "${application}":`)
+
+  for (const { memberId, address, load, objects, draining } of members.sort((a, b) => a.memberId.localeCompare(b.memberId))) {
+    logger.info(`  ${memberId}: ${address}, load ${load}, ${objects} Durable Objects${draining ? ', draining' : ''}`)
+  }
+}
+
 // wattpm <application>:durable-objects:status
 async function status (logger, configFile, _args, { application, logFatalError }) {
   const config = await loadDurableObjectsConfig(application.id, configFile)
@@ -123,6 +317,10 @@ async function status (logger, configFile, _args, { application, logFatalError }
   if (result.error) {
     logger.error(`This configuration is invalid against the catalog: ${result.error}`)
   }
+
+  if (config.placement.type === 'coordinator') {
+    await logMembers(logger, config, application.id)
+  }
 }
 
 // The commands of the application, run by wattpm (see loadApplicationsCommands in @platformatic/runtime)
@@ -130,10 +328,26 @@ export function createCommands (id) {
   const command = `${id}:durable-objects:rebuild-alarms`
   const statusCommand = `${id}:durable-objects:status`
   const applyCommand = `${id}:durable-objects:apply`
+  const moveCommand = `${id}:durable-objects:move`
 
   return {
-    commands: { [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply },
+    commands: { [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply, [moveCommand]: move },
     help: {
+      [moveCommand]: {
+        usage: `${moveCommand} --class <name> (--name <object name> | --id <id>) --to <memberId>, or ${moveCommand} --from <memberId> [--to <memberId>] [--limit <n>]`,
+        description: 'Move Durable Objects to another Watt instance, with the coordinator placement and a replica',
+        footer: `
+The first form moves one object, given by its class and its name or ID, to the
+member with the given ID, which must be live, host the class and not be draining.
+The second moves the objects placed on a member, up to the limit, to the given
+member or to members chosen by the strategy of the placement. The objects keep
+their data and pending events: the previous member stops them once their events
+in flight complete, and the new one activates them, unless --no-prepare is given,
+in which case their next event activates them. The member the objects are moved
+from keeps receiving new objects. The command exits with an error when an object
+was not moved.
+`
+      },
       [applyCommand]: {
         usage: applyCommand,
         description: 'Apply the renames and deletions of the Durable Object classes, before rolling out a deployment',
@@ -153,6 +367,8 @@ deleted classes. Deployments can then roll out in any order.
 Lists the classes the application ever had, with their state and generation, the
 deletions whose cleanup is pending, the entries of the exports which are applied
 and can be removed, and the changes the configuration would apply if deployed.
+With the coordinator placement, it lists the live members too, with their load
+and the number of objects placed on each.
 `
       },
       [command]: {

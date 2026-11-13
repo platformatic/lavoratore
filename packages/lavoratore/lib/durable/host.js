@@ -15,6 +15,7 @@ import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
 import { Instance } from './instance.js'
+import { performMove } from './move.js'
 import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
@@ -764,18 +765,9 @@ export class DurableObjectHost {
     this.#local?.close()
   }
 
-  // Moves an object to another member, from the member it is placed on. The placement is rebound first, atomically with
-  // the checks of the target, then the object is stopped on its previous member (new events are refused, those in flight
-  // complete, the last writes are replicated and the lease released) and, with prepare, activated on the new one, so that
-  // it serves its next event without restoring first. Each step is idempotent: a move interrupted after the rebinding
-  // completes on its own, since the previous member cannot renew the lease anymore (see ValkeyRegistry), and the next
-  // event activates the object on the new member.
-  //
-  // The object is given by its key, or by its class (name or namespace key) and ID. Returns { outcome, ... }, where
-  // outcome is "moved", "unchanged" (the object was on the target already) or "refused" with a reason: "unplaced" (the
-  // object was never placed, or its member is dead), "moved" (it moved meanwhile), "dead", "draining" or "unhosted"
-  // (the target is not live, is draining, or does not host the namespace). A move needs the replica, which the new
-  // member restores the object from.
+  // Moves an object to another member, from the member it is placed on, see performMove(). The object is given by its
+  // key, or by its class (name or namespace key) and ID. A move needs the replica, which the new member restores the
+  // object from.
   async moveObject ({ objectKey = null, className = null, keyId = null, id = null, to, reason = 'command', prepare = true }) {
     const { placement } = this.#config
 
@@ -816,74 +808,32 @@ export class DurableObjectHost {
 
     const namespace = record?.className ?? objectKey.split('/')[1]
     const start = process.hrtime.bigint()
-    const refused = why => {
-      this.#metrics.moved(namespace, reason, 'refused')
-      this.#logger.info({ objectKey, to, reason, refused: why }, 'A Durable Object was not moved.')
-      return { outcome: 'refused', objectKey, to, reason: why }
-    }
+    let result
 
     try {
-      const from = await this.#registry.getDestination(objectKey)
-
-      if (!from) {
-        return refused('unplaced')
-      }
-
-      if (from.memberId === to) {
-        return { outcome: 'unchanged', objectKey, member: to }
-      }
-
-      const target = await this.#registry.getMember(to)
-
-      if (!target) {
-        return refused('dead')
-      }
-
-      const { outcome, token } = await this.#registry.rebindDestination(objectKey, from.memberId, to)
-
-      if (outcome !== 'rebound') {
-        return refused(outcome)
-      }
-
-      // From now on the object belongs to the target: callers with a stale placement learn it on their next call
-      this.#cluster.invalidate(objectKey)
-
-      // The steps run in the thread owning the object on each member: through the router on this member. The eviction
-      // names the activation to stop, with the token of its lease: delivered late, after the object moved back to the
-      // previous member and was activated there again, it changes nothing. Without a lease, there is nothing to stop,
-      // since the previous member cannot activate the object anymore.
-      let evicted = false
-
-      if (token !== null) {
-        try {
-          ;({ evicted } = this.#cluster.isSelf(from) ? await this.#router.evict(this.#application, objectKey, token) : await this.#cluster.evict(from, objectKey, token))
-        } catch (err) {
-          this.#logger.warn({ err: ensureLoggableError(err), objectKey, member: from.memberId }, 'Cannot stop a moved Durable Object on its previous member: it stops when its lease renewal is refused.')
-        }
-      }
-
-      let prepared = false
-
-      if (prepare) {
-        try {
-          const preparation = this.#cluster.isSelf(target) ? await this.#router.prepare(this.#application, objectKey) : await this.#cluster.prepare(target, objectKey)
-          prepared = preparation.prepared
-
-          if (!prepared) {
-            this.#logger.info({ objectKey, member: to, reason: preparation.reason }, 'A moved Durable Object was not activated on its new member: its next event activates it.')
-          }
-        } catch (err) {
-          this.#logger.warn({ err: ensureLoggableError(err), objectKey, member: to }, 'Cannot activate a moved Durable Object on its new member: its next event activates it.')
-        }
-      }
-
-      this.#metrics.moved(namespace, reason, 'moved', start)
-      this.#logger.info({ objectKey, from: from.memberId, to, reason, evicted, prepared }, 'Moved a Durable Object.')
-      return { outcome: 'moved', objectKey, from: from.memberId, to, evicted, prepared }
+      result = await performMove({
+        registry: this.#registry,
+        objectKey,
+        to,
+        prepare,
+        reason,
+        logger: this.#logger,
+        // From now on the object belongs to the target: callers with a stale placement learn it on their next call
+        rebound: () => this.#cluster.invalidate(objectKey),
+        // The steps run in the thread owning the object on each member: through the router on this member
+        evict: (from, token) => (this.#cluster.isSelf(from) ? this.#router.evict(this.#application, objectKey, token) : this.#cluster.evict(from, objectKey, token)),
+        activate: target => (this.#cluster.isSelf(target) ? this.#router.prepare(this.#application, objectKey) : this.#cluster.prepare(target, objectKey))
+      })
     } catch (err) {
       this.#metrics.moved(namespace, reason, 'failed')
       throw err
     }
+
+    if (result.outcome !== 'unchanged') {
+      this.#metrics.moved(namespace, reason, result.outcome, result.outcome === 'moved' ? start : null)
+    }
+
+    return result
   }
 
   // Stops an object which was moved to another member, in the thread owning it, see #evictMoved(). The token is the

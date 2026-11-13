@@ -1,0 +1,10 @@
+// After ChatRoom was renamed to Room, a new ChatRoom is created
+{
+  "name": "objects",
+  "main": "src/v7.js",
+  "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room" }, { "name": "CHAT", "class_name": "ChatRoom" }] },
+  "exports": {
+    "Room": { "type": "durable-object", "storage": "sqlite" },
+    "ChatRoom": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

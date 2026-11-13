@@ -246,6 +246,7 @@ export class ValkeyRegistry {
   #namespaces
   #namespacesAt
   #namespacesLoading
+  #strategy
 
   constructor ({ url, redis, keyPrefix, application, strategy, commandTimeout, logger }) {
     this.#prefix = `${keyPrefix}:${application}`
@@ -269,7 +270,8 @@ export class ValkeyRegistry {
     this.#namespacesLoading = null
 
     // ClusterNode caches the owners, and only logs reassignments once
-    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy: new NamespaceStrategy(strategy, this.#namespaces), cache: false })
+    this.#strategy = new NamespaceStrategy(strategy, this.#namespaces)
+    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy: this.#strategy, cache: false })
   }
 
   // Commands must fail quickly when Valkey is unreachable: lease renewals cannot wait longer than the lease
@@ -477,6 +479,54 @@ export class ValkeyRegistry {
     const keyId = objectKey.split('/')[1]
     const [outcome, token = 0] = await this.#redis.doRebindDestination(this.#destinationKey(objectKey), this.#memberKey(to), this.#leaseKey(objectKey), from, to, keyId)
     return { outcome, token: token || null }
+  }
+
+  // The placements of the objects of the application, as { objectKey, memberIds }, read with SCAN: for the tools which
+  // run outside the Watt instances, until the objects of each member are indexed
+  async * destinations () {
+    const prefix = `${this.#prefix}:destination:`
+    const seen = new Set()
+    let cursor = '0'
+
+    do {
+      const [next, keys] = await this.#redis.scan(cursor, 'MATCH', `${escapeGlob(prefix)}*`, 'COUNT', 500)
+      cursor = next
+
+      // SCAN can return a key more than once
+      const fresh = keys.filter(key => !seen.has(key))
+
+      if (fresh.length === 0) {
+        continue
+      }
+
+      const pipeline = this.#redis.pipeline()
+
+      for (const key of fresh) {
+        seen.add(key)
+        pipeline.smembers(key)
+      }
+
+      const results = await pipeline.exec()
+
+      for (let i = 0; i < fresh.length; i++) {
+        const [err, memberIds] = results[i]
+
+        if (err) {
+          throw err
+        }
+
+        yield { objectKey: fresh[i].slice(prefix.length), memberIds }
+      }
+    } while (cursor !== '0')
+  }
+
+  // Picks the member a new object would be placed on, with the strategy, among the live members other than the excluded
+  // ones: the members which do not host the namespace of the object, and the draining ones, are never picked. Returns
+  // { memberId, address, load }, or null.
+  async pickMember (objectKey, exclude = []) {
+    await this.#loadNamespaces()
+    const candidates = (await this.listLiveMembers()).filter(member => !exclude.includes(member.memberId))
+    return this.#strategy.pick(candidates, { destinationId: objectKey }) ?? null
   }
 
   // Writes the namespaces a member hosts in its record, see NamespaceStrategy. Written before the heartbeat which makes

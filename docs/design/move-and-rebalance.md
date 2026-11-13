@@ -380,8 +380,12 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
    enforce the minimum writer version and legacy write-access revocation before activation. Test every destination
    mutation, existing destinations, single-member backfill, concurrent moves and the mixed-version gate. After
    backfill, attempt a delayed legacy start and a rollback below the minimum: neither may write destinations.
-3. **Optional commands.** Add move and member counts in status through `commands.js`. Test via
-   `loadApplicationsCommands`, including full-member drain versus a limited move.
+3. **Optional commands.** Done in this branch: `durable-objects:move` in `commands.js`, with the single-object and
+   the `--from` forms, and the live members with their object counts in `durable-objects:status`. The command runs
+   the shared steps of `lib/durable/move.js` from outside the Watt instances, with a `ClusterNode` which advertises
+   no membership. Without the owned index, the objects of a member are found by scanning the destinations, and
+   `--from` without `--limit` moves the objects found rather than draining the member: the drain, which sets
+   `draining=1` first and reports `drained`, comes with task 4. Tested via `loadApplicationsCommands`.
 4. **Drain.** Add the member flag, on-demand rebind without a lease, bounded shutdown drain, message and statuses.
    Test active and idle handover without membership expiry, interrupted drain recovery, killed-member orphan policy,
    and rollout targets on the new deployment. Verify `drained` waits for lease release and replication, absent

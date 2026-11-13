@@ -128,6 +128,20 @@ The result is `{ outcome: "moved", objectKey, from, to, evicted, prepared }`, `{
 
 A move interrupted after the first step completes on its own: the previous member sees its lease renewal refused within `placement.leaseTtl / 3`, and stops the object as in the second step; the new member activates the object on its next event. An event which outlives the lease fails with `PLT_LAVORATORE_DO_OWNERSHIP_LOST`: nothing the previous member did after its lease expired is acknowledged. A move is logged at `info`, and counted in `lavoratore_do_moves_total`.
 
+Operators move objects with the command of the application, from the folder of the Watt runtime and with the environment variables of the application, as for [rebuilding the alarm index](#rebuilding-the-alarm-index):
+
+```bash
+wattpm <application>:durable-objects:move --class <name> --name <object name> --to <memberId>
+wattpm <application>:durable-objects:move --class <name> --id <id> --to <memberId>
+wattpm <application>:durable-objects:move --from <memberId> [--to <memberId>] [--limit <n>]
+```
+
+The first two forms move one object, by the name it was created with or by its ID. The third moves the objects placed on a member, up to `--limit`, to the given member, or to members chosen by the strategy of the placement among the live members which host their class and are not draining. The member the objects are moved from keeps receiving new objects. With `--no-prepare`, the objects are not activated on their new member until their next event. The command connects to Valkey and to the members, and exits with an error when an object was not moved:
+
+```
+Moved the Durable Object "Counter" named "lobby" (objects/8f1c.../a3b2...) from "objects-0" to "objects-1": stopped on its previous member and activated on "objects-1".
+```
+
 ### lavoratore-caposquadra
 
 Each member keeps a record in Valkey, with its address and its load, which expires unless it is refreshed. Add `@platformatic/lavoratore-caposquadra` to the Watt instance to refresh the records and deliver the alarms of all its Lavoratore applications from one thread. It needs the `management` grant, since it reads the workers and the metrics of the Watt instance:
@@ -626,7 +640,7 @@ If the cleanup fails or is interrupted, the deletion stays pending, and the next
 
 #### Status
 
-`wattpm <application>:durable-objects:status` shows the catalog: the classes with their state, generation and previous names, the deletions still pending, the entries of the exports which are applied and can be removed, and, for a configuration not deployed yet, the changes it would apply or why it is invalid. Before the catalog exists, it shows what creates it, the first command or the first start, and the classes the configuration would create.
+`wattpm <application>:durable-objects:status` shows the catalog: the classes with their state, generation and previous names, the deletions still pending, the entries of the exports which are applied and can be removed, and, for a configuration not deployed yet, the changes it would apply or why it is invalid. Before the catalog exists, it shows what creates it, the first command or the first start, and the classes the configuration would create. With the `coordinator` placement, it also lists the live members, with their address, load, the number of objects placed on each and whether they are draining.
 
 ## Metrics
 
