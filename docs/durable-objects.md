@@ -364,7 +364,7 @@ Scanned 1200 Durable Objects of the application "objects": 35 with an alarm, 35 
 - The command only adds the entries which are missing, so it can run while the application runs. Running it again adds nothing.
 - With the `coordinator` placement, each Watt instance stores its own objects: run it on every instance, for example in each pod.
 - It only finds the objects stored in the storage folder. With replicated storage on an `emptyDir`, objects which have no local copy are not found; their alarms are rebuilt when they are activated.
-- wattpm lists the commands of the applications whose configuration file it knows: applications found with `autoload`, or listed in `applications` with their `config` file (for example `{ "id": "objects", "path": "./objects", "config": "watt.json" }`).
+- wattpm lists the commands of the applications whose configuration file it knows: with wattpm 3.79.0 or later, every application found with `autoload` or listed in `applications`; with earlier versions, only the ones listed with their `config` file (for example `{ "id": "objects", "path": "./objects", "config": "watt.json" }`).
 
 ## IDs
 
@@ -476,7 +476,7 @@ Every change goes through the command, the first deployment and the creation of 
 
 The command needs what the Watt instances need to reach the catalog: the replica, or Valkey without replica. Run it from the folder of the Watt instance, in the deployment pipeline, with the configuration and the environment of the new deployment, i.e. as a step of the CI job before the rollout, or as a Kubernetes Job such as a Helm `pre-upgrade` hook. An init container does not work: it runs in every Watt instance, which brings back the problem.
 
-wattpm runs the commands of an application only when it can load its configuration. Set `config` explicitly on the application in the Watt configuration file (`"config": "watt.json"`): without it, wattpm before 3.78.0 does not find the commands, and 3.78.0 finds them but gives them no configuration file (fixed by [platformatic#5319](https://github.com/platformatic/platformatic/pull/5319)). A configuration which fails to load, for example because a variable it interpolates is not set, makes wattpm report the command as unknown.
+wattpm runs the commands of an application only when it can load its configuration. wattpm 3.79.0 or later finds the configuration file of every application and passes it to the commands ([platformatic#5319](https://github.com/platformatic/platformatic/pull/5319)). With earlier versions, set `config` explicitly on the application in the Watt configuration file (`"config": "watt.json"`): without it, wattpm before 3.78.0 does not find the commands, and 3.78.0 finds them but gives them no configuration file. A configuration which fails to load, for example because a variable it interpolates is not set, makes wattpm report the command as unknown.
 
 Deployments are identified by `PLT_DEPLOYMENT_ID` when it is set, i.e. a git commit or an image tag, and by their declaration of the classes otherwise: the command and the Watt instances must see the same one. A declaration identical to an earlier one is that earlier deployment: to create a class again with exactly the configuration it had before its deletion, set `PLT_DEPLOYMENT_ID`.
 

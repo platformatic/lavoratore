@@ -40,8 +40,8 @@ Lavoratore requires Node.js 24.15 or later. The packages are restricted packages
     "@platformatic/lavoratore": "^0.4.0",
     "@platformatic/lavoratore-caposquadra": "^0.4.0",
     "@platformatic/lavoratore-replication": "^0.4.0",
-    "@platformatic/runtime": "^3.78.0",
-    "wattpm": "^3.78.0"
+    "@platformatic/runtime": "^3.79.0",
+    "wattpm": "^3.79.0"
   },
   "engines": { "node": ">=24.15.0" }
 }
@@ -55,16 +55,16 @@ Lavoratore requires Node.js 24.15 or later. The packages are restricted packages
   "server": { "hostname": "0.0.0.0", "port": "{PORT}" },
   "entrypoint": "counter",
   "applications": [
-    { "id": "counter", "path": "./services/counter", "config": "watt.json", "workers": "{PLT_WORKERS}" },
-    { "id": "lavoratore-caposquadra", "path": "./services/caposquadra", "config": "watt.json", "management": true },
-    { "id": "lavoratore-replication", "path": "./services/replication", "config": "watt.json" }
+    { "id": "counter", "path": "./services/counter", "workers": "{PLT_WORKERS}" },
+    { "id": "lavoratore-caposquadra", "path": "./services/caposquadra", "management": true },
+    { "id": "lavoratore-replication", "path": "./services/replication" }
   ],
   "logger": { "level": "{PLT_LOG_LEVEL}" },
   "metrics": { "enabled": true, "hostname": "0.0.0.0", "port": "{PLT_METRICS_PORT}" }
 }
 ```
 
-- `config` is set on every application: wattpm runs the `durable-objects:*` commands of an application only when it can load its configuration file (see [applying the changes](durable-objects.md#applying-the-changes)).
+- wattpm 3.79.0 or later runs the `durable-objects:*` commands of these applications as listed; earlier versions need `config` set on each application (see [applying the changes](durable-objects.md#applying-the-changes)).
 - `lavoratore-caposquadra` needs the `management` grant; it refreshes the member record and delivers the alarms of the Watt instance from one thread (see [lavoratore-caposquadra](durable-objects.md#lavoratore-caposquadra)). Without it everything still works, with a warning at startup.
 - The `{VARIABLES}` are read from the environment, or from a `.env` file in the project root.
 
