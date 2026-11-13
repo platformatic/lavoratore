@@ -20,7 +20,7 @@
         "ttl": 10,
         "leaseTtl": 5000
       },
-      "idleTimeout": 60000
+      "idleTimeout": "{PLT_TESTS_IDLE_TIMEOUT}"
     }
   }
 }

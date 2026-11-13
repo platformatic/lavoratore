@@ -4,8 +4,15 @@ import { Redis } from 'iovalkey'
 
 // Every script runs atomically, so leases, fencing tokens, claims and destinations never race
 
-// Acquires the lease, or extends it when the owner already holds it. A new owner gets a new fencing token.
+// Acquires the lease, or extends it when the owner already holds it. A new owner gets a new fencing token. Only the
+// member the object is placed on (KEYS[3] is its destination, ARGV[3] the member) can acquire it: after a move rebinds
+// the destination, the former member cannot activate the object again. A destination without members (local placement,
+// or an object which was never placed) does not restrict it.
 const acquireLeaseScript = `
+  if redis.call('SCARD', KEYS[3]) > 0 and redis.call('SISMEMBER', KEYS[3], ARGV[3]) == 0 then
+    return { -1 }
+  end
+
   local current = redis.call('HMGET', KEYS[1], 'owner', 'token')
 
   if current[1] == false then
@@ -23,18 +30,29 @@ const acquireLeaseScript = `
   return { 0, current[1], redis.call('PTTL', KEYS[1]) }
 `
 
-// Extends the leases which the owner still holds, and returns their (1-based) indexes
+// Extends the leases which the owner still holds, and returns the (1-based) indexes of the renewed leases, then those
+// of the leases which the owner holds but whose object was moved to another member (ARGV[3]). KEYS holds the lease
+// keys, then the destination key of each object. The lease of a moved object is neither extended nor deleted: its
+// owner stops the object within the validity of the lease and releases it, see DurableObjectHost.
 const renewLeasesScript = `
-  local owned = {}
+  local renewed = {}
+  local moved = {}
+  local count = #KEYS / 2
 
-  for i, key in ipairs(KEYS) do
-    if redis.call('HGET', key, 'owner') == ARGV[1] then
-      redis.call('PEXPIRE', key, ARGV[2])
-      owned[#owned + 1] = i
+  for i = 1, count do
+    if redis.call('HGET', KEYS[i], 'owner') == ARGV[1] then
+      local destination = KEYS[count + i]
+
+      if redis.call('SCARD', destination) == 0 or redis.call('SISMEMBER', destination, ARGV[3]) == 1 then
+        redis.call('PEXPIRE', KEYS[i], ARGV[2])
+        renewed[#renewed + 1] = i
+      else
+        moved[#moved + 1] = i
+      end
     end
   end
 
-  return owned
+  return { renewed, moved }
 `
 
 const releaseLeaseScript = `
@@ -137,6 +155,52 @@ const commitCatalogScript = `
   return 0
 `
 
+// Moves the placement of an object from a member to another, unless the object moved meanwhile, or the target is not
+// eligible anymore: the destination (KEYS[1]) must hold exactly the source (ARGV[1]), and the record of the target
+// (KEYS[2]) must be live, host the namespace of the object (ARGV[3]) and not be draining. The checks and the update are
+// atomic, so a move committed while the target starts draining is included in its drain, and one arriving afterward is
+// refused.
+const rebindDestinationScript = `
+  local members = redis.call('SMEMBERS', KEYS[1])
+
+  if #members ~= 1 or members[1] ~= ARGV[1] then
+    return { 'moved' }
+  end
+
+  local target = redis.call('HMGET', KEYS[2], 'address', 'namespaces', 'draining')
+
+  if not target[1] then
+    return { 'dead' }
+  end
+
+  if target[3] == '1' then
+    return { 'draining' }
+  end
+
+  if target[2] then
+    local hosted = false
+
+    for _, keyId in ipairs(cjson.decode(target[2])) do
+      if keyId == ARGV[3] then
+        hosted = true
+      end
+    end
+
+    if not hosted then
+      return { 'unhosted' }
+    end
+  end
+
+  redis.call('DEL', KEYS[1])
+  redis.call('SADD', KEYS[1], ARGV[2])
+  return { 'rebound', tonumber(redis.call('HGET', KEYS[3], 'token')) or 0 }
+`
+
+// The member of an owner, "<memberId>#<worker>#<pid>#<thread>" (see DurableObjectHost)
+function ownerMember (owner) {
+  return owner.split('#')[0]
+}
+
 // Glob characters in key prefixes match literally in SCAN patterns
 function escapeGlob (value) {
   return value.replace(/[*?[\]\\]/g, match => `\\${match}`)
@@ -149,7 +213,7 @@ const namespacesInterval = 1000
 // deployment which was not applied yet, which hosts none, nor an older one which lacks the class. The namespaces are
 // read before resolving, at most once per second: a member which joined since is unknown, and not eligible until they
 // are read again. Members running a version of Lavoratore which advertises nothing (null) are eligible for every
-// namespace. The keys of the objects are "<application>/<namespace key>/<id>".
+// namespace, and draining members for none. The keys of the objects are "<application>/<namespace key>/<id>".
 class NamespaceStrategy {
   #strategy
   #namespaces
@@ -182,13 +246,14 @@ export class ValkeyRegistry {
   #namespaces
   #namespacesAt
   #namespacesLoading
+  #strategy
 
   constructor ({ url, redis, keyPrefix, application, strategy, commandTimeout, logger }) {
     this.#prefix = `${keyPrefix}:${application}`
     this.#ownsRedis = !redis
     this.#redis = redis ?? ValkeyRegistry.connect(url, commandTimeout, logger)
 
-    this.#redis.defineCommand('doAcquireLease', { numberOfKeys: 2, lua: acquireLeaseScript })
+    this.#redis.defineCommand('doAcquireLease', { numberOfKeys: 3, lua: acquireLeaseScript })
     this.#redis.defineCommand('doRenewLeases', { lua: renewLeasesScript })
     this.#redis.defineCommand('doReleaseLease', { numberOfKeys: 1, lua: releaseLeaseScript })
     this.#redis.defineCommand('doRaiseFence', { numberOfKeys: 2, lua: raiseFenceScript })
@@ -198,13 +263,15 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doRetryAlarm', { numberOfKeys: 2, lua: retryAlarmScript })
     this.#redis.defineCommand('doClaimDueAlarms', { numberOfKeys: 1, lua: claimDueAlarmsScript })
     this.#redis.defineCommand('doCommitCatalog', { numberOfKeys: 1, lua: commitCatalogScript })
+    this.#redis.defineCommand('doRebindDestination', { numberOfKeys: 3, lua: rebindDestinationScript })
 
     this.#namespaces = new Map()
     this.#namespacesAt = 0
     this.#namespacesLoading = null
 
     // ClusterNode caches the owners, and only logs reassignments once
-    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy: new NamespaceStrategy(strategy, this.#namespaces), cache: false })
+    this.#strategy = new NamespaceStrategy(strategy, this.#namespaces)
+    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy: this.#strategy, cache: false })
   }
 
   // Commands must fail quickly when Valkey is unreachable: lease renewals cannot wait longer than the lease
@@ -233,20 +300,35 @@ export class ValkeyRegistry {
     return new Member({ redis: this.#redis, keyPrefix: this.#prefix, memberId, address, ttl, getLoad })
   }
 
-  // Returns { token } when the lease is acquired (or already held by the owner), { owner, expiresAt } otherwise
-  async acquireLease (objectKey, owner, ttl) {
-    const [acquired, value, pttl] = await this.#redis.doAcquireLease(this.#leaseKey(objectKey), this.#fenceKey(objectKey), owner, ttl)
+  // Returns { token } when the lease is acquired (or already held by the owner), { owner, expiresAt } when another owner
+  // holds it, and { misrouted: true } when the object is placed on another member than the owner's
+  async acquireLease (objectKey, owner, ttl, memberId = ownerMember(owner)) {
+    const [acquired, value, pttl] = await this.#redis.doAcquireLease(this.#leaseKey(objectKey), this.#fenceKey(objectKey), this.#destinationKey(objectKey), owner, ttl, memberId)
+
+    if (acquired === -1) {
+      return { misrouted: true }
+    }
+
     return acquired === 1 ? { token: value } : { owner: value, expiresAt: Date.now() + Math.max(pttl, 0) }
   }
 
-  // Extends the leases of the owner and returns the keys of the objects it still owns
-  async renewLeases (owner, ttl, objectKeys) {
+  // Extends the leases of the owner. Returns { renewed, moved }: the keys of the objects whose lease was extended, and
+  // those of the objects whose lease the owner still holds, but which were moved to another member
+  async renewLeases (owner, ttl, objectKeys, memberId = ownerMember(owner)) {
     if (objectKeys.length === 0) {
-      return new Set()
+      return { renewed: new Set(), moved: new Set() }
     }
 
-    const owned = await this.#redis.doRenewLeases(objectKeys.length, ...objectKeys.map(key => this.#leaseKey(key)), owner, ttl)
-    return new Set(owned.map(index => objectKeys[index - 1]))
+    const keys = [...objectKeys.map(key => this.#leaseKey(key)), ...objectKeys.map(key => this.#destinationKey(key))]
+    const [renewed, moved] = await this.#redis.doRenewLeases(keys.length, ...keys, owner, ttl, memberId)
+    return { renewed: new Set(renewed.map(index => objectKeys[index - 1])), moved: new Set(moved.map(index => objectKeys[index - 1])) }
+  }
+
+  // The lease of an object, as { owner, token } (the owner is a thread of a member), or null when the object is not
+  // active
+  async getLease (objectKey) {
+    const [owner, token] = await this.#redis.hmget(this.#leaseKey(objectKey), 'owner', 'token')
+    return owner === null ? null : { owner, token: Number(token) }
   }
 
   async releaseLease (objectKey, owner) {
@@ -362,6 +444,91 @@ export class ValkeyRegistry {
     return this.#coordinator.listLiveMembers()
   }
 
+  // The record of a live member, as { memberId, address, namespaces, draining }, where namespaces is null when the
+  // member advertises none (every namespace), or null when the member is not live
+  async getMember (memberId) {
+    const [address, namespaces, draining] = await this.#redis.hmget(this.#memberKey(memberId), 'address', 'namespaces', 'draining')
+
+    if (address === null) {
+      return null
+    }
+
+    return { memberId, address, namespaces: namespaces === null ? null : JSON.parse(namespaces), draining: draining === '1' }
+  }
+
+  // The member an object is placed on, as { memberId, address }, or null when it was never placed, when its placement was
+  // released, or when its member is not live anymore (the next resolution applies the orphan policy). Unlike resolve(),
+  // it never places the object.
+  async getDestination (objectKey) {
+    const members = await this.#redis.smembers(this.#destinationKey(objectKey))
+
+    if (members.length !== 1) {
+      return null
+    }
+
+    const address = await this.#redis.hget(this.#memberKey(members[0]), 'address')
+    return address === null ? null : { memberId: members[0], address }
+  }
+
+  // Moves the placement of an object from a member to another, see rebindDestinationScript. Returns { outcome, token }:
+  // the outcome is 'rebound', or why the move was refused: 'moved' (the object is not placed on the source anymore),
+  // 'dead', 'draining' or 'unhosted' (the target is not live, is draining or does not host the namespace of the object).
+  // The token is the fencing token of the lease held when the placement was rebound, or null when the object was not
+  // active: it identifies the activation which the source has to stop.
+  async rebindDestination (objectKey, from, to) {
+    const keyId = objectKey.split('/')[1]
+    const [outcome, token = 0] = await this.#redis.doRebindDestination(this.#destinationKey(objectKey), this.#memberKey(to), this.#leaseKey(objectKey), from, to, keyId)
+    return { outcome, token: token || null }
+  }
+
+  // The placements of the objects of the application, as { objectKey, memberIds }, read with SCAN: for the tools which
+  // run outside the Watt instances, until the objects of each member are indexed
+  async * destinations () {
+    const prefix = `${this.#prefix}:destination:`
+    const seen = new Set()
+    let cursor = '0'
+
+    do {
+      const [next, keys] = await this.#redis.scan(cursor, 'MATCH', `${escapeGlob(prefix)}*`, 'COUNT', 500)
+      cursor = next
+
+      // SCAN can return a key more than once
+      const fresh = keys.filter(key => !seen.has(key))
+
+      if (fresh.length === 0) {
+        continue
+      }
+
+      const pipeline = this.#redis.pipeline()
+
+      for (const key of fresh) {
+        seen.add(key)
+        pipeline.smembers(key)
+      }
+
+      const results = await pipeline.exec()
+
+      for (let i = 0; i < fresh.length; i++) {
+        const [err, memberIds] = results[i]
+
+        if (err) {
+          throw err
+        }
+
+        yield { objectKey: fresh[i].slice(prefix.length), memberIds }
+      }
+    } while (cursor !== '0')
+  }
+
+  // Picks the member a new object would be placed on, with the strategy, among the live members other than the excluded
+  // ones: the members which do not host the namespace of the object, and the draining ones, are never picked. Returns
+  // { memberId, address, load }, or null.
+  async pickMember (objectKey, exclude = []) {
+    await this.#loadNamespaces()
+    const candidates = (await this.listLiveMembers()).filter(member => !exclude.includes(member.memberId))
+    return this.#strategy.pick(candidates, { destinationId: objectKey }) ?? null
+  }
+
   // Writes the namespaces a member hosts in its record, see NamespaceStrategy. Written before the heartbeat which makes
   // the record live, so that the member is never eligible for namespaces it does not host; a record which expired
   // meanwhile is created without a TTL, and gets one from the heartbeat which follows.
@@ -373,7 +540,7 @@ export class ValkeyRegistry {
   // which does not host the namespace of an object placed on it. Only that member is removed, atomically: a release
   // delayed past a new placement leaves the new member in place.
   async releaseDestination (objectKey, memberId) {
-    await this.#redis.srem(`${this.#prefix}:destination:${objectKey}`, memberId)
+    await this.#redis.srem(this.#destinationKey(objectKey), memberId)
   }
 
   // Returns { memberId, address, reassigned, previous } or null when every member owning the object is dead and
@@ -426,26 +593,31 @@ export class ValkeyRegistry {
     const pipeline = this.#redis.pipeline()
 
     for (const memberId of memberIds) {
-      pipeline.hget(this.#memberKey(memberId), 'namespaces')
+      pipeline.hmget(this.#memberKey(memberId), 'namespaces', 'draining')
     }
 
     const results = await pipeline.exec()
     this.#namespaces.clear()
 
     for (let i = 0; i < memberIds.length; i++) {
-      const [err, value] = results[i]
+      const [err, [value, draining]] = results[i]
 
       if (err) {
         throw err
       }
 
-      this.#namespaces.set(memberIds[i], value === null ? null : new Set(JSON.parse(value)))
+      this.#namespaces.set(memberIds[i], draining === '1' ? new Set() : value === null ? null : new Set(JSON.parse(value)))
     }
   }
 
   // The record of a member, as @platformatic/coordinator keys it
   #memberKey (memberId) {
     return `${this.#prefix}:member:${memberId}`
+  }
+
+  // The placement of an object, as @platformatic/coordinator keys it
+  #destinationKey (objectKey) {
+    return `${this.#prefix}:destination:${objectKey}`
   }
 
   #leaseKey (objectKey) {

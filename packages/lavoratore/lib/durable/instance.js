@@ -187,6 +187,12 @@ export class Instance {
   token = null
   leaseValidUntil = 0
   draining = false
+  // Why the instance is draining, i.e. the reason of its eviction
+  drainReason = 'rebalance'
+  // Replicates the last writes and releases the lease, once the instance is closed
+  releasing = null
+  // Stops the instance after its object was moved to another member, see DurableObjectHost
+  evicting = null
   alarmRunning = false
 
   // replicate uploads the writes committed so far, or is null with local storage. With { checkpoint: true }, it

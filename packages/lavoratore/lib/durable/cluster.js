@@ -52,6 +52,16 @@ class MemberGateway extends RpcTarget {
   alarmNamespace (keyId, className, id, scheduledTime, retryCount) {
     return this.#node.handle(this.#session, router => router.alarm(this.#node.application, className, id, scheduledTime, retryCount, true, keyId))
   }
+
+  // The steps of a move run by another member, see DurableObjectHost.moveObject(): this member stops the object it
+  // owned, or activates the object it now owns
+  evict (objectKey, token) {
+    return this.#node.handle(this.#session, router => router.evict(this.#node.application, objectKey, token))
+  }
+
+  prepare (objectKey) {
+    return this.#node.handle(this.#session, router => router.prepare(this.#node.application, objectKey))
+  }
 }
 
 // The namespace key of an object key, "<application>/<namespace key>/<id>"
@@ -210,6 +220,34 @@ export class ClusterNode {
   async release (objectKey) {
     this.#cache.delete(objectKey)
     await this.#registry.releaseDestination(objectKey, this.memberId)
+  }
+
+  // Asks a member to stop an object it owned (the activation holding the lease with the token), after the object was
+  // moved away from it, or to activate an object which was moved to it. Members running a version of Lavoratore without
+  // moves cannot do either.
+  evict (member, objectKey, token) {
+    return this.#send(member, 'evict', gateway => gateway.evict(objectKey, token))
+  }
+
+  prepare (member, objectKey) {
+    return this.#send(member, 'prepare', gateway => gateway.prepare(objectKey))
+  }
+
+  async #send (member, method, fn) {
+    const gateway = await this.#connect(member)
+    this.#inflight++
+
+    try {
+      return await fn(gateway)
+    } catch (err) {
+      if (isMissingMethod(err, method)) {
+        throw unavailable(`The member "${member.memberId}" runs a version of Lavoratore without moves of Durable Objects: upgrade it.`, true)
+      }
+
+      throw err
+    } finally {
+      this.#done()
+    }
   }
 
   invoke (owner, objectKey, className, id, name, method, args) {

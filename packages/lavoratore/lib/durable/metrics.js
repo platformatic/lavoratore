@@ -11,6 +11,7 @@ export const noopMetrics = {
   restored: noop,
   eventCpu: noop,
   overloaded: noop,
+  moved: noop,
   setInstancesProvider: noop,
   setHibernatedProvider: noop
 }
@@ -131,6 +132,19 @@ export function createMetrics (prometheus) {
     labelNames: ['namespace', 'reason']
   })
 
+  const moves = metric(client.Counter, {
+    name: 'lavoratore_do_moves_total',
+    help: 'Number of moves of Durable Objects between Watt instances, by reason and outcome (moved, refused, failed).',
+    labelNames: ['namespace', 'reason', 'outcome']
+  })
+
+  const moveDuration = metric(client.Histogram, {
+    name: 'lavoratore_do_move_seconds',
+    help: 'Duration of the moves of Durable Objects between Watt instances, from the rebinding of the placement to the activation on the new instance.',
+    labelNames: ['reason'],
+    buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30]
+  })
+
   return {
     activated (namespace) {
       activations.inc({ namespace })
@@ -162,6 +176,13 @@ export function createMetrics (prometheus) {
     },
     overloaded (namespace, reason) {
       overloads.inc({ namespace, reason })
+    },
+    moved (namespace, reason, outcome, start = null) {
+      moves.inc({ namespace, reason, outcome })
+
+      if (start !== null) {
+        moveDuration.observe({ reason }, Number(process.hrtime.bigint() - start) / 1e9)
+      }
     },
     setHibernatedProvider (provider) {
       getHibernated = provider

@@ -205,8 +205,8 @@ test('leases are exclusive and fenced', async t => {
 
   // Renewals report the leases the owner still holds
   registry.acquireLease('other', 'a', 1000)
-  deepStrictEqual(registry.renewLeases('a', 1000), new Set(['object', 'other']))
-  deepStrictEqual(registry.renewLeases('b', 1000), new Set())
+  deepStrictEqual(registry.renewLeases('a', 1000), { renewed: new Set(['object', 'other']), moved: new Set() })
+  deepStrictEqual(registry.renewLeases('b', 1000), { renewed: new Set(), moved: new Set() })
 
   // The fencing token can be moved past a token found in a database, by the owner only
   strictEqual(registry.raiseFence('object', 'b', 10), null)

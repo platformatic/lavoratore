@@ -12,11 +12,50 @@ export class Counter extends DurableObject {
   increment () {
     const value = (this.ctx.storage.kv.get('value') ?? 0) + 1
     this.ctx.storage.kv.put('value', value)
-    return { value, member, thread: threadId, activation: this.activation }
+    return { value, member, thread: threadId, activation: this.activation, id: this.ctx.id.toString() }
   }
 
   read () {
-    return { value: this.ctx.storage.kv.get('value') ?? 0, member, activation: this.activation }
+    return { value: this.ctx.storage.kv.get('value') ?? 0, member, activation: this.activation, id: this.ctx.id.toString() }
+  }
+
+  // An event in flight for a while, which writes at its end
+  async slow (ms) {
+    await new Promise(resolve => setTimeout(resolve, ms))
+    return this.increment()
+  }
+
+  // Echoes the messages of a WebSocket with the member owning the object, and records its close. With ?hibernate=1,
+  // the socket is hibernatable: the object hibernates when idle, and wakes up with its messages.
+  fetch (request) {
+    const [client, server] = Object.values(new WebSocketPair())
+
+    if (new URL(request.url).searchParams.get('hibernate') === '1') {
+      this.ctx.acceptWebSocket(server)
+      return new Response(null, { status: 101, webSocket: client })
+    }
+
+    server.accept()
+    server.addEventListener('message', ({ data }) => server.send(JSON.stringify({ data, member, activation: this.activation })))
+    server.addEventListener('close', ({ code, wasClean }) => this.#recordClose(code, wasClean))
+
+    return new Response(null, { status: 101, webSocket: client })
+  }
+
+  webSocketMessage (ws, data) {
+    ws.send(JSON.stringify({ data, member, activation: this.activation }))
+  }
+
+  webSocketClose (ws, code, reason, wasClean) {
+    this.#recordClose(code, wasClean)
+  }
+
+  #recordClose (code, wasClean) {
+    this.ctx.storage.kv.put('closes', [...(this.ctx.storage.kv.get('closes') ?? []), { code, wasClean }])
+  }
+
+  closes () {
+    return { closes: this.ctx.storage.kv.get('closes') ?? [], member }
   }
 
   // Blocks the thread past the lease validity, before or after writing
@@ -36,8 +75,8 @@ export class Counter extends DurableObject {
 }
 
 export class Alarmed extends DurableObject {
-  async schedule () {
-    await this.ctx.storage.setAlarm(Date.now() + 200)
+  async schedule (delay = 200) {
+    await this.ctx.storage.setAlarm(Date.now() + delay)
     return { member }
   }
 

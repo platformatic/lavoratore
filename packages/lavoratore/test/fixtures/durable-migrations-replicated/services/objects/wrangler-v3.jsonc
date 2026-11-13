@@ -1,0 +1,12 @@
+// Counter and Tally are created, then Counter is renamed to Ledger, and Tally to Counter: Ledger keeps Counter as a
+// previous name, which is the current name of another class
+{
+  "name": "objects",
+  "main": "src/index.js",
+  "durable_objects": { "bindings": [{ "name": "LEDGER", "class_name": "Ledger" }, { "name": "COUNTER", "class_name": "Counter" }] },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Counter", "Tally"] },
+    { "tag": "v2", "renamed_classes": [{ "from": "Counter", "to": "Ledger" }] },
+    { "tag": "v3", "renamed_classes": [{ "from": "Tally", "to": "Counter" }] }
+  ]
+}

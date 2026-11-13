@@ -106,6 +106,42 @@ With the `coordinator` placement, the Watt instances running the application (th
 
 Every worker of the application listens on `placement.listen` with `SO_REUSEPORT`, which requires Linux. The listener must not be exposed outside the cluster. Set `durableObjects.secret`, since the default one is derived from the application ID.
 
+### Moving objects
+
+An object stays on the member which first activated it until that member dies. With a [replica](#replication) and the `restore` orphan policy, an object can also be moved to another live member, without losing data or pending events. The other applications of the Watt instance ask for a move with a message to the application:
+
+```js
+const result = await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:durable-objects:move', {
+  className: 'Counter',
+  id: env.COUNTER.idFromName('lobby').toString(),
+  to: 'objects-1'
+})
+```
+
+The object is given by its class and ID, or by its `objectKey`. `to` is the `memberId` of the new member, which must be live, host the class and not be draining. A move runs three steps, each of which can be repeated:
+
+1. The placement is moved to the new member, atomically with the checks of the new member, and only if the object is still placed on the member the move started from. From then on, the previous member cannot acquire or renew the lease of the object, and callers with a stale placement learn the new one on their next call.
+2. The previous member stops the object: new events are refused and retried by the callers on the new member, the events in flight complete within the remaining validity of the lease, which the previous member cannot renew anymore, its WebSockets are closed with code 1012, as on Cloudflare, so that the clients reconnect, its last writes are replicated and its lease is released. The step names the lease it stops: delivered late, after the object moved back and was activated again, it changes nothing.
+3. The new member activates the object, restoring it from the replica, so that its next event finds it active. Unless `prepare` is `false` in the message, in which case the next event activates it. Alarms need no transfer: they are delivered to the member owning the object when they are due.
+
+The result is `{ outcome: "moved", objectKey, from, to, evicted, prepared }`, `{ outcome: "unchanged" }` when the object was on the target already, or `{ outcome: "refused", reason }` when nothing was changed: `unplaced` (the object was never activated, or its member is dead), `moved` (it moved meanwhile), `dead`, `draining` or `unhosted` (the target is not live, is draining or does not host the class). Moves need the `coordinator` placement and the replica, and fail otherwise.
+
+A move interrupted after the first step completes on its own: the previous member sees its lease renewal refused within `placement.leaseTtl / 3`, and stops the object as in the second step; the new member activates the object on its next event. An event which outlives the lease fails with `PLT_LAVORATORE_DO_OWNERSHIP_LOST`: nothing the previous member did after its lease expired is acknowledged. A move is logged at `info`, and counted in `lavoratore_do_moves_total`.
+
+Operators move objects with the command of the application, from the folder of the Watt runtime and with the environment variables of the application, as for [rebuilding the alarm index](#rebuilding-the-alarm-index):
+
+```bash
+wattpm <application>:durable-objects:move --class <name> --name <object name> --to <memberId>
+wattpm <application>:durable-objects:move --class <name> --id <id> --to <memberId>
+wattpm <application>:durable-objects:move --from <memberId> [--to <memberId>] [--limit <n>]
+```
+
+The first two forms move one object, by the name it was created with or by its ID. The third moves the objects placed on a member, up to `--limit`, to the given member, or to members chosen by the strategy of the placement among the live members which host their class and are not draining. The member the objects are moved from keeps receiving new objects. With `--no-prepare`, the objects are not activated on their new member until their next event. The command connects to Valkey and to the members, and exits with an error when an object was not moved:
+
+```
+Moved the Durable Object "Counter" named "lobby" (objects/8f1c.../a3b2...) from "objects-0" to "objects-1": stopped on its previous member and activated on "objects-1".
+```
+
 ### lavoratore-caposquadra
 
 Each member keeps a record in Valkey, with its address and its load, which expires unless it is refreshed. Add `@platformatic/lavoratore-caposquadra` to the Watt instance to refresh the records and deliver the alarms of all its Lavoratore applications from one thread. It needs the `management` grant, since it reads the workers and the metrics of the Watt instance:
@@ -604,7 +640,7 @@ If the cleanup fails or is interrupted, the deletion stays pending, and the next
 
 #### Status
 
-`wattpm <application>:durable-objects:status` shows the catalog: the classes with their state, generation and previous names, the deletions still pending, the entries of the exports which are applied and can be removed, and, for a configuration not deployed yet, the changes it would apply or why it is invalid. Before the catalog exists, it shows what creates it, the first command or the first start, and the classes the configuration would create.
+`wattpm <application>:durable-objects:status` shows the catalog: the classes with their state, generation and previous names, the deletions still pending, the entries of the exports which are applied and can be removed, and, for a configuration not deployed yet, the changes it would apply or why it is invalid. Before the catalog exists, it shows what creates it, the first command or the first start, and the classes the configuration would create. With the `coordinator` placement, it also lists the live members, with their address, load, the number of objects placed on each and whether they are draining.
 
 ## Metrics
 
@@ -616,7 +652,9 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_hibernated_instances{namespace}` | gauge: objects evicted while their hibernatable WebSockets are open |
 | `lavoratore_do_storage_bytes{namespace}` | gauge |
 | `lavoratore_do_activations_total{namespace}` | counter |
-| `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `shutdown`, `rebalance`, `lease_lost`, `abort`, `error`) |
+| `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `shutdown`, `rebalance`, `moved`, `lease_lost`, `abort`, `error`) |
+| `lavoratore_do_moves_total{namespace,reason,outcome}` | counter: moves between Watt instances (`moved`, `refused`, `failed`) |
+| `lavoratore_do_move_seconds{reason}` | histogram: from the rebinding of the placement to the activation on the new Watt instance |
 | `lavoratore_do_calls_total{namespace,result}` | counter |
 | `lavoratore_do_call_duration_seconds{namespace}` | histogram |
 | `lavoratore_do_routing_total{result}` | counter (`local`, `remote`, `not_owner_retry`, `unavailable`) |
