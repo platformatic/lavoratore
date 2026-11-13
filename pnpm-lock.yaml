@@ -186,19 +186,19 @@ importers:
         version: 2.2.5
       '@platformatic/basic':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       '@platformatic/coordinator':
         specifier: ^0.5.2
         version: 0.5.2(fastify@5.12.7)(supports-color@7.2.0)
       '@platformatic/foundation':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       '@platformatic/generators':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       '@platformatic/globals':
         specifier: ^3.75.0
-        version: 3.78.0
+        version: 3.79.0
       '@platformatic/sqlite-js-stream':
         specifier: ^0.6.0
         version: 0.6.0(@platformatic/sqlite-js-stream-paged-vfs@0.6.0)
@@ -229,10 +229,10 @@ importers:
         version: link:../lavoratore-replication
       '@platformatic/node':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       '@platformatic/runtime':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       cleaner-spec-reporter:
         specifier: ^2.0.0
         version: 2.0.1
@@ -253,20 +253,20 @@ importers:
     dependencies:
       '@platformatic/basic':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       '@platformatic/foundation':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       '@platformatic/globals':
         specifier: ^3.75.0
-        version: 3.78.0
+        version: 3.79.0
       '@platformatic/lavoratore':
         specifier: workspace:*
         version: link:../lavoratore
     devDependencies:
       '@platformatic/runtime':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       cleaner-spec-reporter:
         specifier: ^2.0.0
         version: 2.0.1
@@ -284,13 +284,13 @@ importers:
         version: 3.1166.0
       '@platformatic/basic':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       '@platformatic/foundation':
         specifier: ^3.75.0
-        version: 3.78.0(supports-color@7.2.0)
+        version: 3.79.0(supports-color@7.2.0)
       '@platformatic/globals':
         specifier: ^3.75.0
-        version: 3.78.0
+        version: 3.79.0
       '@platformatic/sqlite-js-stream':
         specifier: ^0.6.0
         version: 0.6.0(@platformatic/sqlite-js-stream-paged-vfs@0.6.0)
@@ -778,8 +778,8 @@ packages:
   '@pinojs/redact@0.4.0':
     resolution: {integrity: sha512-k2ENnmBugE/rzQfEcdWHcCY+/FM3VLzH9cYEsbdsoqrvzAKRhUZeRNhAZvB8OitQJ1TBed3yqWtdjzS6wJKBwg==}
 
-  '@platformatic/basic@3.78.0':
-    resolution: {integrity: sha512-69iYYLybtD7bPLdq3tvu0cSSykUTlLDukHa3dkdNHKoxE0MbS0h4CCDfJPZ7y5EWm/L3BzqWad1h8wcnm9wlKA==}
+  '@platformatic/basic@3.79.0':
+    resolution: {integrity: sha512-RQ2hFJbY3TgYZei7H3TlJapzGNWHObCejErfjss5gM0IC7b0PE15X5qbrlRRwYXTeiFWEutK0Vws+rP2Ati/tA==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/coordinator@0.5.2':
@@ -788,31 +788,31 @@ packages:
     peerDependencies:
       fastify: '>=5.0.0'
 
-  '@platformatic/foundation@3.78.0':
-    resolution: {integrity: sha512-j7KDsZCQWbO9r8lGrOdDAvbuUcLS24R8jJCTQqsF/1fUPxwhie0zu/XABYRt3H2rc1BXd2b9ZmZunKqvDTbZDQ==}
+  '@platformatic/foundation@3.79.0':
+    resolution: {integrity: sha512-JTgvzcaoQBRa8mDIVbYRsiZEBEv3r75Q2Wen6+DpvCSOZzH3RqW6AX0otUVcWkK570l1vnFtm0pLMdVFBc/uHw==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/generators@3.78.0':
-    resolution: {integrity: sha512-jQiTtsNBmDSfb5sHkuoLVXQ78BBmb0tJupzBwg1UwHodRjMAuUHByzg5ALbUxyEDEXwPRjzKz4KdaDRsFp6Qlw==}
+  '@platformatic/generators@3.79.0':
+    resolution: {integrity: sha512-A1DETlr1LtluAzkq4pVdqiI+A/Snca6txWWix0xlBJxndpjGpqIFU75ZMWQ9p43Rqf70gXnrbADRv70C6FNyEw==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/globals@3.78.0':
-    resolution: {integrity: sha512-LRtuXc2Uulo5ieo0J9ztbTmNOyAF/KvBO3bXaScQ+xui0xPHtLZOzJILEwtCkg4ZVosYYWjOemY4DA//NIrrxA==}
+  '@platformatic/globals@3.79.0':
+    resolution: {integrity: sha512-/MYicggNXVgOcqlRRh+F/XPIdU8a/GKilhKIcZ3R55QDAcjhxM0bWrxxly0TqjbSpGgNLFFcW9iEroKyDqPSHA==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/http-metrics@0.3.0':
     resolution: {integrity: sha512-e+wQJDCd9v7yKeV4u30ibAe5uGB14k+jDw1w9FqsM3tDgFY0UEHb24hJR9j2bVa6091e+ppGy3L4LhyUR92M0w==}
 
-  '@platformatic/itc@3.78.0':
-    resolution: {integrity: sha512-jJiZSnjcpZ0EmYr15tonxyXBM45z6UpcSXhPs0BVkyYroE9leci06BlXJb8DT2rxS2Fm5bQNrV8oK3xxUT0E6A==}
+  '@platformatic/itc@3.79.0':
+    resolution: {integrity: sha512-tD/ISatMBN7QtuOwjSVCb9AIlzF3H7HJvTclAxJxCBFLgJwy4QxB99l1vMUftA6SO1kx+Axl51KkECc/sbkDyQ==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/metrics@3.78.0':
-    resolution: {integrity: sha512-bWGtsDVbOlpyka2U6nAUKmZcOtndY31JwMajrzdi5R4xj8frPb/CzHa4ehRBqZru0ddhwx7hpKyan1WnfoC5+w==}
+  '@platformatic/metrics@3.79.0':
+    resolution: {integrity: sha512-F3cfax2H9HwUjtoRJgofk80CWwtqjvDGkDTxO1zJioRzlfcocWbWOU1NiSqA28bwLXOql4kLbDvhvuwfdAwKJw==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/node@3.78.0':
-    resolution: {integrity: sha512-Hzzuv2XzEzphSJi9vCEK27M+VzVm5LBnHABLag5ay6zVeKfK+f53GbpcRhpT5c3w4fjmzrPiTjRI+3yzghIb/A==}
+  '@platformatic/node@3.79.0':
+    resolution: {integrity: sha512-lG97TyEXwq8hqq/nJZKB0kN2lLn23GCF478jKOi1cLR4Z1+U8OAjV4BUOY0Ag/Jial+9eIg5bnlqxuWjyazfDw==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/prom-client@1.0.0':
@@ -824,8 +824,8 @@ packages:
     engines: {node: '>=20.18.1'}
     hasBin: true
 
-  '@platformatic/runtime@3.78.0':
-    resolution: {integrity: sha512-TQuh1Ic+Jd0LsFiSG7UaD/EemmVwVDvr5A1lcGYkbnSODLkV+c3jD9X0Rbf3JHSQenyBiAIhXa8nRWttPK1ZQQ==}
+  '@platformatic/runtime@3.79.0':
+    resolution: {integrity: sha512-zuGsctuZBncMlU4LtP3mUQUI2qWdrSEF4MEkd7ucA7/4IIfLYc2Az6p644MzE+IwRdPHOdR2o0nJxgcatxoEXg==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/sqlite-js-stream-paged-vfs-darwin-arm64@0.6.0':
@@ -889,8 +889,8 @@ packages:
       '@platformatic/sqlite-js-stream-paged-vfs':
         optional: true
 
-  '@platformatic/telemetry@3.78.0':
-    resolution: {integrity: sha512-H56t4FWLAMkZv8MDISCzciYav1XJTX/wJkAjGlCpirGxynNzXo5R7OSdBVkaccg3K6XvYd1Kj/pKhKZ42zeocA==}
+  '@platformatic/telemetry@3.79.0':
+    resolution: {integrity: sha512-FTDIl4d18xjJdapd2zgE6c63R47Kcmimx0Si0oTREkz0I/3qWqnYUQvSp3stkloIKHF/yDRjlLHZmMnXcoUKzQ==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/undici-cache-memory@0.9.0':
@@ -2807,14 +2807,14 @@ snapshots:
 
   '@pinojs/redact@0.4.0': {}
 
-  '@platformatic/basic@3.78.0(supports-color@7.2.0)':
+  '@platformatic/basic@3.79.0(supports-color@7.2.0)':
     dependencies:
       '@fastify/error': 4.2.1
-      '@platformatic/foundation': 3.78.0(supports-color@7.2.0)
-      '@platformatic/globals': 3.78.0
-      '@platformatic/itc': 3.78.0
-      '@platformatic/metrics': 3.78.0
-      '@platformatic/telemetry': 3.78.0(supports-color@7.2.0)
+      '@platformatic/foundation': 3.79.0(supports-color@7.2.0)
+      '@platformatic/globals': 3.79.0
+      '@platformatic/itc': 3.79.0
+      '@platformatic/metrics': 3.79.0
+      '@platformatic/telemetry': 3.79.0(supports-color@7.2.0)
       execa: 9.6.1
       fast-json-patch: 3.1.1
       pino: 9.14.0
@@ -2838,7 +2838,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@platformatic/foundation@3.78.0(supports-color@7.2.0)':
+  '@platformatic/foundation@3.79.0(supports-color@7.2.0)':
     dependencies:
       '@fastify/deepmerge': 3.2.4
       '@fastify/error': 4.2.1
@@ -2859,10 +2859,10 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@platformatic/generators@3.78.0(supports-color@7.2.0)':
+  '@platformatic/generators@3.79.0(supports-color@7.2.0)':
     dependencies:
       '@fastify/error': 4.2.1
-      '@platformatic/foundation': 3.78.0(supports-color@7.2.0)
+      '@platformatic/foundation': 3.79.0(supports-color@7.2.0)
       change-case-all: 2.1.0
       execa: 9.6.1
       fastify: 5.12.7
@@ -2871,7 +2871,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@platformatic/globals@3.78.0':
+  '@platformatic/globals@3.79.0':
     dependencies:
       '@opentelemetry/api': 1.10.0
       '@platformatic/prom-client': 1.0.0
@@ -2881,26 +2881,26 @@ snapshots:
     dependencies:
       '@platformatic/prom-client': 1.0.0
 
-  '@platformatic/itc@3.78.0':
+  '@platformatic/itc@3.79.0':
     dependencies:
       '@fastify/error': 4.2.1
       '@opentelemetry/api': 1.10.0
-      '@platformatic/globals': 3.78.0
+      '@platformatic/globals': 3.79.0
       '@watchable/unpromise': 1.0.2
 
-  '@platformatic/metrics@3.78.0':
+  '@platformatic/metrics@3.79.0':
     dependencies:
-      '@platformatic/globals': 3.78.0
+      '@platformatic/globals': 3.79.0
       '@platformatic/http-metrics': 0.3.0
       '@platformatic/prom-client': 1.0.0
       '@platformatic/promotel': 0.2.2
 
-  '@platformatic/node@3.78.0(supports-color@7.2.0)':
+  '@platformatic/node@3.79.0(supports-color@7.2.0)':
     dependencies:
-      '@platformatic/basic': 3.78.0(supports-color@7.2.0)
-      '@platformatic/foundation': 3.78.0(supports-color@7.2.0)
-      '@platformatic/generators': 3.78.0(supports-color@7.2.0)
-      '@platformatic/globals': 3.78.0
+      '@platformatic/basic': 3.79.0(supports-color@7.2.0)
+      '@platformatic/foundation': 3.79.0(supports-color@7.2.0)
+      '@platformatic/generators': 3.79.0(supports-color@7.2.0)
+      '@platformatic/globals': 3.79.0
       '@watchable/unpromise': 1.0.2
       json5: 2.2.3
       light-my-request: 6.8.0
@@ -2920,7 +2920,7 @@ snapshots:
       protobufjs: 8.8.1
       undici: 7.30.1
 
-  '@platformatic/runtime@3.78.0(supports-color@7.2.0)':
+  '@platformatic/runtime@3.79.0(supports-color@7.2.0)':
     dependencies:
       '@fastify/accepts': 5.0.7
       '@fastify/basic-auth': 6.3.1
@@ -2928,14 +2928,14 @@ snapshots:
       '@fastify/websocket': 11.3.4
       '@opentelemetry/api': 1.10.0
       '@opentelemetry/exporter-metrics-otlp-proto': 0.300.0(@opentelemetry/api@1.10.0)
-      '@platformatic/basic': 3.78.0(supports-color@7.2.0)
-      '@platformatic/foundation': 3.78.0(supports-color@7.2.0)
-      '@platformatic/generators': 3.78.0(supports-color@7.2.0)
-      '@platformatic/globals': 3.78.0
-      '@platformatic/itc': 3.78.0
-      '@platformatic/metrics': 3.78.0
+      '@platformatic/basic': 3.79.0(supports-color@7.2.0)
+      '@platformatic/foundation': 3.79.0(supports-color@7.2.0)
+      '@platformatic/generators': 3.79.0(supports-color@7.2.0)
+      '@platformatic/globals': 3.79.0
+      '@platformatic/itc': 3.79.0
+      '@platformatic/metrics': 3.79.0
       '@platformatic/prom-client': 1.0.0
-      '@platformatic/telemetry': 3.78.0(supports-color@7.2.0)
+      '@platformatic/telemetry': 3.79.0(supports-color@7.2.0)
       '@platformatic/undici-cache-memory': 0.9.0
       '@watchable/unpromise': 1.0.2
       change-case-all: 2.1.0
@@ -3009,7 +3009,7 @@ snapshots:
     optionalDependencies:
       '@platformatic/sqlite-js-stream-paged-vfs': 0.6.0
 
-  '@platformatic/telemetry@3.78.0(supports-color@7.2.0)':
+  '@platformatic/telemetry@3.79.0(supports-color@7.2.0)':
     dependencies:
       '@fastify/swagger': 9.9.2(supports-color@7.2.0)
       '@opentelemetry/api': 1.10.0
@@ -3024,8 +3024,8 @@ snapshots:
       '@opentelemetry/sdk-node': 0.300.0(@opentelemetry/api@1.10.0)(supports-color@7.2.0)
       '@opentelemetry/sdk-trace': 2.12.0(@opentelemetry/api@1.10.0)
       '@opentelemetry/semantic-conventions': 1.43.0
-      '@platformatic/foundation': 3.78.0(supports-color@7.2.0)
-      '@platformatic/globals': 3.78.0
+      '@platformatic/foundation': 3.79.0(supports-color@7.2.0)
+      '@platformatic/globals': 3.79.0
       fast-uri: 4.2.3
       fastify-plugin: 5.1.0
     transitivePeerDependencies:
