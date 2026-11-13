@@ -59,6 +59,8 @@ Supported object properties:
   - **`placement.caposquadra`**: The ID of the application running `@platformatic/lavoratore-caposquadra` (see [lavoratore-caposquadra](durable-objects.md#lavoratore-caposquadra)). When set, the application must exist. Default: `lavoratore-caposquadra`, used when the Watt instance has it.
   - **`placement.ttl`**: Seconds after which a Watt instance which stopped refreshing its record is considered dead. Default: `30`.
   - **`placement.orphanPolicy`**: What happens to the objects of a dead Watt instance. `wait` makes them unavailable until it comes back. `reassign` moves them to another instance, **with empty storage**. `restore` moves them to another instance, which restores them from the replica. Default: `restore` with `storage.replica`, `wait` otherwise.
+  - **`placement.drainOnStop`**: Whether a stopping Watt instance moves its objects to the other instances, which restore them from the replica, instead of leaving them until its record expires (see [draining a member](durable-objects.md#draining-a-member)). Requires `storage.replica`. Default: `true`.
+  - **`placement.drainTimeout`**: Milliseconds a stopping Watt instance spends moving its objects, after which it stops with the objects left. Keep it below the graceful shutdown timeout of the runtime. Default: `10000`.
   - **`limits`**: The limits of each object, which are those of SQLite-backed Durable Objects on Cloudflare by default (see [limits](durable-objects.md#limits)). `false` disables them all, and `null` disables one.
     - **`maxStorageBytes`**: Bytes of storage of an object. Default: 10 GiB.
     - **`maxValueBytes`**: Bytes of a key plus its value in the key-value API. Default: 2 MiB.

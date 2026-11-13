@@ -55,13 +55,26 @@ export class ReplicationCapability extends BaseCapability {
       }
     }
 
+    // The uploads in flight outlive the threads which asked for them: a drain of the Watt instance waits for them
+    let uploads = 0
+    const counted = fn => async message => {
+      uploads++
+
+      try {
+        return await fn(message)
+      } finally {
+        uploads--
+      }
+    }
+
     getMessaging().handle({
       activate: handle(message => replicator.activate(message)),
-      sync: handle(message => replicator.sync(message)),
-      release: handle(message => replicator.release(message)),
+      sync: handle(counted(message => replicator.sync(message))),
+      release: handle(counted(message => replicator.release(message))),
       deleteNamespace: handle(message => replicator.deleteNamespace(message)),
       loadCatalog: handle(message => replicator.loadCatalog(message)),
-      commitCatalog: handle(message => replicator.commitCatalog(message))
+      commitCatalog: handle(message => replicator.commitCatalog(message)),
+      pending: () => ({ uploads })
     })
 
     this.#replicator = replicator

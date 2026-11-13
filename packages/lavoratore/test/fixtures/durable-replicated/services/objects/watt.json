@@ -18,7 +18,8 @@
         },
         "strategy": "round-robin",
         "ttl": 10,
-        "leaseTtl": 5000
+        "leaseTtl": 5000,
+        "drainTimeout": "{PLT_TESTS_DRAIN_TIMEOUT}"
       },
       "idleTimeout": "{PLT_TESTS_IDLE_TIMEOUT}"
     }

@@ -153,6 +153,18 @@ export const durableObjects = {
             'What happens to the objects of a dead Watt instance. "wait" makes them unavailable until it returns. "reassign" moves them to another instance with empty storage. "restore" moves them to another instance, which restores them from the replica. Defaults to "restore" when "storage.replica" is set, and to "wait" otherwise.',
           type: 'string',
           enum: ['wait', 'reassign', 'restore']
+        },
+        drainOnStop: {
+          description:
+            'Whether a stopping Watt instance moves its objects to the other instances, which restore them from the replica, instead of leaving them until its record expires. Requires "storage.replica".',
+          type: 'boolean',
+          default: true
+        },
+        drainTimeout: {
+          description: 'Milliseconds a stopping Watt instance spends moving its objects, after which it stops with the objects left. Keep it below the graceful shutdown timeout of the runtime.',
+          type: 'integer',
+          minimum: 0,
+          default: 10000
         }
       },
       additionalProperties: false

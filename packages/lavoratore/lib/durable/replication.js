@@ -70,6 +70,21 @@ export class Replication {
     }
   }
 
+  // The uploads in flight in the replication application, for the whole Watt instance: they outlive the threads which
+  // asked for them. A replication application without the handler reports none, so that the drains of a Watt instance
+  // upgraded in part do not fail.
+  async pending () {
+    try {
+      return await this.#send('pending', {})
+    } catch (err) {
+      if (String(err.code).endsWith('_HANDLER_NOT_FOUND')) {
+        return { uploads: 0, unsupported: true }
+      }
+
+      throw this.#unavailable(err, 'Cannot count the uploads in flight')
+    }
+  }
+
   // Deletes the replicas of a namespace deleted by a migration, once for all the threads and Watt instances. Returns
   // the number of deleted replicas, or null if the deletion already happened.
   async deleteNamespace ({ application, keyId, tag }) {

@@ -195,7 +195,9 @@ spec:
   ports: [{ port: 3042, targetPort: 3042 }]
 ```
 
-The pods find each other through Valkey, by the address they listen on, so they need no Service for the `PLT_DO_PORT`. A pod which dies shows as dead to the others after `placement.ttl` seconds, and its objects restart elsewhere from the replica; calls to them fail with `Cannot connect to the member ...` until then, including during a rolling update.
+The pods find each other through Valkey, by the address they listen on, so they need no Service for the `PLT_DO_PORT`. A pod which dies shows as dead to the others after `placement.ttl` seconds, and its objects restart elsewhere from the replica; calls to them fail with `Cannot connect to the member ...` until then.
+
+A pod which stops, as during a rolling update or a scale-down, moves its objects to the other pods first, within `placement.drainTimeout` (10 seconds), see [draining a member](durable-objects.md#draining-a-member): the objects are served by their new pod at once. Each object costs a round trip to its new pod, the upload of its last writes and its restore there, so a pod with many or large objects needs a longer `placement.drainTimeout`, a `gracefulShutdown` of the runtime above it, and a `terminationGracePeriodSeconds` above both; the default of 30 seconds suits a few hundred small objects per pod.
 
 ### Durable Object classes
 

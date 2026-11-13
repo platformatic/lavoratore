@@ -1,7 +1,7 @@
 # Design: moving Durable Objects between members
 
-Status: in progress. Tasks 1 (move primitive) and 3 (operator command) of the list at the end are implemented;
-the others are not.
+Status: in progress. Tasks 1 (move primitive), 3 (operator command) and 4 (drain) of the list at the end are
+implemented; the others are not.
 
 ## Problem
 
@@ -387,10 +387,23 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
    no membership. Without the owned index, the objects of a member are found by scanning the destinations, and
    `--from` without `--limit` moves the objects found rather than draining the member: the drain, which sets
    `draining=1` first and reports `drained`, comes with task 4. Tested via `loadApplicationsCommands`.
-4. **Drain.** Add the member flag, on-demand rebind without a lease, bounded shutdown drain, message and statuses.
-   Test active and idle handover without membership expiry, interrupted drain recovery, killed-member orphan policy,
-   and rollout targets on the new deployment. Verify `drained` waits for lease release and replication, absent
-   targets return `blocked`, and duplicate requests join the running drain.
+4. **Drain.** Done in this branch: the member flag, the shutdown drain bounded by `placement.drainTimeout`, in
+   which each thread moves the objects it holds and rebinds the idle ones, the `plt:lavoratore:drain` message, the
+   statuses, the drain form of the command, and `placement.drainOnStop`. `drained` requires no object placed on the
+   member and no lease held by any of its threads, both found by scanning Valkey until the owned index exists, so a
+   drain served by another thread waits for the evictions of the first. The flag is cleared by the first thread of a
+   process of the Watt instance only, told by its PID and start time, and the shutdown drain runs only when the
+   runtime reports that the whole instance stops, not when a worker is removed or replaced. `drained` also requires
+   that no eviction or move is in flight in any running thread of the member, which the threads report to each
+   other and to the command, and that the replication application of the Watt instance has no upload in flight: the
+   uploads of a thread which stopped run there, outlive it, and its leases can expire before they complete. A member
+   resolving an object placed on a draining member moves it right away. The atomic draining check of new placements and orphan reassignments is implemented in the resolve
+   script of `@platformatic/coordinator`, on its `feat/draining-members` branch, with `Member.setDraining()` and the
+   `draining` field of `listLiveMembers()`: lavoratore adopts it with the next coordinator release. Until then the
+   strategies see the flag within a second, and a draining member moves an object placed on it late before its first
+   activation, when another member can receive it. Tested: active and idle handover without membership expiry, a
+   member killed while draining, the timeout, `blocked` without targets, concurrent requests waiting for the leases
+   and the pending work, failed checks reported as partial, late placements, and the flag cleared by a restart.
 5. **Policy.** Add `lib/durable/balance/even.js`. Test balanced and newly joined members, draining exclusions,
    namespaces with only one host, evacuation into empty new members, tolerance and the shared move limit.
 6. **Scheduler and deployment ordering.** Add deployment and promotion advertisements, shared target selection,
