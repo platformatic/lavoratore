@@ -207,7 +207,7 @@ function escapeGlob (value) {
 }
 
 // The namespaces advertised by the members are read at most this often
-const namespacesInterval = 1000
+export const namespacesInterval = 1000
 
 // Picks the member of a new object among those hosting its namespace, which they advertise with their records: not a
 // deployment which was not applied yet, which hosts none, nor an older one which lacks the class. The namespaces are
@@ -244,6 +244,7 @@ export class ValkeyRegistry {
   #prefix
   #coordinator
   #namespaces
+  #draining
   #namespacesAt
   #namespacesLoading
   #strategy
@@ -266,6 +267,7 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doRebindDestination', { numberOfKeys: 3, lua: rebindDestinationScript })
 
     this.#namespaces = new Map()
+    this.#draining = new Set()
     this.#namespacesAt = 0
     this.#namespacesLoading = null
 
@@ -529,6 +531,28 @@ export class ValkeyRegistry {
     return this.#strategy.pick(candidates, { destinationId: objectKey }) ?? null
   }
 
+  // The process running a member, as { pid, started } (the start time of the process, in milliseconds), or null: it
+  // tells a restart of the Watt instance from the restart of one of its threads, see DurableObjectHost.start()
+  async getMemberIncarnation (memberId) {
+    const [pid, started] = await this.#redis.hmget(this.#memberKey(memberId), 'pid', 'started')
+    return pid === null ? null : { pid: Number(pid), started: Number(started) }
+  }
+
+  async setMemberIncarnation (memberId, { pid, started }) {
+    await this.#redis.hset(this.#memberKey(memberId), 'pid', String(pid), 'started', String(started))
+  }
+
+  // Marks a member as draining in its record, or not anymore: a draining member receives no new objects and no moved
+  // ones, see NamespaceStrategy and rebindDestinationScript. The flag outlives the heartbeats, which rewrite the other
+  // fields only, and the record: a member which restarts within the TTL of its record clears it.
+  async setMemberDraining (memberId, draining) {
+    if (draining) {
+      await this.#redis.hset(this.#memberKey(memberId), 'draining', '1')
+    } else {
+      await this.#redis.hdel(this.#memberKey(memberId), 'draining')
+    }
+  }
+
   // Writes the namespaces a member hosts in its record, see NamespaceStrategy. Written before the heartbeat which makes
   // the record live, so that the member is never eligible for namespaces it does not host; a record which expired
   // meanwhile is created without a TTL, and gets one from the heartbeat which follows.
@@ -552,6 +576,17 @@ export class ValkeyRegistry {
 
     if (!owner) {
       return null
+    }
+
+    // A draining member is never picked for a new object, but a placement decided before its flag was read can bind it
+    // after (the resolve script of @platformatic/coordinator 0.6 refuses it atomically): the object is moved right away
+    // to a member which can receive it, as the next drain of the member would
+    if (this.#draining.has(owner.memberId)) {
+      const target = await this.pickMember(objectKey, [owner.memberId])
+
+      if (target && (await this.rebindDestination(objectKey, owner.memberId, target.memberId)).outcome === 'rebound') {
+        return { memberId: target.memberId, address: target.address, reassigned: false, previous: null }
+      }
     }
 
     return { memberId: owner.memberId, address: owner.address, reassigned: owner.reassigned, previous: owner.previous ?? null }
@@ -598,6 +633,7 @@ export class ValkeyRegistry {
 
     const results = await pipeline.exec()
     this.#namespaces.clear()
+    this.#draining.clear()
 
     for (let i = 0; i < memberIds.length; i++) {
       const [err, [value, draining]] = results[i]
@@ -606,8 +642,58 @@ export class ValkeyRegistry {
         throw err
       }
 
+      if (draining === '1') {
+        this.#draining.add(memberIds[i])
+      }
+
       this.#namespaces.set(memberIds[i], draining === '1' ? new Set() : value === null ? null : new Set(JSON.parse(value)))
     }
+  }
+
+  // Whether a member is draining, as the strategy knows it, i.e. read at most namespacesInterval ago
+  async isMemberDraining (memberId) {
+    await this.#loadNamespaces()
+    return this.#draining.has(memberId)
+  }
+
+  // Counts the leases held by the threads of a member, i.e. its active and hibernated objects, including the objects
+  // moved away from it whose eviction is not complete: a lease is released once the last writes are replicated. Read
+  // with SCAN, for the drain of a member.
+  async countLeases (memberId) {
+    const prefix = `${this.#prefix}:do:lease:`
+    const owner = `${memberId}#`
+    const seen = new Set()
+    let count = 0
+    let cursor = '0'
+
+    do {
+      const [next, keys] = await this.#redis.scan(cursor, 'MATCH', `${escapeGlob(prefix)}*`, 'COUNT', 500)
+      cursor = next
+      const fresh = keys.filter(key => !seen.has(key))
+
+      if (fresh.length === 0) {
+        continue
+      }
+
+      const pipeline = this.#redis.pipeline()
+
+      for (const key of fresh) {
+        seen.add(key)
+        pipeline.hget(key, 'owner')
+      }
+
+      for (const [err, value] of await pipeline.exec()) {
+        if (err) {
+          throw err
+        }
+
+        if (typeof value === 'string' && value.startsWith(owner)) {
+          count++
+        }
+      }
+    } while (cursor !== '0')
+
+    return count
   }
 
   // The record of a member, as @platformatic/coordinator keys it

@@ -84,6 +84,11 @@ export class DurableObjectRouter {
     return this.#call(application, idOf(objectKey), false, gateway => gateway.prepare(objectKey))
   }
 
+  // The work in flight in the threads of this member, counted by any of them (see DurableObjectHost.pendingMember())
+  pending (application) {
+    return this.#call(application, 'pending', false, gateway => gateway.pending())
+  }
+
   close () {
     for (const port of this.#ports) {
       port.close()

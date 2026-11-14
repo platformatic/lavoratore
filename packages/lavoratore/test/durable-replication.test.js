@@ -370,9 +370,10 @@ function migrationsRuntime (t, fixture = 'durable-replicated-migrations') {
 
     async function json (path) {
       const { statusCode, body } = await request(url + path)
-      const payload = await body.json()
-      strictEqual(statusCode, 200, JSON.stringify(payload))
-      return payload
+      const text = await body.text()
+      // A failure is reported with its status and body, which might not be JSON
+      strictEqual(statusCode, 200, `${statusCode}: ${text}`)
+      return JSON.parse(text)
     }
 
     async function status (path) {

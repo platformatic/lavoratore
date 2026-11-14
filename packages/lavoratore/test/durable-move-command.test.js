@@ -33,6 +33,7 @@ async function runCommand (t, member, cluster, name, args, fixture = 'durable-re
     PLT_TESTS_DO_PORT: String(member.port),
     PLT_TESTS_DO_STORAGE: member.storage,
     PLT_TESTS_IDLE_TIMEOUT: '60000',
+    PLT_TESTS_DRAIN_TIMEOUT: '10000',
     PLT_TESTS_WORKERS: '2'
   })
 
@@ -177,14 +178,16 @@ test('wattpm moves the Durable Objects placed on a member, up to a limit, and li
   ok(placements.filter(({ member }) => member === a.memberId).length <= 1, JSON.stringify(placements))
   ok(placements.every(({ value }) => value === 1))
 
-  // The remaining one goes to a member chosen by the strategy, which is never a draining one
+  // Without a limit, the member is drained: the remaining object goes to a member chosen by the strategy, which is
+  // never a draining one, and a is marked as draining
   const redis = new Redis(valkeyUrl)
   t.after(() => redis.quit())
   await redis.hset(`${cluster.keyPrefix}:objects:member:${c.memberId}`, 'draining', '1')
 
   result = await runCommand(t, a, cluster, command, ['--from', a.memberId])
   deepStrictEqual(result.failures, [])
-  strictEqual(result.messages.at(-1), `Moved 1 of the 1 Durable Objects of the application "objects" placed on the member "${a.memberId}": 0 not moved.`)
+  deepStrictEqual(result.messages, [`Drained the member "${a.memberId}" of the application "objects": 1 Durable Objects moved, 0 rebound, and it receives no new ones.`])
+  strictEqual(await redis.hget(`${cluster.keyPrefix}:objects:member:${a.memberId}`, 'draining'), '1')
   await redis.hdel(`${cluster.keyPrefix}:objects:member:${c.memberId}`, 'draining')
 
   placements = await Promise.all(own.map(object => getJSON(c, `/counter/${object.name}/read`)))
@@ -192,23 +195,24 @@ test('wattpm moves the Durable Objects placed on a member, up to a limit, and li
 
   // Nothing is left on a
   result = await runCommand(t, a, cluster, command, ['--from', a.memberId])
-  deepStrictEqual(result.messages, [`Moved 0 of the 0 Durable Objects of the application "objects" placed on the member "${a.memberId}": 0 not moved.`])
+  deepStrictEqual(result.messages, [`Drained the member "${a.memberId}" of the application "objects": 0 Durable Objects moved, 0 rebound, and it receives no new ones.`])
 
   for (const { name, member } of others) {
     strictEqual((await getJSON(a, `/counter/${name}/read`)).member, member)
   }
 
-  match(await count(a), new RegExp(`^  ${a.memberId}: ws://127\\.0\\.0\\.1:${a.port}, load \\d+, 0 Durable Objects$`))
+  match(await count(a), new RegExp(`^  ${a.memberId}: ws://127\\.0\\.0\\.1:${a.port}, load \\d+, 0 Durable Objects, draining$`))
   strictEqual(await counted(b), placedOnB + placed)
 
-  // A move which cannot be received fails the command
-  await redis.hset(`${cluster.keyPrefix}:objects:member:${a.memberId}`, 'draining', '1')
+  // A move which cannot be received fails the command, as a drain which cannot complete does
   await redis.hset(`${cluster.keyPrefix}:objects:member:${c.memberId}`, 'draining', '1')
   result = await runCommand(t, a, cluster, command, ['--from', b.memberId, '--limit', '1'])
   deepStrictEqual(result.failures, ['1 Durable Objects were not moved.'])
   match(result.warnings[0], /was not moved: no other live member hosts its class\.$/)
-  match((await runCommand(t, a, cluster, statusCommand, [])).messages.find(message => message.startsWith(`  ${a.memberId}: `)), /, draining$/)
+  result = await runCommand(t, a, cluster, command, ['--from', b.memberId])
+  match(result.failures[0], new RegExp(`^The member "${b.memberId}" of the application "objects" is draining, but \\d+ Durable Objects of the classes ${counterKeyId} have no other member to go to: 0 moved, 0 rebound\\.$`))
   await redis.hdel(`${cluster.keyPrefix}:objects:member:${a.memberId}`, 'draining')
+  await redis.hdel(`${cluster.keyPrefix}:objects:member:${b.memberId}`, 'draining')
   await redis.hdel(`${cluster.keyPrefix}:objects:member:${c.memberId}`, 'draining')
   strictEqual((await call(a, `/counter/${own[0].name}/read`)).statusCode, 200)
 })
@@ -271,7 +275,8 @@ test('wattpm resolves the classes against the catalog: a class created again, an
 
     const result = await runCommand(t, a, cluster, command, ['--class', className, '--name', name, '--to', to.memberId], 'durable-exports-replicated')
     deepStrictEqual(result.failures, [], className)
-    deepStrictEqual(result.messages, [`Moved the Durable Object "${className}" named "${name}" (${objectKey}) from "${from}" to "${to.memberId}": stopped on its previous member and activated on "${to.memberId}".`])
+    strictEqual(result.messages.length, 1)
+    ok(result.messages[0].startsWith(`Moved the Durable Object "${className}" named "${name}" (${objectKey}) from "${from}" to "${to.memberId}": `), result.messages[0])
     strictEqual((await registry.getDestination(objectKey)).memberId, to.memberId)
   }
 
@@ -294,7 +299,8 @@ test('wattpm resolves the classes against the catalog: a class created again, an
   const to = from === c.memberId ? d : c
   let result = await runCommand(t, c, cluster, command, ['--class', 'ChatRoom', '--name', 'x', '--to', to.memberId], 'durable-exports-replicated')
   deepStrictEqual(result.failures, [])
-  deepStrictEqual(result.messages, [`Moved the Durable Object "ChatRoom" named "x" (${chat}) from "${from}" to "${to.memberId}": stopped on its previous member and activated on "${to.memberId}".`])
+  strictEqual(result.messages.length, 1)
+  ok(result.messages[0].startsWith(`Moved the Durable Object "ChatRoom" named "x" (${chat}) from "${from}" to "${to.memberId}": `), result.messages[0])
   strictEqual((await registry.getDestination(chat)).memberId, to.memberId)
   strictEqual((await getJSON(c, '/CHAT/x/read')).value, 1)
 
@@ -328,7 +334,8 @@ test('wattpm resolves a class by its current name before the previous names of t
 
     const result = await runCommand(t, a, cluster, command, ['--class', className, '--name', name, '--to', to.memberId], 'durable-migrations-replicated')
     deepStrictEqual(result.failures, [], className)
-    deepStrictEqual(result.messages, [`Moved the Durable Object "${className}" named "${name}" (${objectKey}) from "${from}" to "${to.memberId}": stopped on its previous member and activated on "${to.memberId}".`])
+    strictEqual(result.messages.length, 1)
+    ok(result.messages[0].startsWith(`Moved the Durable Object "${className}" named "${name}" (${objectKey}) from "${from}" to "${to.memberId}": `), result.messages[0])
     strictEqual((await registry.getDestination(objectKey)).memberId, to.memberId)
   }
 

@@ -62,6 +62,11 @@ class MemberGateway extends RpcTarget {
   prepare (objectKey) {
     return this.#node.handle(this.#session, router => router.prepare(this.#node.application, objectKey))
   }
+
+  // The leases held and the evictions, uploads and moves in flight in the threads of this member, for its drain
+  pending () {
+    return this.#node.handle(this.#session, router => router.pending(this.#node.application))
+  }
 }
 
 // The namespace key of an object key, "<application>/<namespace key>/<id>"
@@ -231,6 +236,10 @@ export class ClusterNode {
 
   prepare (member, objectKey) {
     return this.#send(member, 'prepare', gateway => gateway.prepare(objectKey))
+  }
+
+  pending (member) {
+    return this.#send(member, 'pending', gateway => gateway.pending())
   }
 
   async #send (member, method, fn) {

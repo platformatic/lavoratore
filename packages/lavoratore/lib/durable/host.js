@@ -1,5 +1,5 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { getMessaging, getWorkerId } from '@platformatic/globals'
+import { getITC, getMessaging, getWorkerId } from '@platformatic/globals'
 import { newMessagePortRpcSession, RpcTarget } from 'capnweb'
 import { existsSync, rmSync } from 'node:fs'
 import { hostname } from 'node:os'
@@ -15,21 +15,38 @@ import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
 import { Instance } from './instance.js'
-import { performMove } from './move.js'
+import { drainObjects, performMove } from './move.js'
 import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
-import { ValkeyRegistry } from './valkey.js'
+import { namespacesInterval, ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
 
 // Moves an object to another member, see moveObject(): sent to the application by the tools of the Watt instance
 export const kMoveMessage = 'plt:lavoratore:durable-objects:move'
+// Asks the member to move its objects away, see DurableObjectHost.drainMember()
+export const kDrainMessage = 'plt:lavoratore:drain'
+// Asks a thread for the work it has in flight, see DurableObjectHost.pendingMember()
+export const kPendingMessage = 'plt:lavoratore:durable-objects:pending'
 
 // Why objects are moved, i.e. by whom
 const moveReasons = new Set(['command', 'drain', 'rebalance'])
+
+// An affinity key which the messaging maps to the worker: the keys are hashed, so a few attempts find one
+function affinityFor (messaging, application, worker) {
+  for (let i = 0; i < 1000; i++) {
+    const affinity = `${worker.thread}:${i}`
+
+    if (messaging.getWorkerForAffinity(application, affinity)?.thread === worker.thread) {
+      return affinity
+    }
+  }
+
+  throw new Error(`No affinity key maps to the thread ${worker.thread} of the application "${application}".`)
+}
 
 // As on Cloudflare: 6 retries with exponential backoff starting at 2 seconds
 const alarmMaxRetries = 6
@@ -128,6 +145,10 @@ class HostGateway extends RpcTarget {
   prepare (objectKey) {
     return this.#host.prepareObject(objectKey)
   }
+
+  pending () {
+    return this.#host.pendingMember()
+  }
 }
 
 // What a host serves: its classes with their namespaces and previous names, and the classes waiting for the command
@@ -176,6 +197,11 @@ export class DurableObjectHost {
   #key
   #instances
   #closing
+  #draining
+  #moving
+  #stopping
+  #onRuntimeEvent
+  #warnedPending
   #renewTimer
   #alarmTimer
   #unsubscribeWorkers
@@ -210,6 +236,11 @@ export class DurableObjectHost {
     this.#hibernations = new Map()
     this.#releasing = new Set()
     this.#closing = false
+    this.#draining = null
+    this.#moving = 0
+    this.#stopping = false
+    this.#onRuntimeEvent = null
+    this.#warnedPending = false
     this.#renewing = false
     this.#lastRenewal = 0
     this.#deletedClasses = new Set()
@@ -300,6 +331,19 @@ export class DurableObjectHost {
 
     if (this.#cluster) {
       messaging.handle(kMoveMessage, message => this.moveObject(message))
+      messaging.handle(kDrainMessage, () => this.drainMember())
+      messaging.handle(kPendingMessage, () => this.#pendingHere())
+
+      // The runtime tells its workers when the whole Watt instance stops: only then does this thread move its objects
+      // to the other members when it closes, not when a worker is replaced or removed while the others keep running,
+      // whose objects move to the other threads of this member
+      this.#onRuntimeEvent = ({ event }) => {
+        if (event === 'stopping' || event === 'closing') {
+          this.#stopping = true
+        }
+      }
+
+      getITC({ throwOnMissing: false })?.on('runtime:event', this.#onRuntimeEvent)
     }
 
     // lavoratore-caposquadra asks for the options of the member when it restarts, and delivers the alarms it claims
@@ -309,6 +353,13 @@ export class DurableObjectHost {
     }
 
     await this.#cluster?.start()
+
+    // A member which drained, then restarted within the TTL of its record, receives objects again: the threads of the
+    // new process clear the flag, not a thread added or replaced while the process runs, which would undo a drain. The
+    // process is told by its PID and start time, the same for all its threads, recorded with the member.
+    if (this.#cluster) {
+      await this.#claimIncarnation()
+    }
 
     // Expired leases are checked more often than they are renewed, so that instances stop before the lease expires
     const checkInterval = Math.max(Math.floor(leaseTtl / 10), 10)
@@ -326,6 +377,19 @@ export class DurableObjectHost {
 
   #validateModule () {
     validateWorkerModule(this.#config, this.#module, this.#internalClasses)
+  }
+
+  async #claimIncarnation () {
+    const started = Date.now() - process.uptime() * 1000
+    const previous = await this.#registry.getMemberIncarnation(this.#memberId)
+
+    // The threads of a process compute its start time within milliseconds of each other
+    if (previous && previous.pid === process.pid && Math.abs(previous.started - started) < 2000) {
+      return
+    }
+
+    await this.#registry.setMemberIncarnation(this.#memberId, { pid: process.pid, started: Math.round(started) })
+    await this.#registry.setMemberDraining(this.#memberId, false)
   }
 
   // The catalog lives where the data is: in the replica, in Valkey with the coordinator placement, in the local
@@ -735,6 +799,25 @@ export class DurableObjectHost {
     clearTimeout(this.#alarmTimer)
     this.#unsubscribeWorkers?.()
 
+    if (this.#onRuntimeEvent) {
+      getITC({ throwOnMissing: false })?.removeListener('runtime:event', this.#onRuntimeEvent)
+    }
+
+    const { drainOnStop, drainTimeout } = this.#config.placement
+
+    // The objects of this thread move to the other members while this one still answers for them, within the timeout:
+    // the objects left are evicted below, and restart elsewhere on demand once the record of the member expires
+    if (this.#cluster && drainOnStop && this.#stopping) {
+      try {
+        // A drain requested earlier, and joined here, has no deadline of its own: the wait is bounded all the same
+        await Promise.race([this.drainMember({ own: true, deadline: Date.now() + drainTimeout }), sleep(drainTimeout, null, { ref: false })])
+      } catch (err) {
+        this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot move the Durable Objects of this member away before stopping.')
+      }
+    } else if (this.#cluster && drainOnStop) {
+      this.#logger.debug('This thread stops while the Watt instance keeps running: its Durable Objects stay on this member.')
+    }
+
     this.#cluster?.stop()
 
     const instances = Array.from(this.#instances.values())
@@ -752,7 +835,8 @@ export class DurableObjectHost {
     // The WebSockets of the instances were closed with 1012: let the callers receive the close
     await Promise.race([flushWebSocketCloses(), sleep(1000, null, { ref: false })])
 
-    // The last writes are replicated, and the leases released, before the registry is closed
+    // The last writes are replicated, and the leases released, before the registry is closed. Uploads which outlive the
+    // wait complete in the replication application, which reports them to the drains of the member until they do.
     await Promise.race([Promise.allSettled(this.#releasing), sleep(this.#config.leaseTtl, null, { ref: false })])
     this.#cluster?.close()
 
@@ -806,33 +890,203 @@ export class DurableObjectHost {
       record = await this.#findRecordByKey(objectKey.split('/')[1])
     }
 
-    const namespace = record?.className ?? objectKey.split('/')[1]
+    return this.#performMove(objectKey, record?.className ?? objectKey.split('/')[1], { to, reason, prepare })
+  }
+
+  // Rebinds an idle object of this draining member to another member, see #getInstance(). Returns the new owner, or
+  // null when no other member can receive the object, or when it was activated meanwhile: it is served here then.
+  async #rebindDraining (objectKey, record) {
+    const target = await this.#registry.pickMember(objectKey, [this.#memberId])
+
+    if (!target) {
+      return null
+    }
+
+    const { outcome, token } = await this.#registry.rebindDestination(objectKey, this.#memberId, target.memberId)
+
+    if (outcome !== 'rebound') {
+      return null
+    }
+
+    this.#cluster.invalidate(objectKey)
+    this.#metrics.moved(record.className, 'drain', 'moved')
+    this.#logger.info({ objectKey, to: target.memberId }, 'A Durable Object placed on this draining member was moved before its activation.')
+
+    // Activated by a thread of this member meanwhile: that thread evicts it, as moved
+    if (token !== null) {
+      this.#router.evict(this.#application, objectKey, token).catch(() => {})
+    }
+
+    return { memberId: target.memberId, address: target.address }
+  }
+
+  // Runs the steps of a move, see performMove(), counting it with the name of the namespace. With local, the object is
+  // held by this thread, which evicts it itself: when the Watt instance stops, the list of the workers does not route
+  // to this thread anymore
+  async #performMove (objectKey, namespace, { to, from = null, reason, prepare, local = false }) {
     const start = process.hrtime.bigint()
     let result
+
+    this.#moving++
 
     try {
       result = await performMove({
         registry: this.#registry,
         objectKey,
         to,
+        from,
         prepare,
         reason,
         logger: this.#logger,
         // From now on the object belongs to the target: callers with a stale placement learn it on their next call
         rebound: () => this.#cluster.invalidate(objectKey),
         // The steps run in the thread owning the object on each member: through the router on this member
-        evict: (from, token) => (this.#cluster.isSelf(from) ? this.#router.evict(this.#application, objectKey, token) : this.#cluster.evict(from, objectKey, token)),
+        evict: (source, token) => {
+          if (local) {
+            return this.evictObject(objectKey, token)
+          }
+
+          return this.#cluster.isSelf(source) ? this.#router.evict(this.#application, objectKey, token) : this.#cluster.evict(source, objectKey, token)
+        },
         activate: target => (this.#cluster.isSelf(target) ? this.#router.prepare(this.#application, objectKey) : this.#cluster.prepare(target, objectKey))
       })
     } catch (err) {
       this.#metrics.moved(namespace, reason, 'failed')
       throw err
+    } finally {
+      this.#moving--
     }
 
     if (result.outcome !== 'unchanged') {
       this.#metrics.moved(namespace, reason, result.outcome, result.outcome === 'moved' ? start : null)
     }
 
+    return result
+  }
+
+  // The work in flight in this thread which a drain of the member must wait for: the leases held by its active and
+  // hibernated objects, the releases of the evicted ones (the upload of their last writes, then the release of the
+  // lease, which can expire meanwhile), and the moves running
+  #pendingHere () {
+    let leases = 0
+
+    for (const instance of this.#instances.values()) {
+      if (instance.token !== null) {
+        leases++
+      }
+    }
+
+    for (const record of this.hibernated) {
+      if (record.token !== null) {
+        leases++
+      }
+    }
+
+    return { leases, releasing: this.#releasing.size, moving: this.#moving }
+  }
+
+  // The same, summed over the running threads of this member, asked through the messaging with an affinity key which
+  // maps to each, plus the uploads in flight in the replication application: those of the threads which stopped
+  // meanwhile, which the messaging does not reach anymore and whose leases can expire before their uploads complete,
+  // are among them. Throws when a thread cannot answer.
+  async pendingMember () {
+    const messaging = getMessaging()
+    const own = this.#pendingHere()
+    let total = own.leases + own.releasing + own.moving
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      const affinity = affinityFor(messaging, this.#application, worker)
+      const pending = await messaging.send(this.#application, kPendingMessage, {}, { affinity })
+      total += pending.leases + pending.releasing + pending.moving
+    }
+
+    const { uploads, unsupported = false } = await this.#replication.pending()
+
+    if (unsupported && !this.#warnedPending) {
+      this.#warnedPending = true
+      this.#logger.warn('The replication application runs a version of Lavoratore which does not report the uploads in flight: upgrade it, or the drains of this member can complete before its last writes are replicated.')
+    }
+
+    return total + uploads
+  }
+
+  // Moves the objects placed on this member to the other members, see drainObjects(): the member is marked as draining
+  // first, so that it receives no new objects, and stays so until it restarts. With own, only the objects of this
+  // thread are moved, each thread moving its own when the Watt instance stops; otherwise all the objects of the member
+  // are, through the threads owning them, i.e. on request. Active objects are activated on their new member; the
+  // others are rebound only, and their next event restores them there. Requests made while a drain runs join it.
+  drainMember ({ own = false, deadline = Infinity } = {}) {
+    const { placement } = this.#config
+
+    if (!this.#cluster) {
+      throw new Error('Only the members of a "coordinator" placement can be drained.')
+    }
+
+    if (!this.#replication || placement.orphanPolicy !== 'restore') {
+      throw new Error('Draining a member requires the "storage.replica" option and the "restore" orphan policy: without them, the other Watt instances would start its objects with empty storage.')
+    }
+
+    if (this.#draining) {
+      return this.#draining
+    }
+
+    this.#draining = this.#drain({ own, deadline }).finally(() => {
+      this.#draining = null
+    })
+
+    return this.#draining
+  }
+
+  async #drain ({ own, deadline }) {
+    const memberId = this.#memberId
+    await this.#registry.setMemberDraining(memberId, true)
+
+    const result = await drainObjects({
+      logger: this.#logger,
+      deadline,
+      // The strategies of the members read the flag at most once per namespacesInterval
+      settle: () => sleep(Math.min(namespacesInterval + 100, Math.max(deadline - Date.now(), 0)), null, { ref: false }),
+      // Each thread releases the leases of its own objects before reporting: a drain of the whole member waits for the
+      // leases of the other threads and for their evictions, uploads and moves in flight, i.e. for a drain run by another
+      // thread
+      held: own ? null : async () => (await this.#registry.countLeases(memberId)) + (await this.pendingMember()),
+      holdTimeout: this.#config.leaseTtl,
+      scan: async () => {
+        const objectKeys = []
+
+        for await (const { objectKey, memberIds } of this.#registry.destinations()) {
+          if (!memberIds.includes(memberId)) {
+            continue
+          }
+
+          // When the Watt instance stops, each thread moves the objects it holds and rebinds the idle ones, which any
+          // thread can do, leaving those held by the other threads to them: the list of the workers, which says which
+          // thread owns an object, might be gone already
+          if (!own || this.#instances.has(objectKey) || this.#hibernations.get(objectKey)?.hibernated === true || (await this.#registry.getLease(objectKey)) === null) {
+            objectKeys.push(objectKey)
+          }
+        }
+
+        return objectKeys
+      },
+      pick: async objectKey => (await this.#registry.pickMember(objectKey, [memberId]))?.memberId ?? null,
+      move: async (objectKey, to) => {
+        const keyId = objectKey.split('/')[1]
+        // Active objects are known to this thread when it moves its own, and by their lease otherwise
+        const active = own
+          ? this.#instances.has(objectKey) || this.#hibernations.get(objectKey)?.hibernated === true
+          : (await this.#registry.getLease(objectKey)) !== null
+
+        return this.#performMove(objectKey, this.#recordsByKeyId.get(keyId)?.className ?? keyId, { to, from: memberId, reason: 'drain', prepare: active, local: own })
+      }
+    })
+
+    const level = result.status === 'drained' ? 'info' : 'warn'
+    this.#logger[level]({ ...result, own }, result.status === 'drained' ? 'Moved the Durable Objects of this member away.' : 'Some Durable Objects of this member were not moved away.')
     return result
   }
 
@@ -989,7 +1243,14 @@ export class DurableObjectHost {
     }
 
     // Active instances hold the lease, so the placement is only checked before activating
-    const owner = await this.#resolveOwner(key)
+    let owner = await this.#resolveOwner(key)
+
+    // An object placed on this member while it is draining (placed before the flag was seen by every member, or left by
+    // an interrupted drain) is not activated here, but moved to another member first, when there is one: the caller
+    // follows it there
+    if (this.#cluster.isSelf(owner) && !this.#instances.has(key) && (await this.#registry.isMemberDraining(this.#memberId))) {
+      owner = (await this.#rebindDraining(key, record)) ?? owner
+    }
 
     if (!this.#cluster.isSelf(owner)) {
       if (forwarded) {

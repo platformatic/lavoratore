@@ -181,6 +181,25 @@ async function move (logger, configFile, args, { application, parseArgs, logFata
   const mover = new Mover(config, { logger })
 
   try {
+    if (values.from !== undefined && limit === Infinity) {
+      const { from, to = null } = values
+      const result = await mover.drain(from, { to, prepare })
+      const where = to ? ` to "${to}"` : ''
+
+      switch (result.status) {
+        case 'drained':
+          logger.info(`Drained the member "${from}" of the application "${application.id}"${where}: ${result.moved} Durable Objects moved, ${result.rebound} rebound, and it receives no new ones.`)
+          break
+        case 'blocked':
+          logFatalError(logger, `The member "${from}" of the application "${application.id}" is draining, but ${result.remaining} Durable Objects of the classes ${result.namespaces.join(', ')} have no other member to go to${where}: ${result.moved} moved, ${result.rebound} rebound.`)
+          break
+        default:
+          logFatalError(logger, `The member "${from}" of the application "${application.id}" is draining, but ${result.remaining} Durable Objects are left on it: ${result.moved} moved, ${result.rebound} rebound, ${result.failed} failed, ${result.blocked} without a member to go to${where}. Run the command again.`)
+      }
+
+      return
+    }
+
     if (values.from !== undefined) {
       const { from, to = null } = values
       const objectKeys = await mover.placedOn(from, limit)
@@ -208,7 +227,7 @@ async function move (logger, configFile, args, { application, parseArgs, logFata
         }
       }
 
-      logger.info(`Moved ${moved} of the ${objectKeys.length} Durable Objects of the application "${application.id}" placed on the member "${from}"${limit === Infinity ? '' : ` (up to ${limit})`}: ${refused} not moved.`)
+      logger.info(`Moved ${moved} of the ${objectKeys.length} Durable Objects of the application "${application.id}" placed on the member "${from}" (up to ${limit}): ${refused} not moved.`)
 
       if (refused > 0) {
         logFatalError(logger, `${refused} Durable Objects were not moved.`)
@@ -339,13 +358,15 @@ export function createCommands (id) {
         footer: `
 The first form moves one object, given by its class and its name or ID, to the
 member with the given ID, which must be live, host the class and not be draining.
-The second moves the objects placed on a member, up to the limit, to the given
-member or to members chosen by the strategy of the placement. The objects keep
-their data and pending events: the previous member stops them once their events
-in flight complete, and the new one activates them, unless --no-prepare is given,
-in which case their next event activates them. The member the objects are moved
-from keeps receiving new objects. The command exits with an error when an object
-was not moved.
+The second moves the objects placed on a member, to the given member or to
+members chosen by the strategy of the placement. Without --limit, it drains the
+member: the member is marked as draining, so that it receives no new objects
+until it restarts, and emptied; the command exits with an error unless every
+object was moved. With --limit, up to that many objects are moved, and the
+member keeps receiving new ones. The objects keep their data and pending
+events: the previous member stops them once their events in flight complete,
+and the new one activates them, unless --no-prepare is given, in which case
+their next event activates them.
 `
       },
       [applyCommand]: {

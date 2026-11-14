@@ -1,7 +1,8 @@
 import { ensureLoggableError } from '@platformatic/foundation'
 import { hostname } from 'node:os'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { ClusterNode } from './cluster.js'
-import { ValkeyRegistry } from './valkey.js'
+import { namespacesInterval, ValkeyRegistry } from './valkey.js'
 
 // The steps of a move of a Durable Object to another member, shared by DurableObjectHost.moveObject(), which runs them
 // from an application of a Watt instance, and by the Mover below, which runs them from outside. The placement is
@@ -85,6 +86,141 @@ export async function performMove ({ registry, objectKey, to, from: expected = n
   return { outcome: 'moved', objectKey, from: from.memberId, to, evicted, prepared }
 }
 
+// The namespace key of an object key, "<application>/<namespace key>/<id>"
+function keyIdOf (objectKey) {
+  return objectKey.split('/')[1]
+}
+
+// Moves the objects placed on a member away from it, to drain the member: when it stops, on request (see
+// DurableObjectHost.drainMember()) or by the command. scan() lists the keys of the objects placed on the member,
+// pick(objectKey) chooses the member to move one to, or null when none can receive it, and move(objectKey, to) moves
+// it, see performMove(). Each pass scans and moves the objects, concurrently up to the limit; the next pass catches the
+// objects placed on the member meanwhile, and retries the moves which failed; settle() is awaited before it, i.e. until
+// every member sees that the member is draining and places nothing on it. held() counts the leases the member still
+// holds, which its other threads release once the evictions of the objects moved away complete: the drain waits for
+// them, up to holdTimeout. Past the deadline, the drain returns at once: the moves in flight complete on their own. A
+// scan or a count which fails makes the drain partial, whatever it found.
+//
+// Returns the counts and the status: "drained" when no object is left on the member and no lease is held, "blocked"
+// when some objects have no member to go to, "partial" when moves failed, leases are still held, or the deadline passed
+// with objects left. The blocked objects are reported by namespace key.
+export async function drainObjects ({ scan, pick, move, logger, settle = null, held = null, holdTimeout = 10000, concurrency = 8, passes = 2, deadline = Infinity }) {
+  const result = { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] }
+  let expired = false
+  let broken = false
+  const isExpired = () => expired
+
+  const timeout = deadline === Infinity ? new Promise(() => {}) : sleep(Math.max(deadline - Date.now(), 0), null, { ref: false }).then(() => { expired = true })
+  const bounded = promise => Promise.race([promise, timeout])
+
+  try {
+    await bounded(drainPasses({ scan, pick, move, logger, settle, concurrency, passes, result, isExpired }))
+
+    if (!isExpired()) {
+      result.remaining = (await bounded(scan()))?.length ?? result.remaining
+    }
+
+    // The other threads of the member release the leases of the objects moved away once their evictions complete
+    if (!isExpired() && held && result.remaining === 0) {
+      const until = Math.min(deadline, Date.now() + holdTimeout)
+
+      while (!isExpired()) {
+        result.held = (await bounded(held())) ?? result.held
+
+        if (result.held === 0 || Date.now() >= until) {
+          break
+        }
+
+        await bounded(sleep(100, null, { ref: false }))
+      }
+    }
+  } catch (err) {
+    // A scan or a count which failed proves nothing: the drain is reported as incomplete
+    logger.warn({ err: ensureLoggableError(err) }, 'Cannot complete the drain of this member.')
+    result.failed++
+    broken = true
+  }
+
+  if (isExpired() || broken) {
+    result.status = 'partial'
+  } else if (result.remaining === 0 && result.held === 0) {
+    result.status = 'drained'
+  } else if (result.failed === 0 && result.held === 0 && result.blocked === result.remaining) {
+    result.status = 'blocked'
+  } else {
+    result.status = 'partial'
+  }
+
+  return result
+}
+
+async function drainPasses ({ scan, pick, move, logger, settle, concurrency, passes, result, isExpired }) {
+  let settled = false
+
+  for (let pass = 0; pass < passes && !isExpired(); pass++) {
+    if (pass > 0) {
+      await settle?.()
+      settled = true
+    }
+
+    const objectKeys = await scan()
+    result.remaining = objectKeys.length
+
+    // The next pass, once the flag settled, checks again
+    if (objectKeys.length === 0) {
+      continue
+    }
+
+    const blocked = new Set()
+    let failed = 0
+    let next = 0
+
+    const worker = async () => {
+      while (next < objectKeys.length && !isExpired()) {
+        const objectKey = objectKeys[next++]
+
+        try {
+          const to = await pick(objectKey)
+
+          if (!to) {
+            blocked.add(objectKey)
+            continue
+          }
+
+          const outcome = await move(objectKey, to)
+
+          if (outcome.outcome === 'moved') {
+            result[outcome.evicted ? 'moved' : 'rebound']++
+          } else if (outcome.outcome === 'refused' && outcome.reason !== 'moved' && outcome.reason !== 'unplaced') {
+            // The target became ineligible: another one is picked by the next pass. Objects moved or released by
+            // someone else meanwhile are not on the member anymore.
+            failed++
+          }
+        } catch (err) {
+          logger.warn({ err: ensureLoggableError(err), objectKey }, 'Cannot move a Durable Object away from this member.')
+          failed++
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, objectKeys.length) }, worker))
+
+    result.failed = failed
+    result.blocked = blocked.size
+    result.namespaces = Array.from(new Set(Array.from(blocked, keyIdOf))).sort()
+
+    // Only blocked objects are left: another pass would block on them again
+    if (failed === 0 && objectKeys.length === blocked.size) {
+      break
+    }
+  }
+
+  // The status is reported once the flag settled: before, objects could still be placed on the member
+  if (!settled && !isExpired()) {
+    await settle?.()
+  }
+}
+
 // Moves Durable Objects from outside the Watt instances of the application, for
 // wattpm <application>:durable-objects:move. It connects to Valkey and to the members with the configuration of the
 // application, as its threads do, and advertises no membership of its own.
@@ -92,9 +228,11 @@ export class Mover {
   #logger
   #registry
   #cluster
+  #leaseTtl
 
   constructor (config, { logger }) {
     const { application, placement } = config
+    this.#leaseTtl = config.leaseTtl
 
     if (placement.type !== 'coordinator') {
       throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
@@ -163,6 +301,36 @@ export class Mover {
   // the object and are not draining, other than the member the object is on. Returns the member, or null.
   pickTarget (objectKey, from) {
     return this.#registry.pickMember(objectKey, [from])
+  }
+
+  // Drains a member, see drainObjects(): the member is marked as draining first, so that it receives no new objects,
+  // and stays so. The objects go to the given member, or to members chosen by the strategy. Active objects are
+  // activated on their new member; the others are rebound only, and their next event restores them there.
+  async drain (memberId, { to = null, prepare = true } = {}) {
+    await this.#registry.setMemberDraining(memberId, true)
+
+    return drainObjects({
+      logger: this.#logger,
+      settle: () => sleep(namespacesInterval + 100),
+      held: () => this.#held(memberId),
+      holdTimeout: this.#leaseTtl,
+      scan: () => this.placedOn(memberId),
+      pick: async objectKey => to ?? (await this.pickTarget(objectKey, memberId))?.memberId ?? null,
+      move: async (objectKey, target) => this.moveObject(objectKey, target, { prepare: prepare && (await this.#registry.getLease(objectKey)) !== null, from: memberId })
+    })
+  }
+
+  // The leases held by the member, and the evictions, uploads and moves in flight in its threads, which it reports
+  // itself: a lease can expire while the upload of the last writes of its object is still running
+  async #held (memberId) {
+    const leases = await this.#registry.countLeases(memberId)
+    const member = await this.#registry.getMember(memberId)
+
+    if (!member) {
+      return leases
+    }
+
+    return leases + (await this.#cluster.pending(member))
   }
 
   // from is the member the object was found on, see performMove()

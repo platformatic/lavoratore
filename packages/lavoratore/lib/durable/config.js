@@ -116,6 +116,9 @@ function resolvePlacement (placement = {}, replicated, applications) {
     strategy: placement.strategy ?? 'least-loaded',
     ttl: placement.ttl ?? 30,
     orphanPolicy: placement.orphanPolicy ?? (replicated ? 'restore' : 'wait'),
+    // Draining moves the objects to other members, which restore them from the replica: without one, the objects stay
+    drainOnStop: replicated && (placement.drainOnStop ?? true),
+    drainTimeout: placement.drainTimeout ?? 10000,
     caposquadra: resolveCaposquadra(placement.caposquadra, applications)
   }
 }

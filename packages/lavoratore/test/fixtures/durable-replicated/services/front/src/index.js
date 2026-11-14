@@ -25,6 +25,15 @@ export default {
       }
     }
 
+    // Drains this member, as the tools of the Watt instance do
+    if (kind === 'drain') {
+      try {
+        return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:drain', {}))
+      } catch (err) {
+        return Response.json({ code: err.code, message: err.message }, { status: 400 })
+      }
+    }
+
     try {
       switch (`${kind}/${action}`) {
         case 'counter/increment':

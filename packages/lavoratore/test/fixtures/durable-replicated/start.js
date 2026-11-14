@@ -19,4 +19,10 @@ process.on('message', async message => {
     await runtime.close()
     process.exit(0)
   }
+
+  // Changes the number of workers of the objects application while the Watt instance runs
+  if (message?.workers) {
+    await runtime.updateApplicationsResources([{ application: 'objects', workers: message.workers }])
+    process.send({ workers: message.workers })
+  }
 })

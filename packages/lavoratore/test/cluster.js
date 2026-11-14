@@ -22,7 +22,14 @@ export async function getFreePort () {
 
 export async function call (member, path) {
   const { statusCode, body } = await request(member.url + path, { signal: AbortSignal.timeout(30000) })
-  return { statusCode, payload: await body.json() }
+  const text = await body.text()
+
+  // A response which is not JSON, i.e. an empty one from a member which is stopping, is reported with its status
+  try {
+    return { statusCode, payload: JSON.parse(text) }
+  } catch {
+    return { statusCode, payload: { raw: text } }
+  }
 }
 
 export async function getJSON (member, path) {
@@ -50,11 +57,13 @@ export async function createCluster (t, fixture = 'durable-cluster') {
 
   const keyPrefix = `lavoratore-test-${randomUUID()}`
   const members = new Set()
+  // Including the members which were closed or killed, whose logs are written too
+  const started = new Set()
   const folders = []
 
   t.after(async () => {
     if (process.env.PLT_TESTS_LOGS) {
-      for (const member of members) {
+      for (const member of started) {
         await writeFile(join(process.env.PLT_TESTS_LOGS, `${member.memberId}.log`), member.logs.map(({ line }) => line).join('\n'))
       }
     }
@@ -64,7 +73,7 @@ export async function createCluster (t, fixture = 'durable-cluster') {
   })
 
   // Restarting a member with the same options keeps its identity, address and storage
-  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000 } = {}) {
+  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000, drainTimeout = 10000 } = {}) {
     port ??= await getFreePort()
 
     if (!storage) {
@@ -82,7 +91,8 @@ export async function createCluster (t, fixture = 'durable-cluster') {
         PLT_TESTS_DO_PORT: String(port),
         PLT_TESTS_DO_STORAGE: storage,
         PLT_TESTS_WORKERS: String(workers),
-        PLT_TESTS_IDLE_TIMEOUT: String(idleTimeout)
+        PLT_TESTS_IDLE_TIMEOUT: String(idleTimeout),
+        PLT_TESTS_DRAIN_TIMEOUT: String(drainTimeout)
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc']
     })
@@ -107,6 +117,19 @@ export async function createCluster (t, fixture = 'durable-cluster') {
       members.delete(member)
     }
 
+    // Changes the number of workers of the objects application of the running member
+    member.setWorkers = async workers => {
+      child.send({ workers })
+
+      while (true) {
+        const [message] = await once(child, 'message')
+
+        if (message?.workers === workers) {
+          return
+        }
+      }
+    }
+
     member.close = async () => {
       if (child.exitCode === null && child.signalCode === null) {
         child.send('close')
@@ -118,6 +141,7 @@ export async function createCluster (t, fixture = 'durable-cluster') {
     }
 
     members.add(member)
+    started.add(member)
 
     const [message] = await Promise.race([
       once(child, 'message'),
