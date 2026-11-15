@@ -3784,6 +3784,72 @@
                     "reassign",
                     "restore"
                   ]
+                },
+                "drainOnStop": {
+                  "description": "Whether a stopping Watt instance moves its objects to the other instances, which restore them from the replica, instead of leaving them until its record expires. Requires \"storage.replica\".",
+                  "type": "boolean",
+                  "default": true
+                },
+                "drainTimeout": {
+                  "description": "Milliseconds a stopping Watt instance spends moving its objects, after which it stops with the objects left. Keep it below the graceful shutdown timeout of the runtime.",
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 10000
+                },
+                "promoted": {
+                  "description": "Whether the Watt instance receives objects. A staged deployment starts with false, and is promoted with the \"plt:lavoratore:promote\" message: until then its objects stay on the other instances, which its workers forward the calls to.",
+                  "type": "boolean",
+                  "default": true
+                },
+                "rebalance": {
+                  "description": "How the objects are moved between the Watt instances to spread them evenly, and away from the draining ones and the older deployments. Requires \"storage.replica\".",
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "description": "Whether the objects are rebalanced. Defaults to true with \"storage.replica\".",
+                      "type": "boolean",
+                      "default": true
+                    },
+                    "policy": {
+                      "description": "The policy which plans the moves.",
+                      "type": "string",
+                      "enum": [
+                        "even"
+                      ],
+                      "default": "even"
+                    },
+                    "interval": {
+                      "description": "Milliseconds between two rounds of moves.",
+                      "type": "integer",
+                      "minimum": 100,
+                      "default": 30000
+                    },
+                    "tolerance": {
+                      "description": "The share of the mean number of objects per instance within which the instances are left alone.",
+                      "type": "number",
+                      "minimum": 0,
+                      "default": 0.2
+                    },
+                    "maxMovesPerRound": {
+                      "description": "The objects moved per round, for all the classes together.",
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 20
+                    },
+                    "minMembers": {
+                      "description": "The number of live instances below which nothing is rebalanced.",
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 2
+                    },
+                    "cooldown": {
+                      "description": "Milliseconds after a move during which the object is not moved again by the rebalancer.",
+                      "type": "integer",
+                      "minimum": 0,
+                      "default": 300000
+                    }
+                  },
+                  "additionalProperties": false
                 }
               },
               "additionalProperties": false

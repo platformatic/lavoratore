@@ -2,7 +2,7 @@ import { kMetadata } from '@platformatic/foundation'
 import { needsDurableObjects, resolveDurableObjectsConfig } from './durable/config.js'
 import { idFromName, isValidId, objectKey as objectKeyOf } from './durable/ids.js'
 import { Mover } from './durable/move.js'
-import { rebuildAlarmIndex } from './durable/rebuild.js'
+import { rebuildAlarmIndex, rebuildOwnedIndex } from './durable/rebuild.js'
 import { applyCatalog, catalogStatus, loadCatalog } from './durable/status.js'
 import { loadWranglerConfig } from './wrangler.js'
 
@@ -12,6 +12,7 @@ const refusals = {
   moved: 'it moved meanwhile',
   dead: to => `the member "${to}" is not live`,
   draining: to => `the member "${to}" is draining`,
+  unpromoted: to => `the member "${to}" is not promoted`,
   unhosted: to => `the member "${to}" does not host its class`
 }
 
@@ -119,6 +120,28 @@ async function rebuildAlarms (logger, configFile, _args, { application, logFatal
 
   const { objects, alarms, rebuilt } = await rebuildAlarmIndex(config, { logger })
   logger.info(`Scanned ${objects} Durable Objects of the application "${application.id}": ${alarms} with an alarm, ${rebuilt} index entries rebuilt.`)
+}
+
+// wattpm <application>:durable-objects:rebuild-index
+async function rebuildIndex (logger, configFile, _args, { application, logFatalError }) {
+  const config = await loadDurableObjectsConfig(application.id, configFile)
+
+  if (!config) {
+    logFatalError(logger, `The application "${application.id}" has no Durable Objects.`)
+    return
+  }
+
+  if (config.placement.type !== 'coordinator') {
+    logFatalError(logger, 'The index of the Durable Objects of each member exists with the "coordinator" placement only.')
+    return
+  }
+
+  const { destinations, removed, supported } = await rebuildOwnedIndex(config, { logger })
+  logger.info(`Indexed the ${destinations} placed Durable Objects of the application "${application.id}" by member: ${removed} stale entries removed.`)
+
+  if (!supported) {
+    logger.warn(`A live member of the application "${application.id}" runs a version of Lavoratore which does not maintain the index: the objects it places are not indexed until the command runs again.`)
+  }
 }
 
 // wattpm <application>:durable-objects:move
@@ -273,9 +296,11 @@ async function move (logger, configFile, args, { application, parseArgs, logFata
 async function logMembers (logger, config, application) {
   const mover = new Mover(config, { logger })
   let members
+  let indexed
 
   try {
     members = await mover.members()
+    indexed = await mover.indexReady()
   } catch (err) {
     logger.warn(`Cannot list the members of the application "${application}": ${err.message}`)
     return
@@ -292,6 +317,10 @@ async function logMembers (logger, config, application) {
 
   for (const { memberId, address, load, objects, draining } of members.sort((a, b) => a.memberId.localeCompare(b.memberId))) {
     logger.info(`  ${memberId}: ${address}, load ${load}, ${objects} Durable Objects${draining ? ', draining' : ''}`)
+  }
+
+  if (!indexed) {
+    logger.info(`The index of the Durable Objects of each member is not built yet: the objects are counted by scanning the placements. The members build it once they all run a version of Lavoratore which maintains it, or "wattpm ${application}:durable-objects:rebuild-index" builds it.`)
   }
 }
 
@@ -348,10 +377,22 @@ export function createCommands (id) {
   const statusCommand = `${id}:durable-objects:status`
   const applyCommand = `${id}:durable-objects:apply`
   const moveCommand = `${id}:durable-objects:move`
+  const indexCommand = `${id}:durable-objects:rebuild-index`
 
   return {
-    commands: { [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply, [moveCommand]: move },
+    commands: { [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply, [moveCommand]: move, [indexCommand]: rebuildIndex },
     help: {
+      [indexCommand]: {
+        usage: indexCommand,
+        description: 'Build the index of the Durable Objects placed on each Watt instance, with the coordinator placement',
+        footer: `
+The index lists the objects placed on each member, so that drains and the status
+find them without scanning every placement. The members maintain it with every
+placement and build it themselves once they all run a version of Lavoratore
+which maintains it. Run the command to build it before then, or after the index
+was lost. It can run while the application runs.
+`
+      },
       [moveCommand]: {
         usage: `${moveCommand} --class <name> (--name <object name> | --id <id>) --to <memberId>, or ${moveCommand} --from <memberId> [--to <memberId>] [--limit <n>]`,
         description: 'Move Durable Objects to another Watt instance, with the coordinator placement and a replica',

@@ -25,6 +25,28 @@ export default {
       }
     }
 
+    // Asks a member to move objects of the Counter class to another, as the rebalancer does
+    if (kind === 'move-objects') {
+      try {
+        const result = await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:durable-objects:move-objects', {
+          from: url.searchParams.get('from'),
+          keyId: url.searchParams.get('keyId'),
+          count: Number(url.searchParams.get('count') ?? 1),
+          to: url.searchParams.get('to'),
+          owner: url.searchParams.get('owner')
+        })
+
+        return Response.json(result)
+      } catch (err) {
+        return Response.json({ code: err.code, message: err.message }, { status: 400 })
+      }
+    }
+
+    // Promotes this member, as ICC does through watt-extra
+    if (kind === 'promote') {
+      return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:promote', {}))
+    }
+
     // Drains this member, as the tools of the Watt instance do
     if (kind === 'drain') {
       try {

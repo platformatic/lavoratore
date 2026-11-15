@@ -1,0 +1,11 @@
+{
+  "name": "objects",
+  "main": "src/index.js",
+  "durable_objects": {
+    "bindings": [
+      { "name": "COUNTER", "class_name": "Counter" },
+      { "name": "ALARM", "class_name": "Alarmed" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter", "Alarmed"] }]
+}

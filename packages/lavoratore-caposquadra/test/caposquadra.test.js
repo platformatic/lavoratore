@@ -1,4 +1,6 @@
+import { backends } from '@platformatic/lavoratore-replication/test/backends.js'
 import { deepStrictEqual, ok, strictEqual } from 'node:assert'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -11,6 +13,7 @@ import { fixturesDir, linkPackage } from './helper.js'
 // Members listen on the same port from all their threads, which requires SO_REUSEPORT
 const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : process.platform !== 'linux' ? 'Linux only' : false
 const fixture = join(fixturesDir, 'cluster')
+const backend = backends.find(backend => !backend.skip) ?? null
 
 async function setup (t) {
   await linkPackage()
@@ -99,4 +102,34 @@ test('lavoratore-caposquadra keeps the draining flag of a record it writes again
   await sleep(4000)
   await redis.del(`${cluster.keyPrefix}:objects:member:${member.memberId}`)
   strictEqual(await waitFor(async () => (await record('objects', member)).draining ?? null, 10000), '1')
+})
+
+test('lavoratore-caposquadra rebalances the Durable Objects of the applications, instead of their workers', { skip: skip || (backend === null ? 'No replica backend is configured' : false) }, async t => {
+  await linkPackage()
+  process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `caposquadra-rebalance-${randomUUID().slice(0, 8)}`)
+  const cluster = await createCluster(t, join(fixturesDir, 'cluster-replicated'))
+  const registry = new ValkeyRegistry({ url: valkeyUrl, keyPrefix: cluster.keyPrefix, application: 'objects', commandTimeout: 1000, logger: { warn () {}, debug () {} } })
+  t.after(() => registry.close())
+
+  const a = await cluster.start({ rebalance: true, rebalanceInterval: 1000 })
+
+  for (let i = 0; i < 10; i++) {
+    strictEqual((await getJSON(a, `/counter/rebalance-${i}/increment`)).member, a.memberId)
+  }
+
+  ok(await waitFor(() => registry.indexReady()), 'The index was not built')
+  const b = await cluster.start({ rebalance: true, rebalanceInterval: 1000 })
+  ok(await waitFor(async () => (await registry.countOwned(b.memberId)) >= 4, 30000), 'No object moved to b')
+  await sleep(2500)
+  strictEqual(await registry.countOwned(a.memberId), 6)
+  strictEqual(await registry.countOwned(b.memberId), 4)
+
+  for (let i = 0; i < 10; i++) {
+    strictEqual((await getJSON(b, `/counter/rebalance-${i}/increment`)).value, 2)
+  }
+
+  // The rounds ran in lavoratore-caposquadra, which logs them with its application ID
+  const rounds = [...a.logs, ...b.logs].filter(({ line }) => line.includes('Rebalanced the Durable Objects'))
+  ok(rounds.length > 0, 'No round was logged')
+  ok(rounds.every(({ line }) => line.includes('lavoratore-caposquadra')), 'A round ran outside lavoratore-caposquadra')
 })

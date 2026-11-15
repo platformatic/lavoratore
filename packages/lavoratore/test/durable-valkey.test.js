@@ -246,14 +246,38 @@ test('Valkey moves the placement of an object to an eligible member only, and on
 
   await redis.sadd(`${keyPrefix}:app:destination:app/ns1/1`, 'a')
   deepStrictEqual(await registry.getDestination('app/ns1/1'), { memberId: 'a', address: 'ws://a' })
-  deepStrictEqual(await registry.getMember('b'), { memberId: 'b', address: 'ws://b', namespaces: ['ns1'], draining: false })
-  deepStrictEqual(await registry.getMember('e'), { memberId: 'e', address: 'ws://e', namespaces: ['ns1'], draining: true })
+  deepStrictEqual(await registry.getMember('b'), { memberId: 'b', address: 'ws://b', namespaces: ['ns1'], draining: false, features: ['owned-index'], deployment: null, promoted: true })
+  deepStrictEqual(await registry.getMember('e'), { memberId: 'e', address: 'ws://e', namespaces: ['ns1'], draining: true, features: ['owned-index'], deployment: null, promoted: true })
   strictEqual(await registry.getMember('missing'), null)
 
   strictEqual((await registry.rebindDestination('app/ns1/1', 'b', 'c')).outcome, 'moved')
   strictEqual((await registry.rebindDestination('app/ns1/1', 'a', 'missing')).outcome, 'dead')
   strictEqual((await registry.rebindDestination('app/ns1/1', 'a', 'd')).outcome, 'unhosted')
   strictEqual((await registry.rebindDestination('app/ns1/1', 'a', 'e')).outcome, 'draining')
+
+  // A staged deployment receives no moved object until it is promoted, whatever its threads advertise meanwhile, and
+  // advertises its deployment
+  await registry.setMemberIncarnation('c', { pid: 1, started: 1 }, { promoted: false })
+  await registry.setMemberNamespaces('c', ['ns1'], { deployment: { id: 'd1', admission: 2 } })
+  deepStrictEqual((await registry.getMember('c')).deployment, { id: 'd1', admission: 2 })
+  strictEqual((await registry.getMember('c')).promoted, false)
+  strictEqual((await registry.rebindDestination('app/ns1/1', 'a', 'c')).outcome, 'unpromoted')
+  await registry.setMemberPromoted('c')
+  await registry.setMemberNamespaces('c', ['ns1'])
+  strictEqual((await registry.getMember('c')).promoted, true)
+  await registry.setMemberIncarnation('c', { pid: 2, started: 2 }, { promoted: false })
+  strictEqual((await registry.getMember('c')).promoted, false)
+  await registry.setMemberIncarnation('c', { pid: 3, started: 3 })
+  strictEqual((await registry.getMember('c')).promoted, true)
+
+  // The build of the index removes the stale entries atomically with their check, and the rebalancing claim is renewed
+  // by its owner only, who is the only one to hold it
+  strictEqual(await registry.claimRebalance('me', 5000), true)
+  strictEqual(await registry.claimRebalance('other', 5000), false)
+  strictEqual(await registry.renewRebalance('other', 5000), false)
+  strictEqual(await registry.renewRebalance('me', 5000), true)
+  strictEqual(await registry.rebalanceHeldBy('me'), true)
+  strictEqual(await registry.rebalanceHeldBy('other'), false)
   deepStrictEqual(await registry.getDestination('app/ns1/1'), { memberId: 'a', address: 'ws://a' })
 
   // The token of the lease held when the placement is rebound identifies the activation to stop
@@ -272,6 +296,59 @@ test('Valkey moves the placement of an object to an eligible member only, and on
   for (let i = 0; i < 6; i++) {
     strictEqual((await registry.resolve(`app/ns1/new-${i}`, false)).memberId, 'c')
   }
+})
+
+test('Valkey members which are not promoted are never live as promoted', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const redis = new Redis(url)
+  t.after(() => redis.quit())
+  const record = `${keyPrefix}:app:member:s`
+
+  // Two threads of a staged member: the first heartbeat makes the record live with the flag, so there is no moment in
+  // which the member is live without it
+  const first = createRegistry(t, { keyPrefix })
+  const second = createRegistry(t, { keyPrefix })
+  await first.setMemberNamespaces('s', ['ns1'])
+  first.member({ memberId: 's', address: 'ws://s', ttl: 60, getLoad: () => 0, promoted: false })
+  second.member({ memberId: 's', address: 'ws://s', ttl: 60, getLoad: () => 0, promoted: false })
+  await first.heartbeat()
+  deepStrictEqual(await redis.hmget(record, 'address', 'promoted', 'pid'), ['ws://s', '0', String(process.pid)])
+  strictEqual((await first.getMember('s')).promoted, false)
+  await second.heartbeat()
+  strictEqual((await first.getMember('s')).promoted, false)
+
+  // The record expired: the heartbeat of either thread writes it again unpromoted
+  await redis.del(record)
+  await second.heartbeat()
+  deepStrictEqual(await redis.hmget(record, 'promoted', 'pid'), ['0', String(process.pid)])
+  strictEqual((await first.getMember('s')).promoted, false)
+
+  // Promoted from outside, as by the command or another thread: the threads learn it at their next heartbeat, and a
+  // record which expires afterwards is not written unpromoted again by any of them
+  await first.setMemberPromoted('s')
+  strictEqual((await first.getMember('s')).promoted, true)
+  await first.heartbeat()
+  await second.heartbeat()
+  await redis.del(record)
+  await second.heartbeat()
+  await first.heartbeat()
+  strictEqual((await first.getMember('s')).promoted, true)
+
+  // A promotion written while the expired record is written again stands
+  await redis.del(record)
+  const third = createRegistry(t, { keyPrefix })
+  third.member({ memberId: 's', address: 'ws://s', ttl: 60, getLoad: () => 0, promoted: false })
+  await third.setMemberPromoted('s')
+  await third.setMemberIncarnation('s', { pid: process.pid, started: Date.now() }, { promoted: false, expired: true })
+  strictEqual(await redis.hget(record, 'promoted'), '1')
+
+  // A record of a previous process is taken over with the configuration of the new one
+  await redis.hset(record, 'pid', '1', 'started', '1', 'draining', '1')
+  const fourth = createRegistry(t, { keyPrefix })
+  fourth.member({ memberId: 's', address: 'ws://s', ttl: 60, getLoad: () => 0, promoted: false })
+  await fourth.heartbeat()
+  deepStrictEqual(await redis.hmget(record, 'promoted', 'draining', 'pid'), ['0', null, String(process.pid)])
+  strictEqual((await fourth.getMember('s')).promoted, false)
 })
 
 test('Valkey leases follow the placement of the objects', { skip }, async t => {
@@ -308,4 +385,61 @@ test('Valkey leases follow the placement of the objects', { skip }, async t => {
   // The member is given explicitly by the hosts, and derived from the owner otherwise
   deepStrictEqual(await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000, 'b'), { token: 2 })
   deepStrictEqual(await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000, 'a'), { misrouted: true })
+})
+
+test('Valkey indexes the objects placed on each member', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const [a, b] = [createRegistry(t, { keyPrefix }), createRegistry(t, { keyPrefix })]
+  const redis = new Redis(url)
+  t.after(() => redis.quit())
+  const owned = async memberId => (await redis.smembers(`${keyPrefix}:app:owned:${memberId}`)).sort()
+
+  // The members advertise the feature with their namespaces
+  for (const [registry, memberId] of [[a, 'a'], [b, 'b']]) {
+    await registry.setMemberNamespaces(memberId, ['ns'])
+    await registry.member({ memberId, address: `ws://${memberId}`, ttl: 60, getLoad: () => 0 }).heartbeat()
+  }
+
+  strictEqual(await a.indexSupported(), true)
+  strictEqual(await a.indexReady(), false)
+
+  // Placements, moves, releases and deletions maintain the owned sets
+  const owner = await a.resolve('app/ns/1', false)
+  const other = owner.memberId === 'a' ? 'b' : 'a'
+  deepStrictEqual(await owned(owner.memberId), ['app/ns/1'])
+  strictEqual((await a.rebindDestination('app/ns/1', owner.memberId, other)).outcome, 'rebound')
+  deepStrictEqual(await owned(owner.memberId), [])
+  deepStrictEqual(await owned(other), ['app/ns/1'])
+  deepStrictEqual(await a.listOwned(other), ['app/ns/1'])
+  await a.releaseDestination('app/ns/1', other)
+  deepStrictEqual(await owned(other), [])
+
+  const second = await a.resolve('app/ns/2', false)
+  deepStrictEqual(await owned(second.memberId), ['app/ns/2'])
+  await a.deleteObjects('app/ns/')
+  deepStrictEqual(await owned(second.memberId), [])
+  strictEqual(await a.getDestination('app/ns/2'), null)
+
+  // Placements made without the index, and stale entries, are fixed by the build, which one builder runs at a time
+  await redis.sadd(`${keyPrefix}:app:destination:app/ns/3`, 'a')
+  await redis.sadd(`${keyPrefix}:app:destination:app/ns/4`, 'b')
+  await redis.sadd(`${keyPrefix}:app:owned:a`, 'app/ns/4', 'app/ns/gone')
+  deepStrictEqual(await a.placedOn('a'), ['app/ns/3'])
+
+  await redis.set(`${keyPrefix}:app:owned-index:claim`, 'other', 'PX', 5000)
+  deepStrictEqual(await a.rebuildIndex(), { status: 'claimed', destinations: 0, removed: 0 })
+  strictEqual(await a.indexReady(), false)
+  await redis.del(`${keyPrefix}:app:owned-index:claim`)
+
+  deepStrictEqual(await b.rebuildIndex(), { status: 'built', destinations: 2, removed: 1 })
+  strictEqual(await a.indexReady(), true)
+  deepStrictEqual(await owned('a'), ['app/ns/3'])
+  deepStrictEqual(await owned('b'), ['app/ns/4'])
+  deepStrictEqual(await a.placedOn('a'), ['app/ns/3'])
+  strictEqual(await a.countOwned('b'), 1)
+
+  // A live member running a version without the index prevents the build
+  await redis.hset(`${keyPrefix}:app:member:legacy`, 'address', 'ws://legacy', 'load', '0')
+  await redis.sadd(`${keyPrefix}:app:members`, 'legacy')
+  strictEqual(await a.indexSupported(), false)
 })

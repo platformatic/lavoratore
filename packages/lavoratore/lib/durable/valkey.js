@@ -157,9 +157,10 @@ const commitCatalogScript = `
 
 // Moves the placement of an object from a member to another, unless the object moved meanwhile, or the target is not
 // eligible anymore: the destination (KEYS[1]) must hold exactly the source (ARGV[1]), and the record of the target
-// (KEYS[2]) must be live, host the namespace of the object (ARGV[3]) and not be draining. The checks and the update are
-// atomic, so a move committed while the target starts draining is included in its drain, and one arriving afterward is
-// refused.
+// (KEYS[2]) must be live, host the namespace of the object (ARGV[3]), be promoted and not be draining. The checks and the
+// update are atomic, so a move committed while the target starts draining is included in its drain, and one arriving
+// afterward is refused. The owned sets of the source (KEYS[4]) and of the target (KEYS[5]) are updated with the
+// destination, see indexDestinationScript.
 const rebindDestinationScript = `
   local members = redis.call('SMEMBERS', KEYS[1])
 
@@ -167,7 +168,7 @@ const rebindDestinationScript = `
     return { 'moved' }
   end
 
-  local target = redis.call('HMGET', KEYS[2], 'address', 'namespaces', 'draining')
+  local target = redis.call('HMGET', KEYS[2], 'address', 'namespaces', 'draining', 'promoted')
 
   if not target[1] then
     return { 'dead' }
@@ -175,6 +176,10 @@ const rebindDestinationScript = `
 
   if target[3] == '1' then
     return { 'draining' }
+  end
+
+  if target[4] == '0' then
+    return { 'unpromoted' }
   end
 
   if target[2] then
@@ -193,7 +198,60 @@ const rebindDestinationScript = `
 
   redis.call('DEL', KEYS[1])
   redis.call('SADD', KEYS[1], ARGV[2])
+  redis.call('SREM', KEYS[4], ARGV[4])
+  redis.call('SADD', KEYS[5], ARGV[4])
   return { 'rebound', tonumber(redis.call('HGET', KEYS[3], 'token')) or 0 }
+`
+
+// Deletes the placement of an object (KEYS[1]), removing it from the owned sets (ARGV[1] is their prefix) of the members
+// it is placed on. ARGV[2] is the key of the object.
+const deleteDestinationScript = `
+  for _, memberId in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+    redis.call('SREM', ARGV[1] .. memberId, ARGV[2])
+  end
+
+  redis.call('DEL', KEYS[1])
+  return 1
+`
+
+// Removes from the owned set of a member (KEYS[1], ARGV[1] is the member) the objects given (ARGV[3] and after) which are
+// not placed on it (ARGV[2] is the prefix of the placements), atomically with the check: an object which moves back to
+// the member meanwhile keeps its entry. Returns the number of entries removed.
+const pruneOwnedScript = `
+  local removed = 0
+
+  for i = 3, #ARGV do
+    if redis.call('SISMEMBER', ARGV[2] .. ARGV[i], ARGV[1]) == 0 then
+      removed = removed + redis.call('SREM', KEYS[1], ARGV[i])
+    end
+  end
+
+  return removed
+`
+
+// Indexes the placement of an object (KEYS[1]) in the owned sets of its members, "<prefix>:owned:<memberId>" (ARGV[1] is
+// the prefix): the sets of the destinations of each member, which @platformatic/coordinator maintains with every binding
+// (its memberIndex option) and which the scripts above maintain with every move and deletion, so that the objects of a
+// member are listed without scanning every placement. The object (ARGV[2]) is added to the sets of the members it is
+// placed on, and removed from those of the other members given (ARGV[3] and after), atomically with the read of the
+// placement: a move committed meanwhile is not undone. Used to build the index for the placements made before it
+// existed, see ValkeyRegistry.rebuildIndex().
+const indexDestinationScript = `
+  local members = redis.call('SMEMBERS', KEYS[1])
+  local placed = {}
+
+  for _, memberId in ipairs(members) do
+    placed[memberId] = true
+    redis.call('SADD', ARGV[1] .. memberId, ARGV[2])
+  end
+
+  for i = 3, #ARGV do
+    if not placed[ARGV[i]] then
+      redis.call('SREM', ARGV[1] .. ARGV[i], ARGV[2])
+    end
+  end
+
+  return #members
 `
 
 // The member of an owner, "<memberId>#<worker>#<pid>#<thread>" (see DurableObjectHost)
@@ -209,30 +267,68 @@ function escapeGlob (value) {
 // The namespaces advertised by the members are read at most this often
 export const namespacesInterval = 1000
 
+// The features of this version of Lavoratore, advertised with the record of the member so that the members can tell
+// whether every live member maintains the index of the objects of each member, see ValkeyRegistry.indexSupported()
+export const memberFeatures = ['owned-index']
+
+// The claim of the build of the index is refreshed while the build runs, and expires if the builder dies
+const indexClaimTtl = 30000
+
+// Extends a claim (KEYS[1]) held by its owner (ARGV[1]) for ARGV[2] milliseconds. Returns 1, or 0 when the claim is held
+// by someone else or expired.
+const renewClaimScript = `
+  if redis.call('GET', KEYS[1]) == ARGV[1] then
+    redis.call('PEXPIRE', KEYS[1], ARGV[2])
+    return 1
+  end
+
+  return 0
+`
+
 // Picks the member of a new object among those hosting its namespace, which they advertise with their records: not a
-// deployment which was not applied yet, which hosts none, nor an older one which lacks the class. The namespaces are
-// read before resolving, at most once per second: a member which joined since is unknown, and not eligible until they
-// are read again. Members running a version of Lavoratore which advertises nothing (null) are eligible for every
-// namespace, and draining members for none. The keys of the objects are "<application>/<namespace key>/<id>".
+// deployment which was not applied yet, which hosts none, nor an older one which lacks the class. The records are read
+// before resolving, at most once per second: a member which joined since is unknown, and not eligible until they are
+// read again. Members running a version of Lavoratore which advertises nothing (null) are eligible for every namespace,
+// and draining members for none; a member which is not promoted (a staged deployment) is eligible for none either. Among
+// the eligible members, those of the newest deployment (the highest admission, see the catalog) are preferred, so that
+// new objects go where the objects of the older deployments move, see the rebalancer. The keys of the objects are
+// "<application>/<namespace key>/<id>".
 class NamespaceStrategy {
   #strategy
-  #namespaces
+  #members
 
-  constructor (strategy, namespaces) {
+  constructor (strategy, members) {
     this.#strategy = typeof strategy === 'object' && strategy !== null ? strategy : createStrategy(strategy ?? 'least-loaded')
-    this.#namespaces = namespaces
+    this.#members = members
   }
 
   pick (candidates, ctx) {
     const keyId = ctx.destinationId?.split('/')[1]
-    const eligible = keyId === undefined ? candidates : candidates.filter(candidate => this.#hosts(candidate.memberId, keyId))
+    const eligible = keyId === undefined ? candidates : newest(candidates.filter(candidate => this.#hosts(candidate.memberId, keyId)), this.#members)
     return this.#strategy.pick(eligible, ctx)
   }
 
   #hosts (memberId, keyId) {
-    const hosted = this.#namespaces.get(memberId)
-    return hosted === null || (hosted !== undefined && hosted.has(keyId))
+    const record = this.#members.get(memberId)
+
+    if (record === undefined || !record.promoted) {
+      return false
+    }
+
+    return record.hosted === null || record.hosted.has(keyId)
   }
+}
+
+// The members of the newest deployment among the given ones, see NamespaceStrategy. Members which advertise no
+// deployment count as the oldest one.
+function newest (candidates, members) {
+  let highest = -1
+
+  for (const candidate of candidates) {
+    highest = Math.max(highest, members.get(candidate.memberId)?.admission ?? 0)
+  }
+
+  return candidates.filter(candidate => (members.get(candidate.memberId)?.admission ?? 0) === highest)
 }
 
 // The process running this thread, as { pid, started }, the start time in milliseconds: it tells a restart of the Watt
@@ -255,7 +351,8 @@ export class ValkeyRegistry {
   #prefix
   #coordinator
   #member
-  #namespaces
+  #promoted
+  #members
   #draining
   #namespacesAt
   #namespacesLoading
@@ -276,17 +373,23 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doRetryAlarm', { numberOfKeys: 2, lua: retryAlarmScript })
     this.#redis.defineCommand('doClaimDueAlarms', { numberOfKeys: 1, lua: claimDueAlarmsScript })
     this.#redis.defineCommand('doCommitCatalog', { numberOfKeys: 1, lua: commitCatalogScript })
-    this.#redis.defineCommand('doRebindDestination', { numberOfKeys: 3, lua: rebindDestinationScript })
+    this.#redis.defineCommand('doRebindDestination', { numberOfKeys: 5, lua: rebindDestinationScript })
+    this.#redis.defineCommand('doDeleteDestination', { numberOfKeys: 1, lua: deleteDestinationScript })
+    this.#redis.defineCommand('doIndexDestination', { numberOfKeys: 1, lua: indexDestinationScript })
+    this.#redis.defineCommand('doPruneOwned', { numberOfKeys: 1, lua: pruneOwnedScript })
+    this.#redis.defineCommand('doRenewClaim', { numberOfKeys: 1, lua: renewClaimScript })
 
     this.#member = null
-    this.#namespaces = new Map()
+    this.#promoted = true
+    this.#members = new Map()
     this.#draining = new Set()
     this.#namespacesAt = 0
     this.#namespacesLoading = null
 
     // ClusterNode caches the owners, and only logs reassignments once
-    this.#strategy = new NamespaceStrategy(strategy, this.#namespaces)
-    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy: this.#strategy, cache: false })
+    this.#strategy = new NamespaceStrategy(strategy, this.#members)
+    // The coordinator maintains the owned sets with every binding, see indexDestinationScript
+    this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy: this.#strategy, cache: false, memberIndex: true })
   }
 
   // Commands must fail quickly when Valkey is unreachable: lease renewals cannot wait longer than the lease
@@ -311,26 +414,40 @@ export class ValkeyRegistry {
   }
 
   // Returns a coordinator Member sharing this connection, whose heartbeats keep its record alive, see heartbeat(). The
-  // Member holds the draining state of the record, see setMemberDraining()
-  member ({ memberId, address, ttl, getLoad }) {
-    this.#member = new Member({ redis: this.#redis, keyPrefix: this.#prefix, memberId, address, ttl, getLoad })
+  // Member holds the draining state of the record, see setMemberDraining(); this registry holds whether the member is
+  // promoted, from the configuration of its process until it is promoted, see setMemberPromoted()
+  member ({ memberId, address, ttl, getLoad, promoted = true }) {
+    this.#member = new Member({ redis: this.#redis, keyPrefix: this.#prefix, memberId, address, ttl, getLoad, memberIndex: true })
+    this.#promoted = promoted
     return this.#member
   }
 
-  // Refreshes the record of the Member of this thread. The record can be marked as draining by another thread of the
-  // member, by the command or by the caposquadra, which the Member does not know, and a Member which writes its record
-  // again after it expired writes the flag it knows: a Member which finds its record draining keeps it so. The flag of
-  // a record left by a previous process of the Watt instance is not kept: the new process clears it, see
-  // setMemberIncarnation()
+  // Refreshes the record of the Member of this thread, and the state of its process in it, before the Member makes the
+  // record live: a record is never live without the process which runs it and whether it is promoted. The record left by
+  // a previous process of the Watt instance, told by its PID and start time, is taken over: its draining flag is cleared
+  // and whether the member is promoted comes from the configuration again, see setMemberIncarnation(). A record which
+  // expired meanwhile, for instance while Valkey was unreachable, is written again with the state this thread knows, so
+  // that a member which is draining or not promoted stays so; a promotion written meanwhile by another thread stands.
+  //
+  // The record can be marked as draining, or promoted, by another thread of the member, by the command or by the
+  // caposquadra, which this thread does not know: a thread which finds the record of its own process draining keeps it
+  // so, and one which finds it promoted is promoted from then on, so that it never writes the record unpromoted again.
   async heartbeat () {
     const memberId = this.#member.memberId
+    const current = processIncarnation()
+    const [draining, pid, started, promoted] = await this.#redis.hmget(this.#memberKey(memberId), 'draining', 'pid', 'started', 'promoted')
+    const previous = pid === null ? null : { pid: Number(pid), started: Number(started) }
 
-    if (!this.#member.draining) {
-      const [draining, pid, started] = await this.#redis.hmget(this.#memberKey(memberId), 'draining', 'pid', 'started')
-
-      if (draining === '1' && sameIncarnation(pid === null ? null : { pid: Number(pid), started: Number(started) }, processIncarnation())) {
+    if (sameIncarnation(previous, current)) {
+      if (draining === '1' && !this.#member.draining) {
         await this.#member.setDraining(true)
       }
+
+      if (promoted !== '0') {
+        this.#promoted = true
+      }
+    } else {
+      await this.setMemberIncarnation(memberId, current, { promoted: this.#promoted, expired: previous === null })
     }
 
     await this.#member.heartbeat()
@@ -459,15 +576,33 @@ export class ValkeyRegistry {
   // never reused, so the fencing counters are not needed anymore.
   async deleteObjects (objectKeyPrefix) {
     const pattern = escapeGlob(objectKeyPrefix)
+    const destinations = `${this.#prefix}:destination:`
 
-    for (const match of [`${this.#prefix}:destination:${pattern}*`, `${this.#prefix}:do:lease:${pattern}*`, `${this.#prefix}:do:fence:${pattern}*`]) {
+    for (const match of [`${destinations}${pattern}*`, `${this.#prefix}:do:lease:${pattern}*`, `${this.#prefix}:do:fence:${pattern}*`]) {
       let cursor = '0'
 
       do {
         const [next, keys] = await this.#redis.scan(cursor, 'MATCH', match, 'COUNT', 500)
         cursor = next
 
-        if (keys.length > 0) {
+        if (keys.length === 0) {
+          continue
+        }
+
+        // The placements are removed from the owned sets of their members too, see indexDestinationScript
+        if (match.startsWith(destinations)) {
+          const pipeline = this.#redis.pipeline()
+
+          for (const key of keys) {
+            pipeline.doDeleteDestination(key, this.#ownedPrefix(), key.slice(destinations.length))
+          }
+
+          for (const [err] of await pipeline.exec()) {
+            if (err) {
+              throw err
+            }
+          }
+        } else {
           await this.#redis.del(...keys)
         }
       } while (cursor !== '0')
@@ -480,16 +615,26 @@ export class ValkeyRegistry {
     return this.#coordinator.listLiveMembers()
   }
 
-  // The record of a live member, as { memberId, address, namespaces, draining }, where namespaces is null when the
-  // member advertises none (every namespace), or null when the member is not live
+  // The record of a live member, as { memberId, address, namespaces, draining, features, deployment, promoted }, where
+  // namespaces is null when the member advertises none (every namespace), features lists those of its version of
+  // Lavoratore (see memberFeatures), deployment is { id, admission } or null when the member advertises none, and
+  // promoted is false for a member which receives no objects yet; or null when the member is not live
   async getMember (memberId) {
-    const [address, namespaces, draining] = await this.#redis.hmget(this.#memberKey(memberId), 'address', 'namespaces', 'draining')
+    const [address, namespaces, draining, features, deployment, promoted] = await this.#redis.hmget(this.#memberKey(memberId), 'address', 'namespaces', 'draining', 'features', 'deployment', 'promoted')
 
     if (address === null) {
       return null
     }
 
-    return { memberId, address, namespaces: namespaces === null ? null : JSON.parse(namespaces), draining: draining === '1' }
+    return {
+      memberId,
+      address,
+      namespaces: namespaces === null ? null : JSON.parse(namespaces),
+      draining: draining === '1',
+      features: features === null ? [] : JSON.parse(features),
+      deployment: deployment === null ? null : JSON.parse(deployment),
+      promoted: promoted !== '0'
+    }
   }
 
   // The member an object is placed on, as { memberId, address }, or null when it was never placed, when its placement was
@@ -508,17 +653,223 @@ export class ValkeyRegistry {
 
   // Moves the placement of an object from a member to another, see rebindDestinationScript. Returns { outcome, token }:
   // the outcome is 'rebound', or why the move was refused: 'moved' (the object is not placed on the source anymore),
-  // 'dead', 'draining' or 'unhosted' (the target is not live, is draining or does not host the namespace of the object).
+  // 'dead', 'draining', 'unpromoted' or 'unhosted' (the target is not live, is draining, is not promoted or does not host
+  // the namespace of the object).
   // The token is the fencing token of the lease held when the placement was rebound, or null when the object was not
   // active: it identifies the activation which the source has to stop.
   async rebindDestination (objectKey, from, to) {
     const keyId = objectKey.split('/')[1]
-    const [outcome, token = 0] = await this.#redis.doRebindDestination(this.#destinationKey(objectKey), this.#memberKey(to), this.#leaseKey(objectKey), from, to, keyId)
+    const [outcome, token = 0] = await this.#redis.doRebindDestination(this.#destinationKey(objectKey), this.#memberKey(to), this.#leaseKey(objectKey), this.#ownedKey(from), this.#ownedKey(to), from, to, keyId, objectKey)
     return { outcome, token: token || null }
   }
 
-  // The placements of the objects of the application, as { objectKey, memberIds }, read with SCAN: for the tools which
-  // run outside the Watt instances, until the objects of each member are indexed
+  // The keys of the objects placed on a member, from its owned set, see indexDestinationScript. The set is complete once
+  // the index is built, see indexReady(): before, the placements are scanned.
+  async listOwned (memberId) {
+    return this.#coordinator.listOwned(memberId)
+  }
+
+  // The number of objects placed on a member, from its owned set
+  countOwned (memberId) {
+    return this.#redis.scard(this.#ownedKey(memberId))
+  }
+
+  // The objects placed on a member, counted by namespace key, as a Map, from its owned set
+  async ownedCounts (memberId) {
+    const counts = new Map()
+
+    for (const objectKey of await this.listOwned(memberId)) {
+      const keyId = objectKey.split('/')[1]
+      counts.set(keyId, (counts.get(keyId) ?? 0) + 1)
+    }
+
+    return counts
+  }
+
+  // Claims the rebalancing of the application for an owner, for the time given in milliseconds: one member rebalances at
+  // a time, see Rebalancer. Returns whether the claim was taken.
+  async claimRebalance (owner, ttl) {
+    return (await this.#redis.set(`${this.#prefix}:do:rebalance`, owner, 'PX', ttl, 'NX')) !== null
+  }
+
+  // Extends the claim of the owner. Returns false when the owner lost it, i.e. it expired and another member took it.
+  async renewRebalance (owner, ttl) {
+    return (await this.#redis.doRenewClaim(`${this.#prefix}:do:rebalance`, owner, ttl)) === 1
+  }
+
+  // Whether the owner holds the claim now: a member asked for moves by the rebalancer checks it before each, see
+  // DurableObjectHost.moveObjects()
+  async rebalanceHeldBy (owner) {
+    return (await this.#redis.get(`${this.#prefix}:do:rebalance`)) === owner
+  }
+
+  // Remembers that an object moved, for the time given: the rebalancer leaves the objects moved recently alone, see
+  // recentlyMoved()
+  async markMoved (objectKey, ttl) {
+    await this.#redis.set(this.#movedKey(objectKey), '1', 'PX', ttl)
+  }
+
+  // The keys, among the given ones, of the objects moved within the time of their marks, as a Set
+  async recentlyMoved (objectKeys) {
+    const recent = new Set()
+
+    for (let i = 0; i < objectKeys.length; i += 500) {
+      const chunk = objectKeys.slice(i, i + 500)
+      const pipeline = this.#redis.pipeline()
+
+      for (const objectKey of chunk) {
+        pipeline.exists(this.#movedKey(objectKey))
+      }
+
+      const results = await pipeline.exec()
+
+      for (let j = 0; j < chunk.length; j++) {
+        const [err, exists] = results[j]
+
+        if (err) {
+          throw err
+        }
+
+        if (exists === 1) {
+          recent.add(chunk[j])
+        }
+      }
+    }
+
+    return recent
+  }
+
+  // The keys of the objects placed on a member, up to the limit: from its owned set when the index is built, by scanning
+  // the placements otherwise
+  async placedOn (memberId, limit = Infinity) {
+    if (await this.indexReady()) {
+      const objectKeys = await this.listOwned(memberId)
+      return objectKeys.length > limit ? objectKeys.slice(0, limit) : objectKeys
+    }
+
+    const objectKeys = []
+
+    for await (const { objectKey, memberIds } of this.destinations()) {
+      if (memberIds.includes(memberId)) {
+        objectKeys.push(objectKey)
+
+        if (objectKeys.length >= limit) {
+          break
+        }
+      }
+    }
+
+    return objectKeys
+  }
+
+  // Whether the index of the objects of each member is built, i.e. whether the owned sets list every placement: the
+  // placements made by the versions of Lavoratore without the index are added by rebuildIndex(), which writes the
+  // marker once they are
+  async indexReady () {
+    return (await this.#redis.exists(this.#indexKey())) === 1
+  }
+
+  // Whether every live member runs a version of Lavoratore which maintains the index, see memberFeatures: until then,
+  // a member of an older version can still place objects without indexing them, and the index cannot be built
+  async indexSupported () {
+    const members = await this.listLiveMembers()
+
+    if (members.length === 0) {
+      return false
+    }
+
+    const pipeline = this.#redis.pipeline()
+
+    for (const { memberId } of members) {
+      pipeline.hget(this.#memberKey(memberId), 'features')
+    }
+
+    for (const [err, features] of await pipeline.exec()) {
+      if (err) {
+        throw err
+      }
+
+      if (features === null || !JSON.parse(features).includes('owned-index')) {
+        return false
+      }
+    }
+
+    return true
+  }
+
+  // Builds the index of the objects of each member from the placements, see indexDestinationScript, then marks it as
+  // built. Every placement is indexed, and the owned entries whose placement is gone, or on another member, are removed,
+  // so the build is idempotent and can run while the members run, which maintain the index meanwhile. With claim, only
+  // one builder runs at a time: the others return { status: 'claimed' } at once. A build interrupted leaves no marker,
+  // and the next one starts over. Returns { status, destinations, removed }: the placements indexed and the stale
+  // entries removed.
+  async rebuildIndex ({ claim = true } = {}) {
+    const claimKey = `${this.#indexKey()}:claim`
+    const owner = `${process.pid}-${Math.random().toString(36).slice(2)}`
+
+    if (claim && (await this.#redis.set(claimKey, owner, 'PX', indexClaimTtl, 'NX')) === null) {
+      return { status: 'claimed', destinations: 0, removed: 0 }
+    }
+
+    const result = { status: 'built', destinations: 0, removed: 0 }
+
+    try {
+      const memberIds = await this.#redis.smembers(`${this.#prefix}:members`)
+      const prefix = `${this.#prefix}:destination:`
+      const seen = new Set()
+      let cursor = '0'
+
+      do {
+        const [next, keys] = await this.#redis.scan(cursor, 'MATCH', `${escapeGlob(prefix)}*`, 'COUNT', 500)
+        cursor = next
+        const fresh = keys.filter(key => !seen.has(key))
+
+        if (fresh.length === 0) {
+          continue
+        }
+
+        const pipeline = this.#redis.pipeline()
+
+        for (const key of fresh) {
+          seen.add(key)
+          pipeline.doIndexDestination(key, this.#ownedPrefix(), key.slice(prefix.length), ...memberIds)
+        }
+
+        if (claim) {
+          pipeline.pexpire(claimKey, indexClaimTtl)
+        }
+
+        for (const [err] of await pipeline.exec()) {
+          if (err) {
+            throw err
+          }
+        }
+
+        result.destinations += fresh.length
+      } while (cursor !== '0')
+
+      // The entries of the objects which are not placed on the member anymore: deleted by a version without the index,
+      // or left by a build interrupted before. Checked and removed atomically, see pruneOwnedScript.
+      for (const memberId of memberIds) {
+        const owned = await this.listOwned(memberId)
+
+        for (let i = 0; i < owned.length; i += 500) {
+          result.removed += await this.#redis.doPruneOwned(this.#ownedKey(memberId), memberId, `${this.#prefix}:destination:`, ...owned.slice(i, i + 500))
+        }
+      }
+
+      await this.#redis.set(this.#indexKey(), String(Date.now()))
+    } finally {
+      if (claim) {
+        await this.#redis.del(claimKey)
+      }
+    }
+
+    return result
+  }
+
+  // The placements of the objects of the application, as { objectKey, memberIds }, read with SCAN: for the drains and
+  // the tools until the objects of each member are indexed, see placedOn()
   async * destinations () {
     const prefix = `${this.#prefix}:destination:`
     const seen = new Set()
@@ -571,10 +922,41 @@ export class ValkeyRegistry {
     return pid === null ? null : { pid: Number(pid), started: Number(started) }
   }
 
-  // Records the process running a member. A new process is not draining: the flag of the previous one is cleared with
-  // the same command, so that no heartbeat finds the new process draining, see heartbeat()
-  async setMemberIncarnation (memberId, { pid, started }) {
-    await this.#redis.multi().hset(this.#memberKey(memberId), 'pid', String(pid), 'started', String(started)).hdel(this.#memberKey(memberId), 'draining').exec()
+  // Records the process running a member, see heartbeat(). A new process is not draining: the flag of the previous one
+  // is cleared with the same command, so that no heartbeat finds the new process draining. Whether the process is
+  // promoted comes from its configuration, see setMemberPromoted(): a staged deployment starts unpromoted again. A record
+  // which expired (no previous process) is written with the state of the process only where it has none: a draining
+  // flag written again by another thread stays, and so does a promotion written meanwhile.
+  async setMemberIncarnation (memberId, { pid, started }, { promoted = true, expired = false } = {}) {
+    const key = this.#memberKey(memberId)
+    const multi = this.#redis.multi().hset(key, 'pid', String(pid), 'started', String(started))
+
+    if (expired) {
+      if (!promoted) {
+        multi.hsetnx(key, 'promoted', '0')
+      }
+    } else {
+      multi.hdel(key, 'draining')
+
+      if (promoted) {
+        multi.hdel(key, 'promoted')
+      } else {
+        multi.hset(key, 'promoted', '0')
+      }
+    }
+
+    await multi.exec()
+  }
+
+  // Promotes a member: it receives new, orphaned and moved objects from now on. The flag is kept in the record of the
+  // member, for all its threads, until its process restarts, see setMemberIncarnation(); its threads learn it at their
+  // next heartbeat, see heartbeat(). Promoting a promoted member changes nothing, so a promotion can be repeated.
+  async setMemberPromoted (memberId) {
+    await this.#redis.hset(this.#memberKey(memberId), 'promoted', '1')
+
+    if (this.#member?.memberId === memberId) {
+      this.#promoted = true
+    }
   }
 
   // Marks a member as draining in its record, or not anymore: a draining member is bound to no new object by the
@@ -593,18 +975,22 @@ export class ValkeyRegistry {
     }
   }
 
-  // Writes the namespaces a member hosts in its record, see NamespaceStrategy. Written before the heartbeat which makes
-  // the record live, so that the member is never eligible for namespaces it does not host; a record which expired
-  // meanwhile is created without a TTL, and gets one from the heartbeat which follows.
-  async setMemberNamespaces (memberId, keyIds) {
-    await this.#redis.hset(this.#memberKey(memberId), 'namespaces', JSON.stringify(keyIds))
+  // Writes what a member advertises in its record, see NamespaceStrategy: the namespaces it hosts, the features of its
+  // version of Lavoratore and its deployment ({ id, admission }, see the catalog). Written before the heartbeat which
+  // makes the record live, so that the member is never eligible for namespaces it does not host; a record which expired
+  // meanwhile is created without a TTL, and gets one from the heartbeat which follows. Whether the member is promoted is
+  // state of the member, not of the thread, see setMemberPromoted().
+  async setMemberNamespaces (memberId, keyIds, { deployment = null } = {}) {
+    const key = this.#memberKey(memberId)
+    const multi = this.#redis.multi().hset(key, 'namespaces', JSON.stringify(keyIds), 'features', JSON.stringify(memberFeatures))
+    await (deployment ? multi.hset(key, 'deployment', JSON.stringify(deployment)) : multi.hdel(key, 'deployment')).exec()
   }
 
   // Removes a member from the placement of an object, so that the next resolution places it again: used by a member
   // which does not host the namespace of an object placed on it. Only that member is removed, atomically: a release
-  // delayed past a new placement leaves the new member in place.
+  // delayed past a new placement leaves the new member in place. The object leaves the owned set of the member too.
   async releaseDestination (objectKey, memberId) {
-    await this.#redis.srem(this.#destinationKey(objectKey), memberId)
+    await this.#redis.multi().srem(this.#destinationKey(objectKey), memberId).srem(this.#ownedKey(memberId), objectKey).exec()
   }
 
   // Returns { memberId, address, reassigned, previous } or null when every member owning the object is dead and
@@ -668,15 +1054,15 @@ export class ValkeyRegistry {
     const pipeline = this.#redis.pipeline()
 
     for (const memberId of memberIds) {
-      pipeline.hmget(this.#memberKey(memberId), 'namespaces', 'draining')
+      pipeline.hmget(this.#memberKey(memberId), 'namespaces', 'draining', 'deployment', 'promoted')
     }
 
     const results = await pipeline.exec()
-    this.#namespaces.clear()
+    this.#members.clear()
     this.#draining.clear()
 
     for (let i = 0; i < memberIds.length; i++) {
-      const [err, [value, draining]] = results[i]
+      const [err, [value, draining, deployment, promoted]] = results[i]
 
       if (err) {
         throw err
@@ -686,7 +1072,11 @@ export class ValkeyRegistry {
         this.#draining.add(memberIds[i])
       }
 
-      this.#namespaces.set(memberIds[i], draining === '1' ? new Set() : value === null ? null : new Set(JSON.parse(value)))
+      this.#members.set(memberIds[i], {
+        hosted: draining === '1' ? new Set() : value === null ? null : new Set(JSON.parse(value)),
+        promoted: promoted !== '0',
+        admission: deployment === null ? 0 : (JSON.parse(deployment).admission ?? 0)
+      })
     }
   }
 
@@ -746,8 +1136,26 @@ export class ValkeyRegistry {
     return `${this.#prefix}:destination:${objectKey}`
   }
 
+  // The objects placed on a member, as @platformatic/coordinator keys them with the memberIndex option
+  #ownedKey (memberId) {
+    return `${this.#ownedPrefix()}${memberId}`
+  }
+
+  #ownedPrefix () {
+    return `${this.#prefix}:owned:`
+  }
+
+  // The marker of the index of the objects of each member, see rebuildIndex()
+  #indexKey () {
+    return `${this.#prefix}:owned-index`
+  }
+
   #leaseKey (objectKey) {
     return `${this.#prefix}:do:lease:${objectKey}`
+  }
+
+  #movedKey (objectKey) {
+    return `${this.#prefix}:do:moved:${objectKey}`
   }
 
   #fenceKey (objectKey) {

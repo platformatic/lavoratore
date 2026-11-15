@@ -11,7 +11,7 @@ const kCatalogVersion = 1
 // Every deployment is recorded, forever: a deployment which was forgotten would look new when one of its Watt instances
 // restarts, and could undo the changes made since. Identities are stored hashed, so that a deployment takes less than
 // 100 bytes, with the key of its class mapping and its admission.
-function identityKey (deployment) {
+export function identityKey (deployment) {
   return createHash('sha256').update(deployment).digest('hex').slice(0, 16)
 }
 

@@ -1,0 +1,128 @@
+// The "even" policy of the rebalancer, see docs/design/move-and-rebalance.md: it plans the moves which spread the objects
+// of each namespace evenly over the members which can receive them, preferring the newest deployment.
+//
+// members: [{ memberId, draining, promoted, namespaces, deployment, objects }], where namespaces lists the namespace keys
+// the member hosts (null for every namespace), promoted is false for a member which cannot receive objects yet (a staged
+// deployment), deployment is { id, admission } (null when unknown, see DurableObjectHost) and objects counts the objects
+// placed on the member by namespace key, { [keyId]: count }, from its owned set.
+//
+// Returns the moves to make now, [{ from, to, keyId, count }], at most maxMovesPerRound objects in all, in two passes:
+//
+// 1. Evacuation: the objects of the members which are not targets (draining, not promoted, or of an older deployment than
+//    the newest one hosting the namespace) go to the targets, the least loaded first, so that the members of a new
+//    deployment, which start empty, fill up evenly.
+// 2. Balance: among the targets, the members above mean * (1 + tolerance) give objects to those below
+//    mean * (1 - tolerance), the most loaded to the least loaded, as long as the two differ by more than one object, so
+//    that two rounds never move an object back and forth.
+//
+// A namespace whose only eligible host is the member holding its objects is left alone. The policy chooses counts, not
+// objects: the source picks the objects to move, see Rebalancer.
+export const defaults = { tolerance: 0.2, maxMovesPerRound: 20 }
+
+function hosts (member, keyId) {
+  return member.namespaces === null || member.namespaces === undefined || member.namespaces.includes(keyId)
+}
+
+function admissionOf (member) {
+  return member.deployment?.admission ?? 0
+}
+
+// The members which can receive the objects of a namespace: live, hosting it, promoted and not draining, among those of
+// the newest deployment
+function targetsOf (members, keyId) {
+  const eligible = members.filter(member => !member.draining && member.promoted !== false && hosts(member, keyId))
+
+  if (eligible.length === 0) {
+    return []
+  }
+
+  const newest = Math.max(...eligible.map(admissionOf))
+  return eligible.filter(member => admissionOf(member) === newest)
+}
+
+function byLoad (loads, ascending) {
+  return (a, b) => {
+    const difference = loads.get(a.memberId) - loads.get(b.memberId)
+    return (ascending ? difference : -difference) || a.memberId.localeCompare(b.memberId)
+  }
+}
+
+export function plan (members, options = {}) {
+  const { tolerance, maxMovesPerRound } = { ...defaults, ...options }
+
+  if (!(tolerance >= 0) || !(Number.isInteger(maxMovesPerRound) && maxMovesPerRound > 0)) {
+    throw new TypeError('The tolerance of the "even" policy must be a non-negative number, and maxMovesPerRound a positive integer.')
+  }
+
+  const keyIds = new Set()
+
+  for (const member of members) {
+    for (const [keyId, count] of Object.entries(member.objects ?? {})) {
+      if (count > 0) {
+        keyIds.add(keyId)
+      }
+    }
+  }
+
+  const moves = new Map()
+  let budget = maxMovesPerRound
+
+  const move = (from, to, keyId) => {
+    const key = `${from}\n${to}\n${keyId}`
+    const entry = moves.get(key) ?? { from, to, keyId, count: 0 }
+    entry.count++
+    moves.set(key, entry)
+  }
+
+  for (const keyId of Array.from(keyIds).sort()) {
+    if (budget === 0) {
+      break
+    }
+
+    const targets = targetsOf(members, keyId)
+    const targetIds = new Set(targets.map(member => member.memberId))
+    const loads = new Map(members.map(member => [member.memberId, member.objects?.[keyId] ?? 0]))
+
+    // Pass 1: the members which are not targets give everything away, the most loaded first
+    const sources = members.filter(member => !targetIds.has(member.memberId) && loads.get(member.memberId) > 0).sort(byLoad(loads, false))
+
+    for (const source of sources) {
+      // Without a target, the objects stay where they are: the drain of the member reports them as blocked
+      while (budget > 0 && loads.get(source.memberId) > 0 && targets.length > 0) {
+        const target = targets.slice().sort(byLoad(loads, true))[0]
+        loads.set(source.memberId, loads.get(source.memberId) - 1)
+        loads.set(target.memberId, loads.get(target.memberId) + 1)
+        move(source.memberId, target.memberId, keyId)
+        budget--
+      }
+    }
+
+    // Pass 2: the targets even out
+    if (targets.length < 2) {
+      continue
+    }
+
+    const total = targets.reduce((sum, member) => sum + loads.get(member.memberId), 0)
+    const mean = total / targets.length
+    const high = mean * (1 + tolerance)
+    const low = mean * (1 - tolerance)
+
+    while (budget > 0) {
+      const sorted = targets.slice().sort(byLoad(loads, false))
+      const most = sorted[0]
+      const least = sorted[sorted.length - 1]
+      const difference = loads.get(most.memberId) - loads.get(least.memberId)
+
+      if (!(loads.get(most.memberId) > high && loads.get(least.memberId) < low && difference > 1)) {
+        break
+      }
+
+      loads.set(most.memberId, loads.get(most.memberId) - 1)
+      loads.set(least.memberId, loads.get(least.memberId) + 1)
+      move(most.memberId, least.memberId, keyId)
+      budget--
+    }
+  }
+
+  return Array.from(moves.values())
+}

@@ -124,7 +124,7 @@ The object is given by its class and ID, or by its `objectKey`. `to` is the `mem
 2. The previous member stops the object: new events are refused and retried by the callers on the new member, the events in flight complete within the remaining validity of the lease, which the previous member cannot renew anymore, its WebSockets are closed with code 1012, as on Cloudflare, so that the clients reconnect, its last writes are replicated and its lease is released. The step names the lease it stops: delivered late, after the object moved back and was activated again, it changes nothing.
 3. The new member activates the object, restoring it from the replica, so that its next event finds it active. Unless `prepare` is `false` in the message, in which case the next event activates it. Alarms need no transfer: they are delivered to the member owning the object when they are due.
 
-The result is `{ outcome: "moved", objectKey, from, to, evicted, prepared }`, `{ outcome: "unchanged" }` when the object was on the target already, or `{ outcome: "refused", reason }` when nothing was changed: `unplaced` (the object was never activated, or its member is dead), `moved` (it moved meanwhile), `dead`, `draining` or `unhosted` (the target is not live, is draining or does not host the class). Moves need the `coordinator` placement and the replica, and fail otherwise.
+The result is `{ outcome: "moved", objectKey, from, to, evicted, prepared }`, `{ outcome: "unchanged" }` when the object was on the target already, or `{ outcome: "refused", reason }` when nothing was changed: `unplaced` (the object was never activated, or its member is dead), `moved` (it moved meanwhile), `dead`, `draining`, `unpromoted` or `unhosted` (the target is not live, is draining, is not [promoted](#deployments-and-promotion) or does not host the class). Moves need the `coordinator` placement and the replica, and fail otherwise.
 
 A move interrupted after the first step completes on its own: the previous member sees its lease renewal refused within `placement.leaseTtl / 3`, and stops the object as in the second step; the new member activates the object on its next event. An event which outlives the lease fails with `PLT_LAVORATORE_DO_OWNERSHIP_LOST`: nothing the previous member did after its lease expired is acknowledged. A move is logged at `info`, and counted in `lavoratore_do_moves_total`.
 
@@ -150,9 +150,41 @@ A member is also drained without stopping it: with the `plt:lavoratore:drain` me
 
 A draining member is never bound to a new object: the binding checks the flag atomically, so a member which chose it just before it started draining picks another. An object found on a draining member is moved to another member by the first member resolving it, or by the draining member itself before activating it, and by the next drain. The flag is kept by the heartbeats of the member, also in a record written again after it expired, and is cleared when the Watt instance restarts, which its threads tell from the process they run in, not when one of its threads does.
 
+### The index of the objects of each member
+
+Valkey keeps, next to the placement of each object, the set of the objects placed on each member (`<keyPrefix>:<application>:owned:<memberId>`), maintained atomically with every placement, move, release and deletion. Drains, the rebalancer and `durable-objects:status` read it instead of scanning every placement.
+
+The placements made by the versions of Lavoratore without the index are added to it once: when every live member advertises the index with its record, one member builds it under a claim, then writes a marker; until then, drains scan the placements and the rebalancer does not run. A member of an older version which starts after the build is not stopped from placing objects without indexing them, so finish the rollout of the version with the index before relying on it, and refuse rollbacks below that version. The build is idempotent and can also be run while the application runs, from the folder of the Watt runtime:
+
+```bash
+wattpm <application>:durable-objects:rebuild-index
+```
+
+It indexes every placement and removes the entries whose object is not placed on the member anymore. `durable-objects:status` says when the index is not built yet.
+
+### Rebalancing
+
+With a [replica](#replication), the objects are moved between the members so that each class is spread evenly, and leaves the members which are draining or belong to an older deployment: a member which joins receives objects within a few rounds, instead of only the new ones, and a new deployment receives the objects of the previous one while both run, so that the shutdown drain of the old pods has less to move. The rebalancer runs from the thread which delivers the alarms, the worker with the lowest index of the application or [lavoratore-caposquadra](#lavoratore-caposquadra), and one member per application rebalances at a time, under a claim in Valkey. It needs the [index](#the-index-of-the-objects-of-each-member).
+
+Every `placement.rebalance.interval` (30 seconds), a round reads the live members, with the number of objects of each class placed on each, and plans the moves with `placement.rebalance.policy`. The `even` policy works by class, in two passes, sharing `placement.rebalance.maxMovesPerRound` (20) between the classes: first the objects of the members which cannot receive any (draining, not promoted, or of an older deployment than the newest one hosting the class) go to the others, the least loaded first; then the members above the mean by more than `placement.rebalance.tolerance` (20%) give to those below it by as much, the most loaded to the least loaded, as long as the two differ by more than one object. A class hosted by no other member stays where it is. Nothing runs with fewer than `placement.rebalance.minMembers` (2) live members.
+
+The policy chooses how many objects move between two members; the source chooses which. Objects which are not active go first, since only their placement moves; then the active objects with no event in flight and no open WebSocket, the least recently used first; then the others. An object moved within `placement.rebalance.cooldown` (5 minutes) is not moved again by the rebalancer. The claim of a round is renewed while a source moves its objects, and the source checks it before each move: when another member takes the claim, because a round outlived it, both stop and the round is logged as lost. Each round is logged with its counts, and its moves are counted with the reason `rebalance`. `placement.rebalance.enabled` turns it off.
+
+### Deployments and promotion
+
+Each member advertises its deployment with its record: the identity of its [deployment](#deployments) and the order the `apply` command admitted it in. New objects, orphans and moves prefer the members of the newest deployment hosting the class, and the rebalancer empties the older ones into it. Members of a version without the advertisement, and deployments the command did not admit, count as the oldest.
+
+A deployment can also be staged: with `placement.promoted` set to `false`, its members receive no new, orphaned or moved objects, while their workers forward calls to the members owning the objects. The `plt:lavoratore:promote` message, sent to the application by another application of the Watt instance, promotes the member, which advertises it at once:
+
+```js
+await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:promote', {})
+```
+
+Promotion is state of the member, kept in its record for all its threads, including workers started later, until the Watt instance restarts with `placement.promoted` still `false`. A staged member is never live without the flag, which its threads write with their first heartbeat and again when the record expires, and promoting a promoted member changes nothing, so the message can be repeated. It does not apply the classes of the deployment: run `durable-objects:apply` as for any deployment. An object moved by anyone, a drain, the command or the rebalancer, is marked for `placement.rebalance.cooldown`, so the rebalancer never undoes a move right away.
+
 ### lavoratore-caposquadra
 
-Each member keeps a record in Valkey, with its address and its load, which expires unless it is refreshed. Add `@platformatic/lavoratore-caposquadra` to the Watt instance to refresh the records and deliver the alarms of all its Lavoratore applications from one thread. It needs the `management` grant, since it reads the workers and the metrics of the Watt instance:
+Each member keeps a record in Valkey, with its address and its load, which expires unless it is refreshed. Add `@platformatic/lavoratore-caposquadra` to the Watt instance to refresh the records, deliver the alarms and rebalance the objects of all its Lavoratore applications from one thread. It needs the `management` grant, since it reads the workers and the metrics of the Watt instance:
 
 ```json
 {
@@ -173,9 +205,10 @@ with `caposquadra/watt.json` set to:
 - Their workers join it when they start, with their `placement` options. It refreshes the record of each application every `placement.ttl / 3` seconds while at least one of its workers is running.
 - The load of the record is the number of active objects of all the workers of the application, read from the `lavoratore_do_active_instances` metric, so `least-loaded` places new objects on the member with the fewest. The metrics of the Watt instance must be enabled, which is the default.
 - It claims the due alarms of each application, and sends each one to the worker owning the object.
+- It runs the [rebalancer](#rebalancing) of each application, asking the application for the moves, which asks the member holding the objects.
 - If it restarts, it asks the running Lavoratore applications for their options, so their records are kept.
 
-Without it, every thread of the application refreshes the record, with an estimate of the load of the member (its own active objects times the number of workers), and the worker with the lowest index delivers the alarms. A warning is logged at startup.
+Without it, every thread of the application refreshes the record, with an estimate of the load of the member (its own active objects times the number of workers), and the worker with the lowest index delivers the alarms and rebalances. A warning is logged at startup.
 
 ## Storage
 
@@ -648,7 +681,7 @@ If the cleanup fails or is interrupted, the deletion stays pending, and the next
 
 #### Status
 
-`wattpm <application>:durable-objects:status` shows the catalog: the classes with their state, generation and previous names, the deletions still pending, the entries of the exports which are applied and can be removed, and, for a configuration not deployed yet, the changes it would apply or why it is invalid. Before the catalog exists, it shows what creates it, the first command or the first start, and the classes the configuration would create. With the `coordinator` placement, it also lists the live members, with their address, load, the number of objects placed on each and whether they are draining.
+`wattpm <application>:durable-objects:status` shows the catalog: the classes with their state, generation and previous names, the deletions still pending, the entries of the exports which are applied and can be removed, and, for a configuration not deployed yet, the changes it would apply or why it is invalid. Before the catalog exists, it shows what creates it, the first command or the first start, and the classes the configuration would create. With the `coordinator` placement, it also lists the live members, with their address, load, the number of objects placed on each and whether they are draining, and says when the [index of the objects of each member](#the-index-of-the-objects-of-each-member) is not built yet.
 
 ## Metrics
 
@@ -661,7 +694,7 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_storage_bytes{namespace}` | gauge |
 | `lavoratore_do_activations_total{namespace}` | counter |
 | `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `shutdown`, `rebalance`, `moved`, `lease_lost`, `abort`, `error`) |
-| `lavoratore_do_moves_total{namespace,reason,outcome}` | counter: moves between Watt instances (`moved`, `refused`, `failed`) |
+| `lavoratore_do_moves_total{namespace,reason,outcome}` | counter: moves between Watt instances, by reason (`command`, `drain`, `rebalance`) and outcome (`moved`, `refused`, `failed`) |
 | `lavoratore_do_move_seconds{reason}` | histogram: from the rebinding of the placement to the activation on the new Watt instance |
 | `lavoratore_do_calls_total{namespace,result}` | counter |
 | `lavoratore_do_call_duration_seconds{namespace}` | histogram |

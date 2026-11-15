@@ -199,6 +199,8 @@ The pods find each other through Valkey, by the address they listen on, so they 
 
 A pod which stops, as during a rolling update or a scale-down, moves its objects to the other pods first, within `placement.drainTimeout` (10 seconds), see [draining a member](durable-objects.md#draining-a-member): the objects are served by their new pod at once. Each object costs a round trip to its new pod, the upload of its last writes and its restore there, so a pod with many or large objects needs a longer `placement.drainTimeout`, a `gracefulShutdown` of the runtime above it, and a `terminationGracePeriodSeconds` above both; the default of 30 seconds suits a few hundred small objects per pod.
 
+The pods also [rebalance](durable-objects.md#rebalancing) the objects between them every 30 seconds: a pod added by a scale-up receives its share within a few rounds, and during a rolling update the pods of the new deployment receive the objects of the old ones while both run, which leaves less for the shutdown drain. Give the rollout time for it with `minReadySeconds` on the Deployment, a few rounds, and keep `maxSurge` so that new pods run next to the old ones. The old and the new version serve the same objects during the overlap, and an object can return to the old version if the new one goes away: ship additive changes of the stored data first, and make destructive ones once the old version has stopped, as on Cloudflare.
+
 ### Durable Object classes
 
 With the `exports`, the classes of a deployment are created, renamed and deleted by one command, run once per deployment before its rollout, from the same image and environment (see [applying the changes](durable-objects.md#applying-the-changes)):

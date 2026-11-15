@@ -67,6 +67,11 @@ class MemberGateway extends RpcTarget {
   pending () {
     return this.#node.handle(this.#session, router => router.pending(this.#node.application))
   }
+
+  // Asks this member to move objects of a namespace to another member, for the rebalancer, which holds the claim as owner
+  moveObjects (keyId, count, to, owner) {
+    return this.#node.handle(this.#session, router => router.moveObjects(this.#node.application, keyId, count, to, owner))
+  }
 }
 
 // The namespace key of an object key, "<application>/<namespace key>/<id>"
@@ -93,7 +98,7 @@ export class ClusterNode {
   #metrics
   #key
   #getLoad
-  #getNamespaces
+  #getAdvertisement
   #join
   #cache
   #server
@@ -106,7 +111,9 @@ export class ClusterNode {
   #idleWaiters
   #closing
 
-  constructor ({ application, placement, registry, router, logger, metrics, key, getLoad, getNamespaces = null, join }) {
+  // getAdvertisement() returns what the member advertises with its record, { namespaces, deployment }, see
+  // ValkeyRegistry.setMemberNamespaces()
+  constructor ({ application, placement, registry, router, logger, metrics, key, getLoad, getAdvertisement = null, join }) {
     this.#application = application
     this.#placement = placement
     this.#registry = registry
@@ -115,7 +122,7 @@ export class ClusterNode {
     this.#metrics = metrics
     this.#key = key
     this.#getLoad = getLoad
-    this.#getNamespaces = getNamespaces
+    this.#getAdvertisement = getAdvertisement
     this.#join = join
     this.#cache = new TTLCache({ ttl: 5000 })
     this.#sessions = new Map()
@@ -166,8 +173,8 @@ export class ClusterNode {
       return
     }
 
-    const { memberId, address, ttl } = this.#placement
-    this.#member = this.#registry.member({ memberId, address, ttl, getLoad: this.#getLoad })
+    const { memberId, address, ttl, promoted } = this.#placement
+    this.#member = this.#registry.member({ memberId, address, ttl, getLoad: this.#getLoad, promoted })
 
     await this.#heartbeat()
     const interval = Math.max(Math.floor((this.#placement.ttl * 1000) / 3), 500)
@@ -240,6 +247,11 @@ export class ClusterNode {
 
   pending (member) {
     return this.#send(member, 'pending', gateway => gateway.pending())
+  }
+
+  // Asks a member to move objects of a namespace to another member, for the rebalancer, which holds the claim as owner
+  moveObjects (member, keyId, count, to, owner) {
+    return this.#send(member, 'moveObjects', gateway => gateway.moveObjects(keyId, count, to, owner))
   }
 
   async #send (member, method, fn) {
@@ -357,8 +369,9 @@ export class ClusterNode {
   async #heartbeat () {
     try {
       // The namespaces come first, so that the record is never live without them (see ValkeyRegistry)
-      if (this.#getNamespaces) {
-        await this.#registry.setMemberNamespaces(this.memberId, this.#getNamespaces())
+      if (this.#getAdvertisement) {
+        const { namespaces, ...advertisement } = this.#getAdvertisement()
+        await this.#registry.setMemberNamespaces(this.memberId, namespaces, advertisement)
       }
 
       await this.#registry.heartbeat()

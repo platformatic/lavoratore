@@ -37,6 +37,7 @@
     "@platformatic/lavoratore": "workspace:*"
   },
   "devDependencies": {
+    "@platformatic/lavoratore-replication": "workspace:*",
     "@platformatic/runtime": "^3.75.0",
     "cleaner-spec-reporter": "^2.0.0",
     "iovalkey": "^0.4.0",

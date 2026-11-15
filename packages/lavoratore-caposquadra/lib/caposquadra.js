@@ -1,5 +1,5 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { kAlarmMessage, kPlacementMessage, ValkeyRegistry } from '@platformatic/lavoratore/durable'
+import { kAlarmMessage, kMoveObjectsMessage, kPlacementMessage, Rebalancer, ValkeyRegistry } from '@platformatic/lavoratore/durable'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -118,18 +118,20 @@ export class Caposquadra {
   }
 
   // Registers the member of an application, and resolves once its record is written. All the workers of the
-  // application join with the same options, and join again when the namespaces they host change.
-  async join ({ namespaces = null, ...options }) {
+  // application join with the same options, and join again when what they advertise (the namespaces they host, their
+  // deployment) changes.
+  async join ({ namespaces = null, deployment = null, ...options }) {
     const { application } = options
     const existing = this.#squads.get(application)
+    const advertisement = { namespaces, deployment }
 
     if (existing) {
       if (!isDeepStrictEqual(existing.options, options)) {
         throw new Error(`The workers of the application "${application}" have different placement options.`)
       }
 
-      if (namespaces && !isDeepStrictEqual(existing.namespaces, namespaces)) {
-        existing.namespaces = namespaces
+      if (namespaces && !isDeepStrictEqual(existing.advertisement, advertisement)) {
+        existing.advertisement = advertisement
         await existing.ready
         await this.#advertise(existing)
       }
@@ -137,11 +139,12 @@ export class Caposquadra {
       return existing.ready
     }
 
-    const { redis, keyPrefix, strategy, memberId, address, ttl } = options
+    const { redis, keyPrefix, strategy, memberId, address, ttl, rebalance = null, promoted = true } = options
     const registry = new ValkeyRegistry({ redis: this.#connect(redis), keyPrefix, application, strategy })
-    const squad = { options, namespaces, registry, load: 0, ready: null, heartbeatTimer: null, alarmTimer: null }
+    const squad = { options, advertisement, registry, load: 0, ready: null, heartbeatTimer: null, alarmTimer: null, rebalancer: null }
 
-    registry.member({ memberId, address, ttl, getLoad: () => squad.load })
+    // Whether the member is promoted is written with its record, see ValkeyRegistry.heartbeat()
+    registry.member({ memberId, address, ttl, getLoad: () => squad.load, promoted })
     this.#squads.set(application, squad)
 
     // The first record is written right away, with no load, so the Watt instance can receive objects as soon as the
@@ -153,6 +156,19 @@ export class Caposquadra {
     squad.heartbeatTimer = setInterval(() => this.#refresh(squad, true), interval).unref()
     this.#scheduleAlarms(squad, 0)
 
+    // The objects of the application are rebalanced from here, instead of from its workers: the moves are asked to the
+    // application, which asks the member holding the objects
+    if (rebalance?.enabled) {
+      squad.rebalancer = new Rebalancer({
+        registry,
+        logger: this.#logger,
+        options: rebalance,
+        requestMoves: move => this.#messaging.send(application, kMoveObjectsMessage, move),
+        isLeader: () => this.#squads.get(application) === squad
+      })
+      squad.rebalancer.start()
+    }
+
     this.#logger.info({ application, memberId }, 'A Lavoratore application joined.')
   }
 
@@ -162,6 +178,7 @@ export class Caposquadra {
     for (const squad of this.#squads.values()) {
       clearInterval(squad.heartbeatTimer)
       clearTimeout(squad.alarmTimer)
+      squad.rebalancer?.stop()
     }
 
     this.#squads.clear()
@@ -211,11 +228,13 @@ export class Caposquadra {
     }
   }
 
-  // The namespaces the application hosts are written before the heartbeat which makes the record live, see
+  // What the application advertises is written before the heartbeat which makes the record live, see
   // ValkeyRegistry.setMemberNamespaces
   async #advertise (squad) {
-    if (squad.namespaces) {
-      await squad.registry.setMemberNamespaces(squad.options.memberId, squad.namespaces)
+    const { namespaces, ...advertisement } = squad.advertisement
+
+    if (namespaces) {
+      await squad.registry.setMemberNamespaces(squad.options.memberId, namespaces, advertisement)
     }
   }
 

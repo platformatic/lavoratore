@@ -10,7 +10,7 @@ import { catalogKeyId } from '../lib/durable/catalog.js'
 import { createApplicationKey, defaultSecret, idFromName, namespaceKeyId, objectKey as objectKeyOf } from '../lib/durable/ids.js'
 import { Mover } from '../lib/durable/move.js'
 import { ValkeyRegistry } from '../lib/durable/valkey.js'
-import { call, createCluster, getJSON, valkeyUrl } from './cluster.js'
+import { call, createCluster, getJSON, valkeyUrl, waitFor } from './cluster.js'
 import { fixturesDir, linkPackage } from './helper.js'
 
 // Replicas outlive the tests, and their prefix is derived from the name of the object
@@ -34,6 +34,9 @@ async function runCommand (t, member, cluster, name, args, fixture = 'durable-re
     PLT_TESTS_DO_STORAGE: member.storage,
     PLT_TESTS_IDLE_TIMEOUT: '60000',
     PLT_TESTS_DRAIN_TIMEOUT: '10000',
+    PLT_TESTS_REBALANCE: 'false',
+    PLT_TESTS_REBALANCE_INTERVAL: '2000',
+    PLT_TESTS_PROMOTED: 'true',
     PLT_TESTS_WORKERS: '2'
   })
 
@@ -87,10 +90,13 @@ test('wattpm moves a Durable Object by class and name or ID, and reports refusal
   const object = await findOwned(a, a, 'command')
   const objectKey = `objects/${counterKeyId}/${object.id}`
 
-  // By name
+  // By name. The move is marked for the cooldown of the rebalancer, as any move.
   let result = await runCommand(t, a, cluster, command, ['--class', 'Counter', '--name', object.name, '--to', b.memberId])
   deepStrictEqual(result.failures, [])
   deepStrictEqual(result.messages, [`Moved the Durable Object "Counter" named "${object.name}" (${objectKey}) from "${a.memberId}" to "${b.memberId}": stopped on its previous member and activated on "${b.memberId}".`])
+  const redis = new Redis(valkeyUrl)
+  t.after(() => redis.quit())
+  strictEqual(await redis.exists(`${cluster.keyPrefix}:objects:do:moved:${objectKey}`), 1)
   const read = await getJSON(a, `/counter/${object.name}/read`)
   deepStrictEqual(location(read), { value: 1, member: b.memberId })
 
@@ -112,8 +118,6 @@ test('wattpm moves a Durable Object by class and name or ID, and reports refusal
   result = await runCommand(t, a, cluster, command, ['--class', 'Counter', '--name', object.name, '--to', 'missing'])
   deepStrictEqual(result.failures, [`The Durable Object "Counter" named "${object.name}" (${objectKey}) was not moved to "missing": the member "missing" is not live.`])
 
-  const redis = new Redis(valkeyUrl)
-  t.after(() => redis.quit())
   await redis.hset(`${cluster.keyPrefix}:objects:member:${b.memberId}`, 'draining', '1')
   result = await runCommand(t, a, cluster, command, ['--class', 'Counter', '--name', object.name, '--to', b.memberId])
   deepStrictEqual(result.failures, [`The Durable Object "Counter" named "${object.name}" (${objectKey}) was not moved to "${b.memberId}": the member "${b.memberId}" is draining.`])
@@ -261,6 +265,9 @@ test('wattpm resolves the classes against the catalog: a class created again, an
   const [a, b] = await Promise.all([cluster.start(), cluster.start()])
   const key = createApplicationKey(defaultSecret('objects'), 'objects')
   const counter = objectKeyOf('objects', catalogKeyId('objects', 'Counter', 2), idFromName(key, 'x'))
+
+  // The members advertise the deployment the command admitted, third of the three applied
+  strictEqual((await registry.getMember(a.memberId)).deployment.admission, 3)
   const room = objectKeyOf('objects', namespaceKeyId('objects', 'ChatRoom'), idFromName(key, 'lobby'))
 
   strictEqual((await getJSON(a, '/COUNTER/x/increment')).value, 1)
@@ -285,13 +292,20 @@ test('wattpm resolves the classes against the catalog: a class created again, an
 
   // Counter is deleted again, then a new ChatRoom is created, while Room keeps ChatRoom as a previous name: the class
   // reached by that name now is the new one, hosted by the members of the new deployment only
+  // A member of the last deployment starts before the command admits it: it advertises the admission once it does,
+  // without restarting (the fixture refreshes the catalog every 500 milliseconds)
+  process.env.PLT_TESTS_WRANGLER = 'wrangler-v7.jsonc'
+  const c = await cluster.start()
+  strictEqual((await registry.getMember(c.memberId)).deployment.admission, null)
+
   for (const version of ['v5', 'v7']) {
     process.env.PLT_TESTS_WRANGLER = `wrangler-${version}.jsonc`
     const result = await runCommand(t, pipeline, cluster, 'objects:durable-objects:apply', [], 'durable-exports-replicated')
     deepStrictEqual(result.failures, [], version)
   }
 
-  const [c, d] = await Promise.all([cluster.start(), cluster.start()])
+  ok(await waitFor(async () => (await registry.getMember(c.memberId)).deployment.admission === 5), 'c does not advertise its admission')
+  const d = await cluster.start()
   const chat = objectKeyOf('objects', catalogKeyId('objects', 'ChatRoom', 2), idFromName(key, 'x'))
   strictEqual((await getJSON(c, '/CHAT/x/increment')).value, 1)
 
@@ -344,4 +358,37 @@ test('wattpm resolves a class by its current name before the previous names of t
   match(result.failures[0], new RegExp(`^The Durable Object "Counter" named "y" \\(objects/${namespaceKeyId('objects', 'Tally')}/.*: it was never activated`))
   strictEqual((await getJSON(b, '/COUNTER/x/read')).value, 1)
   strictEqual((await getJSON(b, '/LEDGER/y/read')).value, 1)
+})
+
+test('wattpm builds the index of the Durable Objects of each member, which the status reports', { skip }, async t => {
+  process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `index-command-${run}`)
+  const cluster = await createCluster(t, 'durable-replicated')
+  const [a, b] = await Promise.all([cluster.start(), cluster.start()])
+  const redis = new Redis(valkeyUrl)
+  t.after(() => redis.quit())
+  const marker = `${cluster.keyPrefix}:objects:owned-index`
+
+  // The members build the index when they start
+  ok(await waitFor(() => redis.exists(marker)), 'The index was not built')
+  const own = await Promise.all(Array.from({ length: 3 }, (_, i) => findOwned(b, a, `index-${i}`)))
+  const objectKeys = own.map(object => `objects/${counterKeyId}/${object.id}`).sort()
+  deepStrictEqual((await redis.smembers(`${cluster.keyPrefix}:objects:owned:${a.memberId}`)).sort(), objectKeys)
+
+  // Without the marker, the status counts the objects by scanning, and says so
+  await redis.del(marker)
+  let result = await runCommand(t, a, cluster, statusCommand, [])
+  match(result.messages.find(message => message.startsWith(`  ${a.memberId}: `)), / 3 Durable Objects$/)
+  ok(result.messages.some(message => message.includes('is not built yet')), 'The status does not report the index')
+
+  result = await runCommand(t, a, cluster, 'objects:durable-objects:rebuild-index', [])
+  deepStrictEqual(result.failures, [])
+  // The objects placed on b while looking for those of a are indexed too
+  deepStrictEqual(result.messages.length, 1)
+  match(result.messages[0], /^Indexed the \d+ placed Durable Objects of the application "objects" by member: 0 stale entries removed\.$/)
+  deepStrictEqual(result.warnings, [])
+  strictEqual(await redis.exists(marker), 1)
+
+  result = await runCommand(t, a, cluster, statusCommand, [])
+  match(result.messages.find(message => message.startsWith(`  ${a.memberId}: `)), / 3 Durable Objects$/)
+  ok(!result.messages.some(message => message.includes('is not built yet')), 'The status reports the index as missing')
 })
