@@ -225,7 +225,7 @@ importers:
         version: 2.2.3
       light-my-request:
         specifier: ^6.0.0
-        version: 6.8.0
+        version: 6.8.1
       postgres:
         specifier: ^4.0.0
         version: 4.1.1
@@ -1692,8 +1692,8 @@ packages:
     resolution: {integrity: sha512-+bT2uH4E5LGE7h/n3evcS/sQlJXCpIp6ym8OWJ5eV6+67Dsql/LaaT7qJBAt2rzfoa/5QBGBhxDix1dMt2kQKQ==}
     engines: {node: '>= 0.8.0'}
 
-  light-my-request@6.8.0:
-    resolution: {integrity: sha512-5Q8PjoSEdtGIB8fikZsTem5vgRo4F2mR6vUKTDW/H1g6MtAt8e3duQbg/QxL5yzg6BZhor2KOUm3hhWMWLTZwg==}
+  light-my-request@6.8.1:
+    resolution: {integrity: sha512-20biUK0HAIPG9BZOK3/4s8uVAkAoi1+qW55lciHZCR0puTWipBgyMPEUjqXDWLjsZeqfO6DGsuwW5eyfsTGtyg==}
 
   locate-path@6.0.0:
     resolution: {integrity: sha512-iPZK6eYjbxRu3uB4/WZ3EsEIMJFMqAoopl3R+zuq0UjcAm/MO6KCweDgPfP3elTztoKP3KtnVHxTn2NHBSDVUw==}
@@ -2921,7 +2921,7 @@ snapshots:
       '@platformatic/globals': 3.79.0
       '@watchable/unpromise': 1.0.2
       json5: 2.2.3
-      light-my-request: 6.8.0
+      light-my-request: 6.8.1
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -3619,7 +3619,7 @@ snapshots:
       avvio: 9.3.1
       fast-json-stringify: 7.2.0
       find-my-way: 9.10.0
-      light-my-request: 6.8.0
+      light-my-request: 6.8.1
       pino: 9.14.0
       process-warning: 5.1.1
       rfdc: 1.4.1
@@ -3813,7 +3813,7 @@ snapshots:
       prelude-ls: 1.2.1
       type-check: 0.4.0
 
-  light-my-request@6.8.0:
+  light-my-request@6.8.1:
     dependencies:
       '@fastify/deepmerge': 3.2.4
       cookie: 2.0.1
@@ -4234,7 +4234,7 @@ snapshots:
     dependencies:
       fastq: 1.20.3
       hyperid: 4.0.0
-      light-my-request: 6.8.0
+      light-my-request: 6.8.1
       undici: 7.30.1
 
   undici-types@8.9.0: {}
