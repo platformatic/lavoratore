@@ -262,9 +262,9 @@ export class Mover {
   async members () {
     const members = new Map()
 
-    for (const { memberId, address, load } of await this.#registry.listLiveMembers()) {
+    for (const { memberId, address, load, draining } of await this.#registry.listLiveMembers()) {
       const record = await this.#registry.getMember(memberId)
-      members.set(memberId, { memberId, address, load, draining: record?.draining ?? false, namespaces: record?.namespaces ?? null, objects: 0 })
+      members.set(memberId, { memberId, address, load, draining, namespaces: record?.namespaces ?? null, objects: 0 })
     }
 
     for await (const { memberIds } of this.#registry.destinations()) {

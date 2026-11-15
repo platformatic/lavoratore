@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Redis } from 'iovalkey'
+import { ValkeyRegistry } from '../../lavoratore/lib/durable/valkey.js'
 import { createCluster, getJSON, valkeyUrl, waitFor } from '../../lavoratore/test/cluster.js'
 import { fixturesDir, linkPackage } from './helper.js'
 
@@ -84,4 +85,18 @@ test('lavoratore-caposquadra keeps refreshing the records after it restarts', { 
   ok((await redis.ttl(`${cluster.keyPrefix}:objects:member:${member.memberId}`)) > 0, 'The record expired')
   strictEqual((await record('objects', member)).address, `ws://127.0.0.1:${member.port}`)
   strictEqual((await getJSON(member, '/counter/restarted/increment')).value, 2)
+})
+
+test('lavoratore-caposquadra keeps the draining flag of a record it writes again', { skip }, async t => {
+  const { cluster, redis, record } = await setup(t)
+  const member = await cluster.start()
+  const registry = new ValkeyRegistry({ url: valkeyUrl, keyPrefix: cluster.keyPrefix, application: 'objects', commandTimeout: 1000, logger: { warn () {}, debug () {} } })
+  t.after(() => registry.close())
+
+  // The flag is written by the command, from outside the member: lavoratore-caposquadra, which refreshes the record,
+  // learns it at the next refresh (every ttl / 3, 10 seconds) and writes it again in a record which expired
+  await registry.setMemberDraining(member.memberId, true)
+  await sleep(4000)
+  await redis.del(`${cluster.keyPrefix}:objects:member:${member.memberId}`)
+  strictEqual(await waitFor(async () => (await record('objects', member)).draining ?? null, 10000), '1')
 })

@@ -374,8 +374,8 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
    Postgres cover data and immediate target activation, alarms, WebSocket reconnects, ineligible targets, concurrent
    moves, missing replicas, moves during in-flight events, a mover dying after the rebind, evictions delivered after
    the object moved back, and a hibernated object waking up during a refused renewal. The rebind refuses a draining
-   target atomically; the same check for new placements and orphan reassignments needs the coordinator change of
-   task 2, until which the strategy excludes draining members without atomicity.
+   target atomically, as the resolve script of `@platformatic/coordinator` 0.6 refuses new placements and orphan
+   reassignments to a draining member.
 2. **Owned index.** Release coordinator's `memberIndex`, maintain owned sets in all destination scripts, expose
    them through the registry, and add backfill, its claim, marker, feature gate and rebuild command. Document and
    enforce the minimum writer version and legacy write-access revocation before activation. Test every destination
@@ -397,10 +397,12 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
    that no eviction or move is in flight in any running thread of the member, which the threads report to each
    other and to the command, and that the replication application of the Watt instance has no upload in flight: the
    uploads of a thread which stopped run there, outlive it, and its leases can expire before they complete. A member
-   resolving an object placed on a draining member moves it right away. The atomic draining check of new placements and orphan reassignments is implemented in the resolve
-   script of `@platformatic/coordinator`, on its `feat/draining-members` branch, with `Member.setDraining()` and the
-   `draining` field of `listLiveMembers()`: lavoratore adopts it with the next coordinator release. Until then the
-   strategies see the flag within a second, and a draining member moves an object placed on it late before its first
+   resolving an object placed on a draining member moves it right away. New placements and orphan reassignments
+   check the flag atomically in the resolve script of `@platformatic/coordinator` 0.6, whose `Member.setDraining()`
+   keeps the flag in a record written again after it expired and whose `listLiveMembers()` reports it. Every writer
+   of the record, the threads of the member and the caposquadra, learns at its heartbeat a flag set by another one
+   or by the command, for the process it runs in; a new process clears the flag with the same command which records
+   it. A draining member still moves an object placed on it before the flag, and not drained yet, before its first
    activation, when another member can receive it. Tested: active and idle handover without membership expiry, a
    member killed while draining, the timeout, `blocked` without targets, concurrent requests waiting for the leases
    and the pending work, failed checks reported as partial, late placements, and the flag cleared by a restart.

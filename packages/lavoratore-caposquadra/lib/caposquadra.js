@@ -139,9 +139,9 @@ export class Caposquadra {
 
     const { redis, keyPrefix, strategy, memberId, address, ttl } = options
     const registry = new ValkeyRegistry({ redis: this.#connect(redis), keyPrefix, application, strategy })
-    const squad = { options, namespaces, registry, member: null, load: 0, ready: null, heartbeatTimer: null, alarmTimer: null }
+    const squad = { options, namespaces, registry, load: 0, ready: null, heartbeatTimer: null, alarmTimer: null }
 
-    squad.member = registry.member({ memberId, address, ttl, getLoad: () => squad.load })
+    registry.member({ memberId, address, ttl, getLoad: () => squad.load })
     this.#squads.set(application, squad)
 
     // The first record is written right away, with no load, so the Watt instance can receive objects as soon as the
@@ -205,7 +205,7 @@ export class Caposquadra {
       }
 
       await this.#advertise(squad)
-      await squad.member.heartbeat()
+      await squad.registry.heartbeat()
     } catch (err) {
       this.#logger.debug({ err: ensureLoggableError(err), application }, 'Cannot refresh the member record of an application.')
     }

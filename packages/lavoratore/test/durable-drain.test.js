@@ -361,3 +361,25 @@ test('a member killed while draining leaves its objects to the orphan policy', {
     deepStrictEqual(location(result), { value: 1, member: b.memberId })
   }
 })
+
+test('the draining flag of a member survives the expiry of its record', { skip }, async t => {
+  const { cluster, registry } = await createReplicatedCluster(t, 'expiry')
+  const [a, b] = await Promise.all([cluster.start(), cluster.start()])
+  const redis = new Redis(valkeyUrl)
+  t.after(() => redis.quit())
+  const record = member => `${cluster.keyPrefix}:objects:member:${member.memberId}`
+
+  // Drained on request: the record, deleted as if it expired, is written again by a heartbeat (every ttl / 3, 10 seconds)
+  deepStrictEqual((await getJSON(a, '/drain')).status, 'drained')
+  await redis.del(record(a))
+  ok(await waitFor(async () => (await registry.getMember(a.memberId)) !== null, 10000), 'The record of a was not written again')
+  strictEqual((await registry.getMember(a.memberId)).draining, true)
+
+  // Drained by the command, which writes the flag from outside the member: its threads learn it at their next heartbeat
+  await registry.setMemberDraining(b.memberId, true)
+  await sleep(4000)
+  await redis.del(record(b))
+  ok(await waitFor(async () => (await registry.getMember(b.memberId)) !== null, 10000), 'The record of b was not written again')
+  strictEqual((await registry.getMember(b.memberId)).draining, true)
+  deepStrictEqual((await registry.listLiveMembers()).map(member => member.draining), [true, true])
+})

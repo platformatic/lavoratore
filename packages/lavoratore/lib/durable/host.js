@@ -20,7 +20,7 @@ import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
-import { namespacesInterval, ValkeyRegistry } from './valkey.js'
+import { namespacesInterval, processIncarnation, sameIncarnation, ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
@@ -379,17 +379,14 @@ export class DurableObjectHost {
     validateWorkerModule(this.#config, this.#module, this.#internalClasses)
   }
 
+  // Records the process of this thread with the member, which clears the draining flag of a previous process
   async #claimIncarnation () {
-    const started = Date.now() - process.uptime() * 1000
+    const current = processIncarnation()
     const previous = await this.#registry.getMemberIncarnation(this.#memberId)
 
-    // The threads of a process compute its start time within milliseconds of each other
-    if (previous && previous.pid === process.pid && Math.abs(previous.started - started) < 2000) {
-      return
+    if (!sameIncarnation(previous, current)) {
+      await this.#registry.setMemberIncarnation(this.#memberId, current)
     }
-
-    await this.#registry.setMemberIncarnation(this.#memberId, { pid: process.pid, started: Math.round(started) })
-    await this.#registry.setMemberDraining(this.#memberId, false)
   }
 
   // The catalog lives where the data is: in the replica, in Valkey with the coordinator placement, in the local
