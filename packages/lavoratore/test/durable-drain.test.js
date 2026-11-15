@@ -40,6 +40,26 @@ async function findOwned (via, owner, prefix) {
   throw new Error(`No object was placed on the member ${owner.memberId}`)
 }
 
+// Activates counters until count of them are placed on the owner, on more than one of its threads, and returns them
+async function findSpread (via, owner, prefix, count) {
+  const own = []
+
+  for (let i = 0; own.length < count || new Set(own.map(object => object.thread)).size < 2; i++) {
+    if (i === 60) {
+      throw new Error(`The objects placed on the member ${owner.memberId} are not spread over its threads`)
+    }
+
+    const name = `${prefix}-${run}-${i}`
+    const result = await getJSON(via, `/counter/${name}/increment`)
+
+    if (result.member === owner.memberId) {
+      own.push({ name, ...result })
+    }
+  }
+
+  return own
+}
+
 function location ({ value, member }) {
   return { value, member }
 }
@@ -206,8 +226,7 @@ test('an object placed on a draining member after its drain is moved before its 
 test('removing a worker while the Watt instance runs keeps its objects on the member', { skip }, async t => {
   const { cluster, registry } = await createReplicatedCluster(t, 'worker')
   const [a, b] = await Promise.all([cluster.start(), cluster.start()])
-  const own = await Promise.all(Array.from({ length: 4 }, (_, i) => findOwned(b, a, `worker-${i}`)))
-  ok(new Set(own.map(object => object.thread)).size > 1, 'The objects are not spread over the threads of the member')
+  const own = await findSpread(b, a, 'worker', 4)
 
   // One of the two workers stops: the member is not draining, and its objects are served by the remaining thread
   await a.setWorkers(1)
@@ -232,8 +251,7 @@ test('removing a worker while the Watt instance runs keeps its objects on the me
 test('the work of a stopped thread stays reported while its uploads run past the shutdown wait', { skip: skip || (backend?.name !== 'postgres' ? 'Postgres only' : false) }, async t => {
   const { cluster, registry } = await createReplicatedCluster(t, 'uploads')
   const [a, b] = await Promise.all([cluster.start(), cluster.start()])
-  const own = await Promise.all(Array.from({ length: 4 }, (_, i) => findOwned(b, a, `uploads-${i}`)))
-  ok(new Set(own.map(object => object.thread)).size > 1, 'The objects are not spread over the threads of the member')
+  const own = await findSpread(b, a, 'uploads', 4)
 
   // The files table of the replica, which every upload writes, is locked: the uploads of the writes made from now on
   // block in the replication application until the lock is released, past the wait of a stopping thread (leaseTtl is
