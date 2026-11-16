@@ -39,6 +39,13 @@ function location ({ value, member }) {
   return { value, member }
 }
 
+// Marks a member as draining, or not, as the registry does: the flag follows its marker, drainingAt, which the heartbeats
+// of the member enforce
+async function drainingFlag (redis, cluster, member, draining) {
+  const key = `${cluster.keyPrefix}:objects:member:${member.memberId}`
+  return draining ? redis.hset(key, 'drainingAt', String(Date.now()), 'draining', '1') : redis.hdel(key, 'drainingAt', 'draining')
+}
+
 test('wattpm moves a Durable Object by class and name or ID, and reports refusals', { skip }, async t => {
   process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `move-command-${run}`)
   const cluster = await createCluster(t, 'durable-replicated')
@@ -74,10 +81,10 @@ test('wattpm moves a Durable Object by class and name or ID, and reports refusal
   result = await runCommand(t, a, cluster, command, ['--class', 'Counter', '--name', object.name, '--to', 'missing'])
   deepStrictEqual(result.failures, [`The Durable Object "Counter" named "${object.name}" (${objectKey}) was not moved to "missing": the member "missing" is not live.`])
 
-  await redis.hset(`${cluster.keyPrefix}:objects:member:${b.memberId}`, 'draining', '1')
+  await drainingFlag(redis, cluster, b, true)
   result = await runCommand(t, a, cluster, command, ['--class', 'Counter', '--name', object.name, '--to', b.memberId])
   deepStrictEqual(result.failures, [`The Durable Object "Counter" named "${object.name}" (${objectKey}) was not moved to "${b.memberId}": the member "${b.memberId}" is draining.`])
-  await redis.hdel(`${cluster.keyPrefix}:objects:member:${b.memberId}`, 'draining')
+  await drainingFlag(redis, cluster, b, false)
 
   result = await runCommand(t, a, cluster, command, ['--class', 'Counter', '--name', `never-${run}`, '--to', b.memberId])
   match(result.failures[0], /was not moved to .*: it was never activated, or the member it is on is not live\.$/)
@@ -142,13 +149,13 @@ test('wattpm moves the Durable Objects placed on a member, up to a limit, and li
   // never a draining one, and a is marked as draining
   const redis = new Redis(valkeyUrl)
   t.after(() => redis.quit())
-  await redis.hset(`${cluster.keyPrefix}:objects:member:${c.memberId}`, 'draining', '1')
+  await drainingFlag(redis, cluster, c, true)
 
   result = await runCommand(t, a, cluster, command, ['--from', a.memberId])
   deepStrictEqual(result.failures, [])
   deepStrictEqual(result.messages, [`Drained the member "${a.memberId}" of the application "objects": 1 Durable Objects moved, 0 rebound, and it receives no new ones.`])
   strictEqual(await redis.hget(`${cluster.keyPrefix}:objects:member:${a.memberId}`, 'draining'), '1')
-  await redis.hdel(`${cluster.keyPrefix}:objects:member:${c.memberId}`, 'draining')
+  await drainingFlag(redis, cluster, c, false)
 
   placements = await Promise.all(own.map(object => getJSON(c, `/counter/${object.name}/read`)))
   deepStrictEqual(placements.map(({ member }) => member), [b.memberId, b.memberId, b.memberId])
@@ -165,15 +172,15 @@ test('wattpm moves the Durable Objects placed on a member, up to a limit, and li
   strictEqual(await counted(b), placedOnB + placed)
 
   // A move which cannot be received fails the command, as a drain which cannot complete does
-  await redis.hset(`${cluster.keyPrefix}:objects:member:${c.memberId}`, 'draining', '1')
+  await drainingFlag(redis, cluster, c, true)
   result = await runCommand(t, a, cluster, command, ['--from', b.memberId, '--limit', '1'])
   deepStrictEqual(result.failures, ['1 Durable Objects were not moved.'])
   match(result.warnings[0], /was not moved: no other live member hosts its class\.$/)
   result = await runCommand(t, a, cluster, command, ['--from', b.memberId])
   match(result.failures[0], new RegExp(`^The member "${b.memberId}" of the application "objects" is draining, but \\d+ Durable Objects of the classes ${counterKeyId} have no other member to go to: 0 moved, 0 rebound\\.$`))
-  await redis.hdel(`${cluster.keyPrefix}:objects:member:${a.memberId}`, 'draining')
-  await redis.hdel(`${cluster.keyPrefix}:objects:member:${b.memberId}`, 'draining')
-  await redis.hdel(`${cluster.keyPrefix}:objects:member:${c.memberId}`, 'draining')
+  await drainingFlag(redis, cluster, a, false)
+  await drainingFlag(redis, cluster, b, false)
+  await drainingFlag(redis, cluster, c, false)
   strictEqual((await call(a, `/counter/${own[0].name}/read`)).statusCode, 200)
 })
 
