@@ -282,9 +282,9 @@ and remain excluded from targets; ICC must include replacement pods in its retir
 ### Adopting ICC ordering
 
 A catalog has one ordering authority: commands or ICC approvals. In a one-time adoption, the host records
-`ordering: icc` under the catalog's compare-and-swap when starting with `placement.ordering: "icc"`. Watt-extra sets this option and
-registers the pod with ICC only after the host starts. ICC issues approvals only for registered pods, so adoption
-precedes the first approval. A promotion reaching an unadopted catalog is refused and logged.
+`ordering: icc` under the catalog's compare-and-swap with the first approval which reaches the catalog: a promotion
+with a generation, or the command with `--approval`. Nothing is configured for it. Before the adoption, the command
+and the migrations order the deployments as without ICC.
 
 After adoption, `durable-objects:apply`, with or without `--readmit`, requires `--approval <generation>` issued by
 ICC for that run and uses the same generation gate as promotion. A racing command either commits before adoption,
@@ -429,7 +429,7 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
    message implement the flag of a staged deployment, kept in the record of the member for all its threads and reset
    by a new process from its configuration; the admission is re-read with every catalog refresh, since the command
    can admit a running deployment without changing its classes; every move, by the command too, marks the object for
-   the cooldown; the rebalancing claim is renewed before and during each request of a round, and the source checks it before each move, so that both stop when it is lost; the flag of a staged member is written with its first heartbeat, before its record is live, and again after the record expires. The approval generation is done in this branch: `placement.ordering: "icc"` adopts the catalog
+   the cooldown; the rebalancing claim is renewed before and during each request of a round, and the source checks it before each move, so that both stop when it is lost; the flag of a staged member is written with its first heartbeat, before its record is live, and again after the record expires. The approval generation is done in this branch: the first approval adopts the catalog
    (`adoptCatalog()`, under the compare-and-swap, creating it when there is none), the promote message carries
    `{ generation }` and applies the declaration in the admit mode under the gate of `planCatalog()` (applied, duplicate,
    superseded, unadopted; a declaration invalid against the catalog fails as the command would), the member is promoted
@@ -464,7 +464,7 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
 9. **ICC integration.** The Lavoratore side is done with task 6: adoption, the gated promotion, re-admission, the
    ITC handlers, and the drain message answering at once with `{ wait: false }` for a poller. Implemented in their
    repositories, in branches: watt-extra (`feat/durable-objects`: the `durableObjects.staged` flag of the registration
-   patches `placement.promoted` and `placement.ordering` of the Lavoratore applications, the `durable-objects-promote`
+   patches `placement.promoted` of the Lavoratore applications, the `durable-objects-promote`
    and `durable-objects-drain` commands are forwarded to them through the ITC of the runtime and answered with their
    aggregate result; additive, older ICC and applications unaffected) and ICC (`feat/durable-objects`; see
    `docs/durable-objects.md` of ICC). ICC keeps its two expire policies and declares nothing at deploy time: a version

@@ -121,9 +121,6 @@ function resolvePlacement (placement = {}, replicated, applications) {
     drainTimeout: placement.drainTimeout ?? 10000,
     // A staged deployment receives no objects until it is promoted, see DurableObjectHost.promote()
     promoted: placement.promoted ?? true,
-    // What orders the deployments in the catalog: the durable-objects:apply command, or the approvals of ICC, which the
-    // promotions carry, see adoptCatalog()
-    ordering: placement.ordering ?? 'command',
     rebalance: resolveRebalance(placement.rebalance, replicated),
     caposquadra: resolveCaposquadra(placement.caposquadra, applications)
   }

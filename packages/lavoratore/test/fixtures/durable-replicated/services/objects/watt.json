@@ -21,7 +21,6 @@
         "leaseTtl": 5000,
         "drainTimeout": "{PLT_TESTS_DRAIN_TIMEOUT}",
         "promoted": "{PLT_TESTS_PROMOTED}",
-        "ordering": "{PLT_TESTS_ORDERING}",
         "rebalance": {
           "enabled": "{PLT_TESTS_REBALANCE}",
           "interval": "{PLT_TESTS_REBALANCE_INTERVAL}"

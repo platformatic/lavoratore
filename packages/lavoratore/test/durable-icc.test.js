@@ -50,22 +50,22 @@ async function setup (t, name) {
 test('the approvals of ICC order the deployments: a promotion applies the classes of a staged deployment and admits it', { skip }, async t => {
   const { cluster, registry, pipeline, catalog } = await setup(t, 'promote')
 
-  // The first member adopts the catalog, which no command touched: its deployment is not admitted, so it hosts nothing
-  const a = await cluster.start({ ordering: 'icc', deployment: 'A' })
-  strictEqual((await catalog()).ordering, 'icc')
+  // No command touched the catalog: the deployment of the first member is not admitted, so it hosts nothing
+  const a = await cluster.start({ deployment: 'A' })
   strictEqual((await call(a, '/COUNTER/x/increment')).statusCode, 503)
 
-  // The approval of A applies its classes and admits it
+  // The approval of A adopts the catalog, applies its classes and admits it
   deepStrictEqual(await getJSON(a, '/_promote?generation=1'), { promoted: true, status: 'applied', generation: 1, admission: 1 })
   strictEqual((await getJSON(a, '/COUNTER/x/increment')).value, 1)
   const approved = await catalog()
+  strictEqual(approved.ordering, 'icc')
   strictEqual(approved.approval, 1)
   strictEqual(admissionOf(approved, 'A'), 1)
   deepStrictEqual((await registry.getMember(a.memberId)).deployment, { id: identityKey('id:A'), admission: 1 })
 
   // A staged member of the deployment B, with the same classes: it is not admitted, so it hosts nothing, but reaches the
   // live classes of the same names through their owners, and new objects are placed on the promoted members
-  const b = await cluster.start({ ordering: 'icc', promoted: false, deployment: 'B' })
+  const b = await cluster.start({ promoted: false, deployment: 'B' })
   strictEqual((await registry.getMember(b.memberId)).promoted, false)
   strictEqual((await getJSON(b, '/COUNTER/x/read')).value, 1)
   strictEqual((await getJSON(b, '/COUNTER/y/increment')).value, 1)
@@ -134,22 +134,22 @@ test('the approvals of ICC order the deployments: a promotion applies the classe
 
 test('a staged member follows the classes deleted and created again by the newer deployments', { skip }, async t => {
   const { cluster, registry } = await setup(t, 'recreate')
-  const a = await cluster.start({ ordering: 'icc', deployment: 'A' })
+  const a = await cluster.start({ deployment: 'A' })
   deepStrictEqual((await getJSON(a, '/_promote?generation=1')).status, 'applied')
-  const b = await cluster.start({ ordering: 'icc', promoted: false, deployment: 'B' })
+  const b = await cluster.start({ promoted: false, deployment: 'B' })
   strictEqual((await getJSON(b, '/COUNTER/x/increment')).value, 1)
   strictEqual((await getJSON(b, '/ROOM/lobby/increment')).value, 1)
 
   // C renames ChatRoom to Room and deletes Counter; D creates Counter again. The staged member, whose classes wait
   // for its approval, reaches the live ones of their names: ChatRoom through its new name, Counter in its new generation
   process.env.PLT_TESTS_WRANGLER = 'wrangler-v2.jsonc'
-  const c = await cluster.start({ ordering: 'icc', deployment: 'C' })
+  const c = await cluster.start({ deployment: 'C' })
   deepStrictEqual((await getJSON(c, '/_promote?generation=2')).status, 'applied')
   ok(await waitFor(async () => (await call(b, '/ROOM/lobby/read')).statusCode === 200), 'The staged member does not reach the renamed class')
   strictEqual((await getJSON(b, '/ROOM/lobby/read')).value, 1)
 
   process.env.PLT_TESTS_WRANGLER = 'wrangler-v4.jsonc'
-  const d = await cluster.start({ ordering: 'icc', deployment: 'D' })
+  const d = await cluster.start({ deployment: 'D' })
   deepStrictEqual((await getJSON(d, '/_promote?generation=3')).status, 'applied')
   process.env.PLT_TESTS_WRANGLER = 'wrangler-v1.jsonc'
 
@@ -159,40 +159,47 @@ test('a staged member follows the classes deleted and created again by the newer
   strictEqual((await getJSON(b, '/COUNTER/z/read')).value, 1)
 })
 
-test('under the ordering of ICC a deployment using migrations waits for its approval too', { skip }, async t => {
+test('once adopted by ICC, a deployment using migrations waits for its approval too', { skip }, async t => {
   process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `icc-migrations-${run}`)
   const cluster = await createCluster(t, 'durable-replicated')
   const registry = new ValkeyRegistry({ url: valkeyUrl, keyPrefix: cluster.keyPrefix, application: 'objects', commandTimeout: 1000, logger })
   t.after(() => registry.close())
 
-  // Never approved: the member hosts nothing, and its migrations did not run
-  const a = await cluster.start({ ordering: 'icc', deployment: 'A' })
-  deepStrictEqual((await registry.getMember(a.memberId)).namespaces, [])
-  strictEqual((await call(a, '/counter/x/increment')).statusCode, 503)
-
-  deepStrictEqual((await getJSON(a, '/promote?generation=1')).status, 'applied')
-  ok(await waitFor(async () => (await registry.getMember(a.memberId)).namespaces?.length === 2), 'a does not host its classes')
+  // Before any approval, migrations order themselves: the first member runs its own and hosts its classes
+  const a = await cluster.start({ deployment: 'A' })
+  strictEqual((await registry.getMember(a.memberId)).namespaces.length, 2)
   strictEqual((await getJSON(a, '/counter/x/increment')).value, 1)
+  deepStrictEqual((await getJSON(a, '/promote?generation=1')).status, 'applied')
 
-  // A staged member of the same migrations reaches the live classes through their owner
-  const b = await cluster.start({ ordering: 'icc', promoted: false, deployment: 'B' })
+  // A staged member of the same migrations, after the adoption, hosts nothing until approved, and reaches the live
+  // classes through their owner meanwhile
+  const b = await cluster.start({ promoted: false, deployment: 'B' })
   deepStrictEqual((await registry.getMember(b.memberId)).namespaces, [])
   strictEqual((await getJSON(b, '/counter/x/read')).value, 1)
+  deepStrictEqual((await getJSON(b, '/promote?generation=2')).status, 'applied')
+  ok(await waitFor(async () => (await registry.getMember(b.memberId)).namespaces?.length === 2), 'b does not host its classes')
 })
 
-test('a promotion of ICC is refused by a catalog ordered by the command', { skip }, async t => {
-  const { cluster, registry, pipeline, catalog } = await setup(t, 'unadopted')
+test('the first approval adopts a catalog ordered by the command, which refuses the command without one from then on', { skip }, async t => {
+  const { cluster, registry, pipeline, catalog } = await setup(t, 'adopt')
   deepStrictEqual((await runCommand(t, pipeline, cluster, applyCommand, [], { fixture })).failures, [])
-  const a = await cluster.start({ promoted: false })
-
-  deepStrictEqual(await getJSON(a, '/_promote?generation=1'), { promoted: false, status: 'unadopted', generation: 1, admission: null })
-  strictEqual((await registry.getMember(a.memberId)).promoted, false)
+  const a = await cluster.start({ promoted: false, deployment: 'A' })
   strictEqual((await catalog()).ordering, 'command')
 
   // Without ICC, the message promotes the member and nothing else
   deepStrictEqual(await getJSON(a, '/_promote'), { promoted: true, status: 'promoted', generation: null, admission: null })
   ok(await waitFor(async () => (await registry.getMember(a.memberId)).promoted), 'a was not promoted')
 
-  const result = await runCommand(t, pipeline, cluster, applyCommand, ['--approval', '1'], { fixture })
-  match(result.failures[0], /ordered by the command, not by the approvals of ICC/)
+  // The first approval adopts the catalog: the command admitted the declaration before, A is admitted above it
+  deepStrictEqual(await getJSON(a, '/_promote?generation=1'), { promoted: true, status: 'applied', generation: 1, admission: 2 })
+  strictEqual((await catalog()).ordering, 'icc')
+  deepStrictEqual(await getJSON(a, '/_promote'), { promoted: false, status: 'generation-required', generation: null, admission: null })
+  match((await runCommand(t, pipeline, cluster, applyCommand, [], { fixture })).failures[0], /ordered by the approvals of ICC/)
+
+  // The command with an approval adopts a catalog too
+  const { cluster: other, pipeline: pipe, catalog: otherCatalog } = await setup(t, 'adopt-command')
+  const applied = await runCommand(t, pipe, other, applyCommand, ['--approval', '1'], { fixture, env: { PLT_DEPLOYMENT_ID: 'A' } })
+  deepStrictEqual(applied.failures, [])
+  strictEqual((await otherCatalog()).ordering, 'icc')
+  strictEqual((await otherCatalog()).approval, 1)
 })

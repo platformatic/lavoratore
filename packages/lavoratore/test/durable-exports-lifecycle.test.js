@@ -112,8 +112,7 @@ async function applyCluster (t, cluster, version, deployment) {
     PLT_TESTS_DO_PORT: '0',
     PLT_TESTS_DO_STORAGE: storage,
     PLT_TESTS_WORKERS: '2',
-    PLT_TESTS_PROMOTED: 'true',
-    PLT_TESTS_ORDERING: 'command'
+    PLT_TESTS_PROMOTED: 'true'
   })
 
   if (deployment) {

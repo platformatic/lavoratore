@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { resolveEntrypoint } from '../entrypoint.js'
 import { registerModuleRules, registerWorkersModule } from '../hooks.js'
-import { deploymentIdentity, planCatalog, reconcileCatalog } from './catalog.js'
+import { adoptCatalog, deploymentIdentity, planCatalog, reconcileCatalog } from './catalog.js'
 import { collectExternalBindings } from './bindings.js'
 import { validateWorkerModule } from './host.js'
 import { LocalRegistry } from './registry.js'
@@ -151,6 +151,11 @@ export async function applyCatalog (config, { root, options, wrangler, wranglerP
   const store = await openCatalogStore(config, { logger })
 
   try {
+    // An approval of ICC orders the deployments from the first one on, see adoptCatalog()
+    if (approval !== null) {
+      await adoptCatalog({ store, application })
+    }
+
     const plan = await reconcileCatalog({
       store,
       application,

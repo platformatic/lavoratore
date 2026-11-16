@@ -14,8 +14,7 @@
         "strategy": "round-robin",
         "ttl": 10,
         "leaseTtl": 2000,
-        "promoted": "{PLT_TESTS_PROMOTED}",
-        "ordering": "{PLT_TESTS_ORDERING}"
+        "promoted": "{PLT_TESTS_PROMOTED}"
       },
       "catalogRefreshInterval": 500,
       "idleTimeout": 60000

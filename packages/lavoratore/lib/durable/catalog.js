@@ -666,8 +666,9 @@ export async function readCatalog ({ store, application, declaration, deployment
   return planCatalog({ application, declaration, document, deployment, mode })
 }
 
-// Hands the ordering of the deployments to the approvals of ICC, once: from then on, the command needs the generation of
-// an approval, and a command racing with the adoption either committed before it, or loses the compare-and-swap and is
+// Hands the ordering of the deployments to the approvals of ICC, once, with the first approval which reaches the catalog
+// (a promotion with a generation, or the command with --approval): from then on, the command needs the generation of an
+// approval, and a command racing with the adoption either committed before it, or loses the compare-and-swap and is
 // refused when it retries, see planCatalog(). A catalog which does not exist yet is created adopted. Returns whether the
 // catalog changed, i.e. false when it was adopted already.
 export async function adoptCatalog ({ store, application, attempts = 20 }) {

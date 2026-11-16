@@ -75,7 +75,7 @@ export async function createCluster (t, fixture = 'durable-cluster') {
   })
 
   // Restarting a member with the same options keeps its identity, address and storage
-  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000, drainTimeout = 10000, rebalance = false, rebalanceInterval = 2000, promoted = true, ordering = 'command', deployment = null } = {}) {
+  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000, drainTimeout = 10000, rebalance = false, rebalanceInterval = 2000, promoted = true, deployment = null } = {}) {
     port ??= await getFreePort()
 
     if (!storage) {
@@ -99,8 +99,7 @@ export async function createCluster (t, fixture = 'durable-cluster') {
         PLT_TESTS_DRAIN_TIMEOUT: String(drainTimeout),
         PLT_TESTS_REBALANCE: String(rebalance),
         PLT_TESTS_REBALANCE_INTERVAL: String(rebalanceInterval),
-        PLT_TESTS_PROMOTED: String(promoted),
-        PLT_TESTS_ORDERING: ordering
+        PLT_TESTS_PROMOTED: String(promoted)
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc']
     })
@@ -182,7 +181,6 @@ export async function runCommand (t, member, cluster, name, args, { fixture = 'd
     PLT_TESTS_REBALANCE: 'false',
     PLT_TESTS_REBALANCE_INTERVAL: '2000',
     PLT_TESTS_PROMOTED: 'true',
-    PLT_TESTS_ORDERING: 'command',
     PLT_TESTS_WORKERS: '2',
     ...env
   })

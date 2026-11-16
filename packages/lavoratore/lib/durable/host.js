@@ -426,15 +426,16 @@ export class DurableObjectHost {
     }
   }
 
-  // Under ICC, the classes of a deployment waiting for its approval, i.e. a staged one, run on the members of the
-  // admitted deployments: the live namespaces of the catalog bearing their names, now or before a rename, are reached
-  // through their owners, see #getInstance(). The classes the deployment creates or renames wait for the approval. A
-  // deployment rolled out without the command is not served so: a name proves nothing about the namespace it meant.
-  // Read again with every refresh of the catalog, since a class can be deleted and created again meanwhile.
+  // The classes of a staged member, i.e. one started unpromoted by ICC and waiting for its approval, run on the members
+  // of the admitted deployments: the live namespaces of the catalog bearing their names, now or before a rename, are
+  // reached through their owners, see #getInstance(). The classes the deployment creates or renames wait for the
+  // approval. A member started promoted with unapplied classes, i.e. a deployment rolled out without the command, is
+  // not served so: a name proves nothing about the namespace it meant. Read again with every refresh of the catalog,
+  // since a class can be deleted and created again meanwhile.
   #indexClientNamespaces (plan) {
     this.#clientNamespaces = new Map()
 
-    for (const className of this.#config.placement.ordering === 'icc' ? this.#unappliedClasses : []) {
+    for (const className of this.#config.placement.promoted === false ? this.#unappliedClasses : []) {
       const namespace = (plan.document?.namespaces ?? []).find(namespace => namespace.state === 'live' && (namespace.name === className || namespace.aliases.includes(className)))
 
       if (namespace) {
@@ -530,12 +531,6 @@ export class DurableObjectHost {
     this.#catalogStore = this.#createCatalogStore()
     this.#deployment = deploymentIdentity(declaration)
 
-    // Under ICC, the approvals order the deployments: the catalog is adopted once, by the first Watt instance started so,
-    // before anything is planned against it, see adoptCatalog()
-    if (this.#config.placement.ordering === 'icc' && await adoptCatalog({ store: this.#catalogStore, application: this.#application })) {
-      this.#logger.info({ application: this.#application }, 'The Durable Objects catalog is ordered by the approvals of ICC from now on.')
-    }
-
     const plan = await reconcileCatalog({
       store: this.#catalogStore,
       application: this.#application,
@@ -621,25 +616,24 @@ export class DurableObjectHost {
   // objects. The flag is kept in the record of the member, for all its threads, which learn it at their next heartbeat,
   // until the Watt instance restarts with placement.promoted still false.
   //
-  // With placement.ordering "icc", the promotion carries the generation of the approval of ICC behind it, and applies the
-  // classes of this deployment to the catalog under its gate, see planCatalog(): a generation above the last one applied
-  // applies them and admits the deployment, the same one was applied already (by another thread or Watt instance of the
-  // deployment), and a lower one is superseded by a newer approval and changes nothing. In every case the member is
-  // promoted only if its deployment is admitted, by this promotion or an earlier one: otherwise it keeps forwarding the
-  // calls to the owners. A promotion reaching a catalog ordered by the command is refused. ICC repeats a promotion until
-  // it is acknowledged, so a refused or failed one is retried.
+  // Under ICC, the promotion carries the generation of the approval behind it. The first one adopts the catalog, see
+  // adoptCatalog(): the approvals of ICC order the deployments from then on, and the command needs one. The promotion
+  // applies the classes of this deployment to the catalog under its gate, see planCatalog(): a generation above the
+  // last one applied applies them and admits the deployment, the same one was applied already (by another thread or
+  // Watt instance of the deployment), and a lower one is superseded by a newer approval and changes nothing. In every
+  // case the member is promoted only if its deployment is admitted, by this promotion or an earlier one: otherwise it
+  // keeps forwarding the calls to the owners. A promotion without a generation is refused on an adopted catalog. ICC
+  // repeats a promotion until it is acknowledged, so a refused or failed one is retried.
   //
   // Returns { promoted, status, generation, admission }, where status is "promoted" (no generation), "applied",
-  // "duplicate", "superseded", "unadopted" or "generation-required".
+  // "duplicate", "superseded" or "generation-required".
   async promote ({ generation = null } = {}) {
     if (!this.#cluster) {
       throw new Error('Only the members of a "coordinator" placement can be promoted.')
     }
 
-    const { ordering } = this.#config.placement
-
     if (generation === null) {
-      if (ordering === 'icc') {
+      if (this.#catalogStore && (await this.#catalogStore.load()).document?.ordering === 'icc') {
         this.#logger.warn('A promotion without the generation of an approval reached this member, whose deployments are ordered by ICC: it is ignored.')
         return { promoted: false, status: 'generation-required', generation: null, admission: null }
       }
@@ -660,6 +654,10 @@ export class DurableObjectHost {
       return { promoted: true, status: 'applied', generation, admission: null }
     }
 
+    if (await adoptCatalog({ store: this.#catalogStore, application: this.#application })) {
+      this.#logger.info({ application: this.#application, generation }, 'The Durable Objects catalog is ordered by the approvals of ICC from now on.')
+    }
+
     const plan = await reconcileCatalog({
       store: this.#catalogStore,
       application: this.#application,
@@ -670,11 +668,6 @@ export class DurableObjectHost {
       externalBindings: this.#config.externalBindings
     })
     const status = plan.gate
-
-    if (status === 'unadopted') {
-      this.#logger.warn({ generation }, 'A promotion of ICC reached this member, whose Durable Objects catalog is ordered by the command: it is refused. Set placement.ordering to "icc" to adopt the approvals of ICC.')
-      return { promoted: false, status, generation, admission: null }
-    }
 
     if (status === 'applied') {
       this.#applyPlan(plan)

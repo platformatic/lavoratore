@@ -104,11 +104,6 @@ async function apply (logger, configFile, args = [], { application, parseArgs = 
   }
 
   // The gate of a catalog ordered by the approvals of ICC, see planCatalog()
-  if (plan.gate === 'unadopted') {
-    logFatalError(logger, `The Durable Objects catalog of the application "${application.id}" is ordered by the command, not by the approvals of ICC: run the command without --approval.`)
-    return
-  }
-
   if (plan.gate === 'superseded') {
     logFatalError(logger, `The approval ${approval} is superseded: the catalog of the application "${application.id}" applied the approval ${plan.document.approval} already.`)
     return
