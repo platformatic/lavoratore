@@ -361,7 +361,7 @@ export class ClusterNode {
         await this.#registry.setMemberNamespaces(this.memberId, this.#getNamespaces())
       }
 
-      await this.#member.heartbeat()
+      await this.#registry.heartbeat()
     } catch (err) {
       this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot refresh the member record.')
     }

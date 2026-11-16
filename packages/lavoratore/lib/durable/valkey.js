@@ -235,6 +235,17 @@ class NamespaceStrategy {
   }
 }
 
+// The process running this thread, as { pid, started }, the start time in milliseconds: it tells a restart of the Watt
+// instance from the restart of one of its threads, see DurableObjectHost.start(). The threads of a process compute its
+// start time within milliseconds of each other, see sameIncarnation()
+export function processIncarnation () {
+  return { pid: process.pid, started: Math.round(Date.now() - process.uptime() * 1000) }
+}
+
+export function sameIncarnation (a, b) {
+  return a !== null && b !== null && a.pid === b.pid && Math.abs(a.started - b.started) < 2000
+}
+
 // The registry used for multi-node placement. Members and destinations are managed by @platformatic/coordinator, under
 // the "<keyPrefix>:<application>" prefix, so coordinator registries can read them. Leases, fencing counters and the
 // alarm index are stored next to them, using the same connection, which can be shared with other registries.
@@ -243,6 +254,7 @@ export class ValkeyRegistry {
   #ownsRedis
   #prefix
   #coordinator
+  #member
   #namespaces
   #draining
   #namespacesAt
@@ -266,6 +278,7 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doCommitCatalog', { numberOfKeys: 1, lua: commitCatalogScript })
     this.#redis.defineCommand('doRebindDestination', { numberOfKeys: 3, lua: rebindDestinationScript })
 
+    this.#member = null
     this.#namespaces = new Map()
     this.#draining = new Set()
     this.#namespacesAt = 0
@@ -297,9 +310,30 @@ export class ValkeyRegistry {
     return redis
   }
 
-  // Returns a coordinator Member sharing this connection, whose heartbeats keep its record alive
+  // Returns a coordinator Member sharing this connection, whose heartbeats keep its record alive, see heartbeat(). The
+  // Member holds the draining state of the record, see setMemberDraining()
   member ({ memberId, address, ttl, getLoad }) {
-    return new Member({ redis: this.#redis, keyPrefix: this.#prefix, memberId, address, ttl, getLoad })
+    this.#member = new Member({ redis: this.#redis, keyPrefix: this.#prefix, memberId, address, ttl, getLoad })
+    return this.#member
+  }
+
+  // Refreshes the record of the Member of this thread. The record can be marked as draining by another thread of the
+  // member, by the command or by the caposquadra, which the Member does not know, and a Member which writes its record
+  // again after it expired writes the flag it knows: a Member which finds its record draining keeps it so. The flag of
+  // a record left by a previous process of the Watt instance is not kept: the new process clears it, see
+  // setMemberIncarnation()
+  async heartbeat () {
+    const memberId = this.#member.memberId
+
+    if (!this.#member.draining) {
+      const [draining, pid, started] = await this.#redis.hmget(this.#memberKey(memberId), 'draining', 'pid', 'started')
+
+      if (draining === '1' && sameIncarnation(pid === null ? null : { pid: Number(pid), started: Number(started) }, processIncarnation())) {
+        await this.#member.setDraining(true)
+      }
+    }
+
+    await this.#member.heartbeat()
   }
 
   // Returns { token } when the lease is acquired (or already held by the owner), { owner, expiresAt } when another owner
@@ -531,22 +565,28 @@ export class ValkeyRegistry {
     return this.#strategy.pick(candidates, { destinationId: objectKey }) ?? null
   }
 
-  // The process running a member, as { pid, started } (the start time of the process, in milliseconds), or null: it
-  // tells a restart of the Watt instance from the restart of one of its threads, see DurableObjectHost.start()
+  // The process running a member, as { pid, started }, or null, see processIncarnation()
   async getMemberIncarnation (memberId) {
     const [pid, started] = await this.#redis.hmget(this.#memberKey(memberId), 'pid', 'started')
     return pid === null ? null : { pid: Number(pid), started: Number(started) }
   }
 
+  // Records the process running a member. A new process is not draining: the flag of the previous one is cleared with
+  // the same command, so that no heartbeat finds the new process draining, see heartbeat()
   async setMemberIncarnation (memberId, { pid, started }) {
-    await this.#redis.hset(this.#memberKey(memberId), 'pid', String(pid), 'started', String(started))
+    await this.#redis.multi().hset(this.#memberKey(memberId), 'pid', String(pid), 'started', String(started)).hdel(this.#memberKey(memberId), 'draining').exec()
   }
 
-  // Marks a member as draining in its record, or not anymore: a draining member receives no new objects and no moved
-  // ones, see NamespaceStrategy and rebindDestinationScript. The flag outlives the heartbeats, which rewrite the other
-  // fields only, and the record: a member which restarts within the TTL of its record clears it.
+  // Marks a member as draining in its record, or not anymore: a draining member is bound to no new object by the
+  // coordinator, atomically with the binding, and receives no moved one, see rebindDestinationScript. The flag outlives
+  // the heartbeats, which rewrite the other fields only, and the record: a member which restarts within the TTL of its
+  // record clears it, see setMemberIncarnation(). The Member of this thread, when it is the one marked, keeps the flag
+  // in a record it writes again after it expired; the command, which has no Member, writes the record directly, and the
+  // Members of the member learn the flag at their next heartbeat, see heartbeat().
   async setMemberDraining (memberId, draining) {
-    if (draining) {
+    if (this.#member?.memberId === memberId) {
+      await this.#member.setDraining(draining)
+    } else if (draining) {
       await this.#redis.hset(this.#memberKey(memberId), 'draining', '1')
     } else {
       await this.#redis.hdel(this.#memberKey(memberId), 'draining')
@@ -578,9 +618,9 @@ export class ValkeyRegistry {
       return null
     }
 
-    // A draining member is never picked for a new object, but a placement decided before its flag was read can bind it
-    // after (the resolve script of @platformatic/coordinator 0.6 refuses it atomically): the object is moved right away
-    // to a member which can receive it, as the next drain of the member would
+    // The coordinator binds no new object to a draining member, atomically with the flag. An object placed on the member
+    // before it started draining, and not moved by its drain yet, is moved right away to a member which can receive
+    // it, as the drain would, instead of being served by a member which is about to stop
     if (this.#draining.has(owner.memberId)) {
       const target = await this.pickMember(objectKey, [owner.memberId])
 

@@ -123,9 +123,9 @@ test('Valkey destinations have a single owner', { skip }, async t => {
   deepStrictEqual(
     (await a.listLiveMembers()).sort((x, y) => x.memberId.localeCompare(y.memberId)),
     [
-      { memberId: 'a', address: 'ws://a', load: 5 },
-      { memberId: 'b', address: 'ws://b', load: 0 },
-      { memberId: 'c', address: 'ws://c', load: 0 }
+      { memberId: 'a', address: 'ws://a', load: 5, draining: false },
+      { memberId: 'b', address: 'ws://b', load: 0, draining: false },
+      { memberId: 'c', address: 'ws://c', load: 0, draining: false }
     ]
   )
 

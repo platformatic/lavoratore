@@ -40,6 +40,26 @@ async function findOwned (via, owner, prefix) {
   throw new Error(`No object was placed on the member ${owner.memberId}`)
 }
 
+// Activates counters until count of them are placed on the owner, on more than one of its threads, and returns them
+async function findSpread (via, owner, prefix, count) {
+  const own = []
+
+  for (let i = 0; own.length < count || new Set(own.map(object => object.thread)).size < 2; i++) {
+    if (i === 60) {
+      throw new Error(`The objects placed on the member ${owner.memberId} are not spread over its threads`)
+    }
+
+    const name = `${prefix}-${run}-${i}`
+    const result = await getJSON(via, `/counter/${name}/increment`)
+
+    if (result.member === owner.memberId) {
+      own.push({ name, ...result })
+    }
+  }
+
+  return own
+}
+
 function location ({ value, member }) {
   return { value, member }
 }
@@ -206,8 +226,7 @@ test('an object placed on a draining member after its drain is moved before its 
 test('removing a worker while the Watt instance runs keeps its objects on the member', { skip }, async t => {
   const { cluster, registry } = await createReplicatedCluster(t, 'worker')
   const [a, b] = await Promise.all([cluster.start(), cluster.start()])
-  const own = await Promise.all(Array.from({ length: 4 }, (_, i) => findOwned(b, a, `worker-${i}`)))
-  ok(new Set(own.map(object => object.thread)).size > 1, 'The objects are not spread over the threads of the member')
+  const own = await findSpread(b, a, 'worker', 4)
 
   // One of the two workers stops: the member is not draining, and its objects are served by the remaining thread
   await a.setWorkers(1)
@@ -232,8 +251,7 @@ test('removing a worker while the Watt instance runs keeps its objects on the me
 test('the work of a stopped thread stays reported while its uploads run past the shutdown wait', { skip: skip || (backend?.name !== 'postgres' ? 'Postgres only' : false) }, async t => {
   const { cluster, registry } = await createReplicatedCluster(t, 'uploads')
   const [a, b] = await Promise.all([cluster.start(), cluster.start()])
-  const own = await Promise.all(Array.from({ length: 4 }, (_, i) => findOwned(b, a, `uploads-${i}`)))
-  ok(new Set(own.map(object => object.thread)).size > 1, 'The objects are not spread over the threads of the member')
+  const own = await findSpread(b, a, 'uploads', 4)
 
   // The files table of the replica, which every upload writes, is locked: the uploads of the writes made from now on
   // block in the replication application until the lock is released, past the wait of a stopping thread (leaseTtl is
@@ -360,4 +378,26 @@ test('a member killed while draining leaves its objects to the orphan policy', {
     ok(result, `${object.name} was not served`)
     deepStrictEqual(location(result), { value: 1, member: b.memberId })
   }
+})
+
+test('the draining flag of a member survives the expiry of its record', { skip }, async t => {
+  const { cluster, registry } = await createReplicatedCluster(t, 'expiry')
+  const [a, b] = await Promise.all([cluster.start(), cluster.start()])
+  const redis = new Redis(valkeyUrl)
+  t.after(() => redis.quit())
+  const record = member => `${cluster.keyPrefix}:objects:member:${member.memberId}`
+
+  // Drained on request: the record, deleted as if it expired, is written again by a heartbeat (every ttl / 3, 10 seconds)
+  deepStrictEqual((await getJSON(a, '/drain')).status, 'drained')
+  await redis.del(record(a))
+  ok(await waitFor(async () => (await registry.getMember(a.memberId)) !== null, 10000), 'The record of a was not written again')
+  strictEqual((await registry.getMember(a.memberId)).draining, true)
+
+  // Drained by the command, which writes the flag from outside the member: its threads learn it at their next heartbeat
+  await registry.setMemberDraining(b.memberId, true)
+  await sleep(4000)
+  await redis.del(record(b))
+  ok(await waitFor(async () => (await registry.getMember(b.memberId)) !== null, 10000), 'The record of b was not written again')
+  strictEqual((await registry.getMember(b.memberId)).draining, true)
+  deepStrictEqual((await registry.listLiveMembers()).map(member => member.draining), [true, true])
 })

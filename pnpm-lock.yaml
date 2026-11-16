@@ -197,8 +197,8 @@ importers:
         specifier: ^3.75.0
         version: 3.79.0(supports-color@7.2.0)
       '@platformatic/coordinator':
-        specifier: ^0.5.2
-        version: 0.5.2(fastify@5.12.7)(supports-color@7.2.0)
+        specifier: ^0.6.0
+        version: 0.6.0(fastify@5.12.7)(supports-color@7.2.0)
       '@platformatic/foundation':
         specifier: ^3.75.0
         version: 3.79.0(supports-color@7.2.0)
@@ -794,8 +794,8 @@ packages:
     resolution: {integrity: sha512-RQ2hFJbY3TgYZei7H3TlJapzGNWHObCejErfjss5gM0IC7b0PE15X5qbrlRRwYXTeiFWEutK0Vws+rP2Ati/tA==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/coordinator@0.5.2':
-    resolution: {integrity: sha512-TjvJAMZFOpspTK42nZmcSSD11+DDjDMPOWPU6U/LzJ9GLlyLud4BPvuM+qrFppuIAK3r8ZPHykjUpDNnanHeXg==}
+  '@platformatic/coordinator@0.6.0':
+    resolution: {integrity: sha512-PFvmnEgk6yT5P3pfDKm9vZ2fjwub0tAZZDGiWkLAEp/mnNiL1y5lW9Qkmo8eqtLQ+fZybwK7EdDpUWciJ78CCg==}
     engines: {node: '>= 22.18.0'}
     peerDependencies:
       fastify: '>=5.0.0'
@@ -2846,7 +2846,7 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@platformatic/coordinator@0.5.2(fastify@5.12.7)(supports-color@7.2.0)':
+  '@platformatic/coordinator@0.6.0(fastify@5.12.7)(supports-color@7.2.0)':
     dependencies:
       '@fastify/reply-from': 12.8.0
       fastify: 5.12.7
