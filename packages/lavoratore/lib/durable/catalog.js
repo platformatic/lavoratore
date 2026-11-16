@@ -189,7 +189,8 @@ function recordOf (namespace) {
 // adoptCatalog()): the result reports the gate as "applied", "duplicate" (the generation was applied already),
 // "superseded" (a higher one was) or "unadopted" (the catalog is ordered by the command), and only an applied one
 // changes the catalog. With readmit, a deployment admitted before is admitted again, above the newer ones: a rollback.
-export function planCatalog ({ application, declaration, document, deployment, mode = 'start', approval = null, readmit = false }) {
+// inspect plans in the admit mode without the authorization of the gate, for a read-only look at what an apply would do.
+export function planCatalog ({ application, declaration, document, deployment, mode = 'start', approval = null, readmit = false, inspect = false }) {
   const next = { ...emptyCatalog(), ...structuredClone(document ?? {}) }
 
   if (next.version !== kCatalogVersion) {
@@ -198,7 +199,7 @@ export function planCatalog ({ application, declaration, document, deployment, m
 
   let gate = null
 
-  if (mode === 'admit') {
+  if (mode === 'admit' && !inspect) {
     if (next.ordering === 'icc') {
       if (approval === null) {
         throw new CatalogError(`The Durable Objects catalog of the application "${application}" is ordered by the approvals of ICC: the command needs the generation of an approval (--approval).`)
@@ -221,8 +222,10 @@ export function planCatalog ({ application, declaration, document, deployment, m
   // deployment can declare a class which was deleted and created again since, i.e. another namespace.
   //
   // Migrations order themselves, so an application using them needs no command, as before the exports existed, until a
-  // deployment used the exports: from then on migrations are rejected, and only the command decides.
-  if (mode === 'follow' && (declaration.kind === 'exports' || next.exportsUsed)) {
+  // deployment used the exports: from then on migrations are rejected, and only the command decides. Under ICC the
+  // approvals order every deployment, migrations included: a staged deployment must not run its migrations, i.e. its
+  // deletions, before it is approved.
+  if (mode === 'follow' && (declaration.kind === 'exports' || next.exportsUsed || next.ordering === 'icc')) {
     const seen = next.deployments.find(entry => entry.id === identityKey(deployment))
 
     if (!seen?.admission) {

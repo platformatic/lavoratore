@@ -90,7 +90,7 @@ export async function catalogStatus (config, options) {
   let error = null
 
   try {
-    plan = planCatalog({ application: config.application, declaration: config.declaration, document, deployment, mode: 'admit' })
+    plan = planCatalog({ application: config.application, declaration: config.declaration, document, deployment, mode: 'admit', inspect: true })
   } catch (err) {
     error = err.message
   }

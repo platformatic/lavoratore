@@ -39,6 +39,8 @@ export const kMoveObjectsMessage = 'plt:lavoratore:durable-objects:move-objects'
 export const kInstancesMessage = 'plt:lavoratore:durable-objects:instances'
 // Promotes a staged deployment: from then on the member receives objects
 export const kPromoteMessage = 'plt:lavoratore:promote'
+// Stops the drain of this member and lets it receive objects again, see DurableObjectHost.resumeMember()
+export const kResumeMessage = 'plt:lavoratore:resume'
 
 // Why objects are moved, i.e. by whom
 const moveReasons = new Set(['command', 'drain', 'rebalance'])
@@ -227,6 +229,7 @@ export class DurableObjectHost {
   #unappliedClasses
   #clientNamespaces
   #lastDrain
+  #drainController
   #retired
   #recordsByKeyId
   #refreshTimer
@@ -263,6 +266,7 @@ export class DurableObjectHost {
     this.#unappliedClasses = new Set()
     this.#clientNamespaces = new Map()
     this.#lastDrain = null
+    this.#drainController = null
     this.#retired = new Map()
     this.#recordsByKeyId = new Map()
     this.#refreshing = null
@@ -316,17 +320,9 @@ export class DurableObjectHost {
 
     // The migrations of the deployment, with their deletions of local data, alarms and replicas, run only when the plan
     // allows it: a stale deployment, or one the command did not admit, could delete classes the catalog keeps
-    const applied = plan && !plan.applyMigrations ? null : applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
-
-    if (this.#replication) {
-      await this.#deleteReplicas(applied)
-    }
+    await this.#runMigrations(plan, deleted)
 
     if (placement.type === 'coordinator') {
-      for (const record of deleted) {
-        await this.#registry.deleteAlarms(`${this.#application}/${record.keyId}/`)
-      }
-
       this.#cluster = new ClusterNode({
         application: this.#application,
         placement,
@@ -356,12 +352,14 @@ export class DurableObjectHost {
       messaging.handle(kMoveObjectsMessage, message => this.requestMoves(message))
       messaging.handle(kInstancesMessage, () => this.#instancesHere())
       messaging.handle(kPromoteMessage, message => this.promote(message ?? {}))
+      messaging.handle(kResumeMessage, () => this.resumeMember())
 
       // watt-extra forwards the promotions and the drains requested by ICC through the ITC of the runtime, with the same
       // names and payloads as the messages
       const itc = getITC({ throwOnMissing: false })
       itc?.handle(kPromoteMessage, message => this.promote(message ?? {}))
       itc?.handle(kDrainMessage, message => this.requestDrain(message ?? {}))
+      itc?.handle(kResumeMessage, () => this.resumeMember())
 
       // The runtime tells its workers when the whole Watt instance stops: only then does this thread move its objects
       // to the other members when it closes, not when a worker is replaced or removed while the others keep running,
@@ -414,6 +412,39 @@ export class DurableObjectHost {
         isLeader: () => this.#isAlarmScheduler()
       })
       this.#rebalancer.start()
+    }
+  }
+
+  // Under ICC, the classes of a deployment waiting for its approval, i.e. a staged one, run on the members of the
+  // admitted deployments: the live namespaces of the catalog bearing their names, now or before a rename, are reached
+  // through their owners, see #getInstance(). The classes the deployment creates or renames wait for the approval. A
+  // deployment rolled out without the command is not served so: a name proves nothing about the namespace it meant.
+  // Read again with every refresh of the catalog, since a class can be deleted and created again meanwhile.
+  #indexClientNamespaces (plan) {
+    this.#clientNamespaces = new Map()
+
+    for (const className of this.#config.placement.ordering === 'icc' ? this.#unappliedClasses : []) {
+      const namespace = (plan.document?.namespaces ?? []).find(namespace => namespace.state === 'live' && (namespace.name === className || namespace.aliases.includes(className)))
+
+      if (namespace) {
+        this.#clientNamespaces.set(className, namespace.keyId)
+      }
+    }
+  }
+
+  // Runs the migrations of the deployment when the plan allows it, with their deletions of local data, replicas and
+  // alarms: at startup, and when a promotion of ICC applies the deployment
+  async #runMigrations (plan, deleted = []) {
+    const applied = plan && !plan.applyMigrations ? null : applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
+
+    if (this.#replication) {
+      await this.#deleteReplicas(applied)
+    }
+
+    if (this.#config.placement.type === 'coordinator') {
+      for (const record of deleted) {
+        await this.#registry.deleteAlarms(`${this.#application}/${record.keyId}/`)
+      }
     }
   }
 
@@ -540,20 +571,7 @@ export class DurableObjectHost {
 
     this.#deletedClasses = new Set(plan.unavailable)
     this.#unappliedClasses = new Set(plan.unapplied ?? [])
-
-    // Under ICC, the classes of a deployment waiting for its approval, i.e. a staged one, run on the members of the
-    // admitted deployments: the live namespaces of the catalog bearing their names, now or before a rename, are reached
-    // through their owners, see #getInstance(). The classes the deployment creates or renames wait for the approval. A
-    // deployment rolled out without the command is not served so: a name proves nothing about the namespace it meant.
-    this.#clientNamespaces = new Map()
-
-    for (const className of this.#config.placement.ordering === 'icc' ? this.#unappliedClasses : []) {
-      const namespace = (plan.document?.namespaces ?? []).find(namespace => namespace.state === 'live' && (namespace.name === className || namespace.aliases.includes(className)))
-
-      if (namespace) {
-        this.#clientNamespaces.set(className, namespace.keyId)
-      }
-    }
+    this.#indexClientNamespaces(plan)
 
     if (declaration?.kind === 'exports') {
       for (const className of declaration.deleted) {
@@ -650,6 +668,8 @@ export class DurableObjectHost {
     if (status === 'applied') {
       this.#applyPlan(plan)
       this.#report(plan)
+      // The migrations of the deployment, i.e. its deletions, run now that it is approved
+      await this.#runMigrations(plan)
       this.#logger.info({ generation, changes: plan.changes.length }, 'Applied the Durable Object classes of this deployment with the approval of ICC.')
     } else if (status === 'superseded') {
       this.#logger.warn({ generation, approval: plan.document.approval }, 'A promotion of ICC reached this member after a newer approval was applied: it changes nothing.')
@@ -662,11 +682,52 @@ export class DurableObjectHost {
       return { promoted: false, status, generation, admission }
     }
 
+    // A member promoted again after it started draining toward a newer deployment, i.e. a rollback, resumes: its drains
+    // stop, in every thread, and it receives objects again
+    await this.#resumeThreads()
+
     // The admission is advertised with the record, so that new and moved objects come here
     this.#refreshDeployment(plan)
     await this.#registry.setMemberPromoted(this.#memberId)
     this.#logger.info({ generation, admission }, 'This member is promoted: it receives Durable Objects from now on.')
     return { promoted: true, status, generation, admission }
+  }
+
+  // Stops the drain of this thread, if one runs, forgets its result and clears the draining flag of the member: the other
+  // threads learn it at their next heartbeat, see ValkeyRegistry.setMemberDraining(). Returns { resumed }.
+  async resumeMember () {
+    if (!this.#cluster) {
+      throw new Error('Only the members of a "coordinator" placement can be resumed.')
+    }
+
+    this.#drainController?.abort()
+
+    if (this.#draining) {
+      await this.#draining.catch(() => {})
+    }
+
+    this.#lastDrain = null
+    await this.#registry.setMemberDraining(this.#memberId, false)
+    return { resumed: true }
+  }
+
+  // Resumes every thread of the member, the others first, so that none keeps a drain running or writes the flag again
+  async #resumeThreads () {
+    const messaging = getMessaging()
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      try {
+        await messaging.send(this.#application, kResumeMessage, {}, { affinity: affinityFor(messaging, this.#application, worker) })
+      } catch (err) {
+        this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot resume a thread of this member: it resumes at its next heartbeat.')
+      }
+    }
+
+    await this.resumeMember()
   }
 
   #indexRecords () {
@@ -788,11 +849,13 @@ export class DurableObjectHost {
         } else {
           this.#retired = new Map(plan.retired.map(namespace => [namespace.keyId, namespace]))
           this.#pending = plan.pending
+          this.#indexClientNamespaces(plan)
           this.#refreshDeployment(plan)
         }
       } else {
         this.#retired = new Map(plan.retired.map(namespace => [namespace.keyId, namespace]))
         this.#pending = plan.pending
+        this.#indexClientNamespaces(plan)
         this.#refreshDeployment(plan)
       }
 
@@ -1389,23 +1452,35 @@ export class DurableObjectHost {
       return this.#draining
     }
 
-    this.#draining = this.#drain({ own, deadline }).then(result => {
-      this.#lastDrain = result
+    const controller = new AbortController()
+    this.#drainController = controller
+
+    this.#draining = this.#drain({ own, deadline, signal: controller.signal }).then(result => {
+      // A drain stopped by a resume leaves no result to report
+      if (!controller.signal.aborted) {
+        this.#lastDrain = result
+      }
+
       return result
     }).finally(() => {
       this.#draining = null
+
+      if (this.#drainController === controller) {
+        this.#drainController = null
+      }
     })
 
     return this.#draining
   }
 
-  async #drain ({ own, deadline }) {
+  async #drain ({ own, deadline, signal }) {
     const memberId = this.#memberId
     await this.#registry.setMemberDraining(memberId, true)
 
     const result = await drainObjects({
       logger: this.#logger,
       deadline,
+      signal,
       // The strategies of the members read the flag at most once per namespacesInterval
       settle: () => sleep(Math.min(namespacesInterval + 100, Math.max(deadline - Date.now(), 0)), null, { ref: false }),
       // Each thread releases the leases of its own objects before reporting: a drain of the whole member waits for the

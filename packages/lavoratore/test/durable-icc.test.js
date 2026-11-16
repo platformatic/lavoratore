@@ -4,7 +4,8 @@ import { deepStrictEqual, match, ok, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { identityKey } from '../lib/durable/catalog.js'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { catalogKeyId, identityKey } from '../lib/durable/catalog.js'
 import { createApplicationKey, defaultSecret, idFromName, namespaceKeyId, objectKey as objectKeyOf } from '../lib/durable/ids.js'
 import { ValkeyRegistry } from '../lib/durable/valkey.js'
 import { call, createCluster, getJSON, runCommand, valkeyUrl, waitFor } from './cluster.js'
@@ -98,20 +99,80 @@ test('the approvals of ICC order the deployments: a promotion applies the classe
   result = await runCommand(t, pipeline, cluster, applyCommand, ['--approval', '1'], { fixture, env: { PLT_DEPLOYMENT_ID: 'A' } })
   match(result.failures[0], /superseded.*applied the approval 2 already/)
 
-  // A rollback to A, approved again: admitted above B, so the new objects go to it
-  result = await runCommand(t, pipeline, cluster, applyCommand, ['--approval', '3'], { fixture, env: { PLT_DEPLOYMENT_ID: 'A' } })
-  deepStrictEqual(result.failures, [])
-  match(result.messages.at(-1), /^Applied the Durable Object classes/)
+  // A retires: drained, its objects move to B and it receives none
+  strictEqual((await getJSON(a, '/_drain')).status, 'drained')
+  strictEqual((await registry.getMember(a.memberId)).draining, true)
+  strictEqual((await registry.getDestination(counterKey('x'))).memberId, b.memberId)
+
+  // A rollback to A, approved again: admitted above B, and the member resumes, so the new objects go to it
+  deepStrictEqual(await getJSON(a, '/_promote?generation=3'), { promoted: true, status: 'applied', generation: 3, admission: 3 })
+  ok(await waitFor(async () => (await registry.getMember(a.memberId)).draining === false), 'a is still draining')
   const rolledBack = await catalog()
   strictEqual(rolledBack.approval, 3)
   strictEqual(admissionOf(rolledBack, 'A'), 3)
   strictEqual(admissionOf(rolledBack, 'B'), 2)
   ok(await waitFor(async () => (await registry.getMember(a.memberId)).deployment?.admission === 3), 'a does not advertise its new admission')
+  // Every thread of a resumed: the flag is not written again by the heartbeats (every 3.3 seconds in the fixture)
+  await sleep(4000)
+  strictEqual((await registry.getMember(a.memberId)).draining, false)
   strictEqual((await getJSON(b, '/COUNTER/w/increment')).value, 1)
   strictEqual((await registry.getDestination(counterKey('w'))).memberId, a.memberId)
 
+  // The command follows the same gate, and the status inspects the catalog without an approval
+  result = await runCommand(t, pipeline, cluster, applyCommand, ['--approval', '3'], { fixture, env: { PLT_DEPLOYMENT_ID: 'A' } })
+  deepStrictEqual(result.failures, [])
+  match(result.messages[0], /applied .* already: nothing changed/)
   result = await runCommand(t, pipeline, cluster, statusCommand, [], { fixture })
+  deepStrictEqual(result.warnings.filter(message => message.includes('invalid')), [])
   match(result.messages[0], /ordered by the approvals of ICC, last approval 3:$/)
+})
+
+test('a staged member follows the classes deleted and created again by the newer deployments', { skip }, async t => {
+  const { cluster, registry } = await setup(t, 'recreate')
+  const a = await cluster.start({ ordering: 'icc', deployment: 'A' })
+  deepStrictEqual((await getJSON(a, '/_promote?generation=1')).status, 'applied')
+  const b = await cluster.start({ ordering: 'icc', promoted: false, deployment: 'B' })
+  strictEqual((await getJSON(b, '/COUNTER/x/increment')).value, 1)
+  strictEqual((await getJSON(b, '/ROOM/lobby/increment')).value, 1)
+
+  // C renames ChatRoom to Room and deletes Counter; D creates Counter again. The staged member, whose classes wait
+  // for its approval, reaches the live ones of their names: ChatRoom through its new name, Counter in its new generation
+  process.env.PLT_TESTS_WRANGLER = 'wrangler-v2.jsonc'
+  const c = await cluster.start({ ordering: 'icc', deployment: 'C' })
+  deepStrictEqual((await getJSON(c, '/_promote?generation=2')).status, 'applied')
+  ok(await waitFor(async () => (await call(b, '/ROOM/lobby/read')).statusCode === 200), 'The staged member does not reach the renamed class')
+  strictEqual((await getJSON(b, '/ROOM/lobby/read')).value, 1)
+
+  process.env.PLT_TESTS_WRANGLER = 'wrangler-v4.jsonc'
+  const d = await cluster.start({ ordering: 'icc', deployment: 'D' })
+  deepStrictEqual((await getJSON(d, '/_promote?generation=3')).status, 'applied')
+  process.env.PLT_TESTS_WRANGLER = 'wrangler-v1.jsonc'
+
+  ok(await waitFor(async () => (await call(b, '/COUNTER/z/increment')).statusCode === 200), 'The staged member does not reach the class created again')
+  const recreated = objectKeyOf('objects', catalogKeyId('objects', 'Counter', 2), idFromName(key, 'z'))
+  strictEqual((await registry.getDestination(recreated)).memberId, d.memberId)
+  strictEqual((await getJSON(b, '/COUNTER/z/read')).value, 1)
+})
+
+test('under the ordering of ICC a deployment using migrations waits for its approval too', { skip }, async t => {
+  process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `icc-migrations-${run}`)
+  const cluster = await createCluster(t, 'durable-replicated')
+  const registry = new ValkeyRegistry({ url: valkeyUrl, keyPrefix: cluster.keyPrefix, application: 'objects', commandTimeout: 1000, logger })
+  t.after(() => registry.close())
+
+  // Never approved: the member hosts nothing, and its migrations did not run
+  const a = await cluster.start({ ordering: 'icc', deployment: 'A' })
+  deepStrictEqual((await registry.getMember(a.memberId)).namespaces, [])
+  strictEqual((await call(a, '/counter/x/increment')).statusCode, 503)
+
+  deepStrictEqual((await getJSON(a, '/promote?generation=1')).status, 'applied')
+  ok(await waitFor(async () => (await registry.getMember(a.memberId)).namespaces?.length === 2), 'a does not host its classes')
+  strictEqual((await getJSON(a, '/counter/x/increment')).value, 1)
+
+  // A staged member of the same migrations reaches the live classes through their owner
+  const b = await cluster.start({ ordering: 'icc', promoted: false, deployment: 'B' })
+  deepStrictEqual((await registry.getMember(b.memberId)).namespaces, [])
+  strictEqual((await getJSON(b, '/counter/x/read')).value, 1)
 })
 
 test('a promotion of ICC is refused by a catalog ordered by the command', { skip }, async t => {

@@ -4,6 +4,15 @@ export default {
     const url = new URL(request.url)
     const [, binding, name, method] = url.pathname.split('/')
 
+    // Drains this member, as watt-extra does on behalf of ICC
+    if (binding === '_drain') {
+      try {
+        return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:drain', {}))
+      } catch (err) {
+        return Response.json({ code: err.code, message: err.message }, { status: 400 })
+      }
+    }
+
     // Promotes this member, as watt-extra does on behalf of ICC, with the generation of the approval when given
     if (binding === '_promote') {
       const message = url.searchParams.has('generation') ? { generation: Number(url.searchParams.get('generation')) } : {}

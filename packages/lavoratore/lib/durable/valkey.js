@@ -432,15 +432,22 @@ export class ValkeyRegistry {
   // The record can be marked as draining, or promoted, by another thread of the member, by the command or by the
   // caposquadra, which this thread does not know: a thread which finds the record of its own process draining keeps it
   // so, and one which finds it promoted is promoted from then on, so that it never writes the record unpromoted again.
+  //
+  // The draining flag is told by drainingAt, written when a member starts draining and removed when it resumes, see
+  // setMemberDraining(): the Members write the flag they know with every heartbeat, so a thread which did not learn of
+  // a resume yet writes the flag again, and the other threads must not adopt it. A thread which finds the record of its
+  // process without drainingAt resumes, and one which finds it with the flag and drainingAt drains.
   async heartbeat () {
     const memberId = this.#member.memberId
     const current = processIncarnation()
-    const [draining, pid, started, promoted] = await this.#redis.hmget(this.#memberKey(memberId), 'draining', 'pid', 'started', 'promoted')
+    const [draining, drainingAt, pid, started, promoted] = await this.#redis.hmget(this.#memberKey(memberId), 'draining', 'drainingAt', 'pid', 'started', 'promoted')
     const previous = pid === null ? null : { pid: Number(pid), started: Number(started) }
 
     if (sameIncarnation(previous, current)) {
-      if (draining === '1' && !this.#member.draining) {
+      if (draining === '1' && drainingAt !== null && !this.#member.draining) {
         await this.#member.setDraining(true)
+      } else if (drainingAt === null && this.#member.draining) {
+        await this.#member.setDraining(false)
       }
 
       if (promoted !== '0') {
@@ -448,6 +455,11 @@ export class ValkeyRegistry {
       }
     } else {
       await this.setMemberIncarnation(memberId, current, { promoted: this.#promoted, expired: previous === null })
+
+      // A record which expired is written again with the flag this thread knows, see setMemberDraining()
+      if (previous === null && this.#member.draining) {
+        await this.#redis.hset(this.#memberKey(memberId), 'drainingAt', String(Date.now()))
+      }
     }
 
     await this.#member.heartbeat()
@@ -936,7 +948,7 @@ export class ValkeyRegistry {
         multi.hsetnx(key, 'promoted', '0')
       }
     } else {
-      multi.hdel(key, 'draining')
+      multi.hdel(key, 'draining', 'drainingAt')
 
       if (promoted) {
         multi.hdel(key, 'promoted')
@@ -965,13 +977,25 @@ export class ValkeyRegistry {
   // record clears it, see setMemberIncarnation(). The Member of this thread, when it is the one marked, keeps the flag
   // in a record it writes again after it expired; the command, which has no Member, writes the record directly, and the
   // Members of the member learn the flag at their next heartbeat, see heartbeat().
+  //
+  // drainingAt, written with the flag and removed with it, tells the threads whether the flag is current, see
+  // heartbeat(): a member resumes, i.e. receives objects again, when its deployment is promoted again after it started
+  // draining toward a newer one.
   async setMemberDraining (memberId, draining) {
+    const key = this.#memberKey(memberId)
+
     if (this.#member?.memberId === memberId) {
       await this.#member.setDraining(draining)
     } else if (draining) {
-      await this.#redis.hset(this.#memberKey(memberId), 'draining', '1')
+      await this.#redis.hset(key, 'draining', '1')
     } else {
-      await this.#redis.hdel(this.#memberKey(memberId), 'draining')
+      await this.#redis.hdel(key, 'draining')
+    }
+
+    if (draining) {
+      await this.#redis.hset(key, 'drainingAt', String(Date.now()))
+    } else {
+      await this.#redis.hdel(key, 'drainingAt')
     }
   }
 

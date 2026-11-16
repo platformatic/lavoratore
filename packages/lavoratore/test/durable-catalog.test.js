@@ -693,3 +693,41 @@ test('the adoption of the catalog by ICC happens once, and a command losing the 
   strictEqual(racing.document.ordering, 'icc')
   deepStrictEqual(racing.document.deployments, [])
 })
+
+test('under the ordering of ICC, migrations wait for the approval too, and the status inspects without one', () => {
+  const first = [{ tag: 'v1', new_sqlite_classes: ['Counter', 'Room'] }]
+  const second = [...first, { tag: 'v2', deleted_classes: ['Room'] }]
+  const declare = migrations => {
+    const { classes, steps } = resolveMigrations('app', migrations)
+    return migrationsDeclaration(classes, steps, migrations)
+  }
+  const v1 = declare(first)
+  const v2 = declare(second)
+
+  // Without ICC, migrations order themselves: a follower applies its own
+  const own = planCatalog({ application: 'app', declaration: v1, document: null, deployment: 'A', mode: 'follow' })
+  strictEqual(own.applyMigrations, true)
+  deepStrictEqual(names(own), ['Counter', 'Room'])
+
+  // Adopted by ICC: a staged deployment with a deletion changes nothing and runs no migration until approved
+  const adopted = { ...own.document, ordering: 'icc', revision: own.document.revision + 1 }
+  const staged = planCatalog({ application: 'app', declaration: v2, document: adopted, deployment: 'B', mode: 'follow' })
+  strictEqual(staged.changed, false)
+  strictEqual(staged.applyMigrations, false)
+  deepStrictEqual(names(staged), [])
+  deepStrictEqual(staged.unapplied, ['Counter'])
+  strictEqual(adopted.namespaces.find(namespace => namespace.name === 'Room').state, 'live')
+
+  // Approved: the migrations run, with their deletion
+  const approved = planCatalog({ application: 'app', declaration: v2, document: adopted, deployment: 'B', mode: 'admit', approval: 1 })
+  strictEqual(approved.gate, 'applied')
+  strictEqual(approved.applyMigrations, true)
+  strictEqual(approved.document.namespaces.find(namespace => namespace.name === 'Room').state, 'deleted')
+  deepStrictEqual(names(approved), ['Counter'])
+
+  // The status looks at what an apply would do, without an approval and without the gate
+  const inspected = planCatalog({ application: 'app', declaration: v2, document: adopted, deployment: 'B', mode: 'admit', inspect: true })
+  strictEqual(inspected.gate, null)
+  strictEqual(inspected.changes.length, approved.changes.length)
+  strictEqual(inspected.document.approval, 0)
+})
