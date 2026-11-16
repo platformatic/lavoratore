@@ -179,6 +179,13 @@ test('once adopted by ICC, a deployment using migrations waits for its approval 
   const a = await cluster.start({ deployment: 'A' })
   strictEqual((await registry.getMember(a.memberId)).namespaces.length, 2)
   strictEqual((await getJSON(a, '/counter/x/increment')).value, 1)
+
+  // A staged member applies nothing even now, before the catalog is adopted, and hosts its classes once promoted
+  const s = await cluster.start({ promoted: false, deployment: 'S' })
+  deepStrictEqual((await registry.getMember(s.memberId)).namespaces, [])
+  strictEqual((await getJSON(s, '/counter/x/read')).value, 1)
+  deepStrictEqual((await getJSON(s, '/promote')).status, 'promoted')
+  ok(await waitFor(async () => (await registry.getMember(s.memberId)).namespaces?.length === 2), 's does not host its classes')
   deepStrictEqual((await getJSON(a, '/promote?generation=1')).status, 'applied')
 
   // A staged member of the same migrations, after the adoption, hosts nothing until approved, and reaches the live

@@ -190,7 +190,9 @@ function recordOf (namespace) {
 // "superseded" (a higher one was) or "unadopted" (the catalog is ordered by the command), and only an applied one
 // changes the catalog. With readmit, a deployment admitted before is admitted again, above the newer ones: a rollback.
 // inspect plans in the admit mode without the authorization of the gate, for a read-only look at what an apply would do.
-export function planCatalog ({ application, declaration, document, deployment, mode = 'start', approval = null, readmit = false, inspect = false }) {
+// staged is a member which waits for its promotion: it changes nothing and runs no migration whatever orders the
+// catalog, and serves what the catalog records for its deployment, like one the command did not admit.
+export function planCatalog ({ application, declaration, document, deployment, mode = 'start', approval = null, readmit = false, inspect = false, staged = false }) {
   const next = { ...emptyCatalog(), ...structuredClone(document ?? {}) }
 
   if (next.version !== kCatalogVersion) {
@@ -225,7 +227,7 @@ export function planCatalog ({ application, declaration, document, deployment, m
   // deployment used the exports: from then on migrations are rejected, and only the command decides. Under ICC the
   // approvals order every deployment, migrations included: a staged deployment must not run its migrations, i.e. its
   // deletions, before it is approved.
-  if (mode === 'follow' && (declaration.kind === 'exports' || next.exportsUsed || next.ordering === 'icc')) {
+  if (staged || (mode === 'follow' && (declaration.kind === 'exports' || next.exportsUsed || next.ordering === 'icc'))) {
     const seen = next.deployments.find(entry => entry.id === identityKey(deployment))
 
     if (!seen?.admission) {
@@ -639,10 +641,10 @@ export function checkExternalBindings (application, declaration, plan, bindings 
 // Loads the catalog, plans against it and commits the plan when it changes the catalog, retrying when another member
 // committed in the meantime. A stale deployment commits nothing. store is { load(), commit(document, version) }. The
 // plan is validated against the bindings of the other applications before anything is written.
-export async function reconcileCatalog ({ store, application, declaration, deployment, mode = 'start', approval = null, readmit = false, externalBindings, attempts = 20 }) {
+export async function reconcileCatalog ({ store, application, declaration, deployment, mode = 'start', approval = null, readmit = false, staged = false, externalBindings, attempts = 20 }) {
   for (let attempt = 0; attempt < attempts; attempt++) {
     const { document, version } = await store.load()
-    const plan = planCatalog({ application, declaration, document, deployment, mode, approval, readmit })
+    const plan = planCatalog({ application, declaration, document, deployment, mode, approval, readmit, staged })
 
     if (!plan.stale) {
       checkExternalBindings(application, declaration, plan, externalBindings)
@@ -661,9 +663,9 @@ export async function reconcileCatalog ({ store, application, declaration, deplo
 }
 
 // Plans against the current catalog without committing anything, i.e. to learn about changes of newer deployments
-export async function readCatalog ({ store, application, declaration, deployment, mode = 'start' }) {
+export async function readCatalog ({ store, application, declaration, deployment, mode = 'start', staged = false }) {
   const { document } = await store.load()
-  return planCatalog({ application, declaration, document, deployment, mode })
+  return planCatalog({ application, declaration, document, deployment, mode, staged })
 }
 
 // Hands the ordering of the deployments to the approvals of ICC, once, with the first approval which reaches the catalog

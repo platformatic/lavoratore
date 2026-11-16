@@ -498,6 +498,13 @@ test('Valkey members follow the draining marker, across stale flags, record expi
   await second.heartbeat()
   strictEqual((await first.getMember('d')).draining, true)
 
+  // The result of a drain belongs to the process which ran it: one left by a previous process, whose record expired
+  // before the restart, is not reported
+  await redis.set(`${keyPrefix}:app:do:drain:d`, JSON.stringify({ result: { status: 'drained' }, incarnation: { pid: 1, started: 1 } }))
+  strictEqual(await first.getDrainResult('d'), null)
+  await first.setDrainResult('d', { status: 'drained' })
+  deepStrictEqual(await first.getDrainResult('d'), { status: 'drained' })
+
   // A restart clears the marker and the result of the drain
   await first.setDrainResult('d', { status: 'drained' })
   await first.setMemberIncarnation('d', { pid: 1, started: 1 })

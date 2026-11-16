@@ -1054,13 +1054,21 @@ export class ValkeyRegistry {
 
   // The result of the last drain of a member, shared by its threads: a poll reaches any of them, see
   // DurableObjectHost.requestDrain(). Cleared when the member resumes or restarts.
+  // The result belongs to the process which drained: a member which restarted, even after its record expired, receives
+  // objects again, and the result of its previous process says nothing about them.
   async setDrainResult (memberId, result) {
-    await this.#redis.set(this.#drainResultKey(memberId), JSON.stringify(result), 'PX', 86400000)
+    await this.#redis.set(this.#drainResultKey(memberId), JSON.stringify({ result, incarnation: processIncarnation() }), 'PX', 86400000)
   }
 
   async getDrainResult (memberId) {
     const value = await this.#redis.get(this.#drainResultKey(memberId))
-    return value === null ? null : JSON.parse(value)
+
+    if (value === null) {
+      return null
+    }
+
+    const { result, incarnation } = JSON.parse(value)
+    return sameIncarnation(incarnation ?? null, processIncarnation()) ? result : null
   }
 
   #resumedKey (memberId) {

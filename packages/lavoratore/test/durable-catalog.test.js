@@ -709,6 +709,15 @@ test('under the ordering of ICC, migrations wait for the approval too, and the s
   strictEqual(own.applyMigrations, true)
   deepStrictEqual(names(own), ['Counter', 'Room'])
 
+  // A staged member changes nothing and runs no migration, even before any approval adopted the catalog
+  const early = planCatalog({ application: 'app', declaration: v2, document: own.document, deployment: 'B', mode: 'follow', staged: true })
+  strictEqual(early.changed, false)
+  strictEqual(early.applyMigrations, false)
+  deepStrictEqual(names(early), [])
+  strictEqual(own.document.namespaces.find(namespace => namespace.name === 'Room').state, 'live')
+  // Promoted without ICC, it plans as any member of its deployment
+  strictEqual(planCatalog({ application: 'app', declaration: v2, document: own.document, deployment: 'B', mode: 'follow' }).applyMigrations, true)
+
   // Adopted by ICC: a staged deployment with a deletion changes nothing and runs no migration until approved
   const adopted = { ...own.document, ordering: 'icc', revision: own.document.revision + 1 }
   const staged = planCatalog({ application: 'app', declaration: v2, document: adopted, deployment: 'B', mode: 'follow' })
