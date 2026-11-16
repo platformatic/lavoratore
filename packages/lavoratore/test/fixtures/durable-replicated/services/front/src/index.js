@@ -44,13 +44,20 @@ export default {
 
     // Promotes this member, as ICC does through watt-extra
     if (kind === 'promote') {
-      return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:promote', {}))
+      const message = url.searchParams.has('generation') ? { generation: Number(url.searchParams.get('generation')) } : {}
+
+      try {
+        return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:promote', message))
+      } catch (err) {
+        return Response.json({ code: err.code, message: err.message }, { status: 400 })
+      }
     }
 
     // Drains this member, as the tools of the Watt instance do
     if (kind === 'drain') {
       try {
-        return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:drain', {}))
+        const message = url.searchParams.has('wait') ? { wait: url.searchParams.get('wait') !== 'false' } : {}
+        return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:drain', message))
       } catch (err) {
         return Response.json({ code: err.code, message: err.message }, { status: 400 })
       }

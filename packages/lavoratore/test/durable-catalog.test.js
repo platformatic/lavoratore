@@ -1,6 +1,6 @@
-import { deepStrictEqual, notStrictEqual, ok, strictEqual, throws } from 'node:assert'
+import { deepStrictEqual, notStrictEqual, ok, rejects, strictEqual, throws } from 'node:assert'
 import { test } from 'node:test'
-import { catalogKeyId, checkExternalBindings, deploymentIdentity, exportsDeclaration, migrationsDeclaration, planCatalog } from '../lib/durable/catalog.js'
+import { adoptCatalog, catalogKeyId, checkExternalBindings, deploymentIdentity, exportsDeclaration, identityKey, migrationsDeclaration, planCatalog, reconcileCatalog } from '../lib/durable/catalog.js'
 import { externalBindings, needsDurableObjects, resolveDurableObjectsConfig, resolveMigrations } from '../lib/durable/config.js'
 import { namespaceKeyId } from '../lib/durable/ids.js'
 
@@ -13,9 +13,35 @@ function declare (exports) {
 }
 
 // Plans with the exports of a deployment, and returns the plan with its committed catalog
-function apply (document, exports, deployment = 'd1', mode = 'start') {
-  const plan = planCatalog({ application: 'app', declaration: declare(exports), document, deployment, mode })
+function apply (document, exports, deployment = 'd1', mode = 'start', options = {}) {
+  const plan = planCatalog({ application: 'app', declaration: declare(exports), document, deployment, mode, ...options })
   return { ...plan, document: plan.changed ? plan.document : document ?? plan.document }
+}
+
+// A catalog store in memory, with the compare-and-swap of the real ones
+function memoryStore (document = null) {
+  const store = {
+    document,
+    version: document === null ? null : document.revision,
+    async load () {
+      return { document: store.document === null ? null : structuredClone(store.document), version: store.version }
+    },
+    async commit (next, version) {
+      if (version !== store.version) {
+        return false
+      }
+
+      store.document = structuredClone(next)
+      store.version = next.revision
+      return true
+    }
+  }
+
+  return store
+}
+
+function admissionOf (document, deployment) {
+  return document.deployments.find(entry => entry.id === identityKey(deployment))?.admission
 }
 
 function names (plan) {
@@ -529,4 +555,141 @@ test('the start value of apply is for a single Watt instance', () => {
   strictEqual(config({ apply: 'command' }).apply, 'command')
   strictEqual(config({ placement: coordinator }).apply, 'command')
   throws(() => config({ placement: coordinator, apply: 'start' }), /requires the local placement/)
+})
+
+test('an adopted catalog is ordered by the approvals of ICC, applied once and in order', () => {
+  // A command admitted A before the adoption: it stands, and the first approval applies above it
+  const before = apply(null, { Counter: sqlite }, 'A', 'admit')
+  strictEqual(before.gate, null)
+  strictEqual(before.document.ordering, 'command')
+
+  const adopted = { ...before.document, ordering: 'icc', revision: before.document.revision + 1 }
+
+  // Two pods of B apply the approval generation 1: the second finds it applied
+  const first = apply(adopted, { Counter: sqlite, Room: sqlite }, 'B', 'admit', { approval: 1 })
+  strictEqual(first.gate, 'applied')
+  ok(first.changed)
+  strictEqual(first.document.approval, 1)
+  strictEqual(admissionOf(first.document, 'B'), 2)
+  deepStrictEqual(names(first), ['Counter', 'Room'])
+
+  const second = apply(first.document, { Counter: sqlite, Room: sqlite }, 'B', 'admit', { approval: 1 })
+  strictEqual(second.gate, 'duplicate')
+  strictEqual(second.changed, false)
+  deepStrictEqual(second.changes, [])
+  deepStrictEqual(names(second), ['Counter', 'Room'])
+  strictEqual(admissionOf(second.document, 'B'), 2)
+
+  // A replacement pod of B receiving the existing approval becomes eligible without changing the admission: it serves
+  // the recorded classes, as a follower does
+  const replacement = apply(first.document, { Counter: sqlite, Room: sqlite }, 'B', 'admit', { approval: 1 })
+  deepStrictEqual(names(replacement), ['Counter', 'Room'])
+  strictEqual(replacement.document.admissions, 2)
+
+  // B approved at 1, then C at 2: C applies first, then the delayed promotion of B is superseded, and C stays the newest
+  const c = apply(first.document, { Counter: sqlite, Room: sqlite }, 'C', 'admit', { approval: 2 })
+  strictEqual(c.gate, 'applied')
+  strictEqual(admissionOf(c.document, 'C'), 3)
+
+  const delayed = apply(c.document, { Counter: sqlite, Room: sqlite }, 'B', 'admit', { approval: 1 })
+  strictEqual(delayed.gate, 'superseded')
+  strictEqual(delayed.changed, false)
+  strictEqual(admissionOf(delayed.document, 'B'), 2)
+  deepStrictEqual(names(delayed), ['Counter', 'Room'])
+
+  // The same when B never applied: it is recorded by nobody, so it hosts nothing, and C stays the newest
+  const never = apply(c.document, { Counter: sqlite, Room: sqlite, Alarm: sqlite }, 'D', 'admit', { approval: 1 })
+  strictEqual(never.gate, 'superseded')
+  deepStrictEqual(names(never), [])
+  deepStrictEqual(never.unapplied.sort(), ['Alarm', 'Counter', 'Room'])
+  strictEqual(never.document.admissions, 3)
+
+  // A rollback to B with a new generation admits it again, above C
+  const rollback = apply(c.document, { Counter: sqlite, Room: sqlite }, 'B', 'admit', { approval: 3 })
+  strictEqual(rollback.gate, 'applied')
+  strictEqual(rollback.stale, false)
+  strictEqual(admissionOf(rollback.document, 'B'), 4)
+  strictEqual(rollback.document.approval, 3)
+  deepStrictEqual(names(rollback), ['Counter', 'Room'])
+
+  // Unless its exports miss a class created since: the approval is refused, as the command would be
+  throws(() => apply(rollback.document, { Counter: sqlite }, 'F', 'admit', { approval: 4 }), /"Room" exists/)
+
+  // At generation 10, a command without an approval is rejected; an approval 12 applies E, and a delayed 11 is superseded
+  const ten = { ...rollback.document, approval: 10 }
+  throws(() => apply(ten, { Counter: sqlite, Room: sqlite }, 'E', 'admit'), /ordered by the approvals of ICC/)
+  const twelve = apply(ten, { Counter: sqlite, Room: sqlite }, 'E', 'admit', { approval: 12 })
+  strictEqual(twelve.gate, 'applied')
+  const eleven = apply(twelve.document, { Counter: sqlite, Room: sqlite }, 'B', 'admit', { approval: 11 })
+  strictEqual(eleven.gate, 'superseded')
+  strictEqual(eleven.document.approval, 12)
+
+  // A promotion reaching a catalog ordered by the command is refused
+  const unadopted = apply(before.document, { Counter: sqlite, Room: sqlite }, 'B', 'admit', { approval: 1 })
+  strictEqual(unadopted.gate, 'unadopted')
+  strictEqual(unadopted.changed, false)
+  strictEqual(unadopted.document.ordering, 'command')
+})
+
+test('a deployment admitted before can be admitted again by the command, above the newer ones', () => {
+  const b = apply(null, { Counter: sqlite, Room: sqlite }, 'B', 'admit')
+  const c = apply(b.document, { Counter: sqlite, Room: sqlite }, 'C', 'admit')
+  strictEqual(admissionOf(c.document, 'C'), 2)
+
+  // Without readmission, B is older than the last deployment applied
+  throws(() => apply(c.document, { Counter: sqlite, Room: sqlite }, 'B', 'admit'), /older than the last deployment applied/)
+
+  const again = apply(c.document, { Counter: sqlite, Room: sqlite }, 'B', 'admit', { readmit: true })
+  strictEqual(again.stale, false)
+  strictEqual(admissionOf(again.document, 'B'), 3)
+  deepStrictEqual(names(again), ['Counter', 'Room'])
+
+  // C follows what it was admitted for, and is stale now
+  const follower = apply(again.document, { Counter: sqlite, Room: sqlite }, 'C', 'follow')
+  strictEqual(follower.stale, true)
+  deepStrictEqual(names(follower), ['Counter', 'Room'])
+
+  // A readmission whose exports miss a class created since is refused
+  const d = apply(again.document, { Counter: sqlite, Room: sqlite, Chat: sqlite }, 'D', 'admit')
+  throws(() => apply(d.document, { Counter: sqlite, Room: sqlite }, 'B', 'admit', { readmit: true }), /"Chat" exists/)
+})
+
+test('the adoption of the catalog by ICC happens once, and a command losing the race to it is refused when it retries', async () => {
+  const store = memoryStore()
+  const declaration = declare({ Counter: sqlite })
+
+  // Adopting creates the catalog when there is none yet
+  strictEqual(await adoptCatalog({ store, application: 'app' }), true)
+  strictEqual(store.document.ordering, 'icc')
+  strictEqual(store.document.revision, 1)
+  strictEqual(await adoptCatalog({ store, application: 'app' }), false)
+
+  // A command committed before the adoption stands, and the first approval applies above it
+  const commanded = memoryStore()
+  const admitted = await reconcileCatalog({ store: commanded, application: 'app', declaration, deployment: 'A', mode: 'admit' })
+  strictEqual(admissionOf(admitted.document, 'A'), 1)
+  strictEqual(await adoptCatalog({ store: commanded, application: 'app' }), true)
+  const approved = await reconcileCatalog({ store: commanded, application: 'app', declaration: declare({ Counter: sqlite, Room: sqlite }), deployment: 'B', mode: 'admit', approval: 1 })
+  strictEqual(approved.gate, 'applied')
+  strictEqual(admissionOf(approved.document, 'A'), 1)
+  strictEqual(admissionOf(approved.document, 'B'), 2)
+
+  // A command which loaded the catalog before the adoption loses the compare-and-swap, and is refused when it retries
+  const racing = memoryStore()
+  const loads = racing.load.bind(racing)
+  let adoptedMeanwhile = false
+  racing.load = async () => {
+    const loaded = await loads()
+
+    if (!adoptedMeanwhile) {
+      adoptedMeanwhile = true
+      await adoptCatalog({ store: racing, application: 'app' })
+    }
+
+    return loaded
+  }
+
+  await rejects(reconcileCatalog({ store: racing, application: 'app', declaration, deployment: 'A', mode: 'admit' }), /ordered by the approvals of ICC/)
+  strictEqual(racing.document.ordering, 'icc')
+  deepStrictEqual(racing.document.deployments, [])
 })

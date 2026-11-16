@@ -1332,6 +1332,10 @@ export interface PlatformaticLavoratoreConfig {
          */
         promoted?: boolean;
         /**
+         * What orders the deployments of the application in its catalog: the "durable-objects:apply" command, or the approvals of ICC ("icc"), whose generation the "plt:lavoratore:promote" message carries and which applies the classes of the deployment. The first Watt instance started with "icc" adopts the catalog, once: from then on the command needs the generation of an approval.
+         */
+        ordering?: "command" | "icc";
+        /**
          * How the objects are moved between the Watt instances to spread them evenly, and away from the draining ones and the older deployments. Requires "storage.replica".
          */
         rebalance?: {

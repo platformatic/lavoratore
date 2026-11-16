@@ -7,6 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { parseArgs } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { catalogKeyId, completeDeletion } from '../lib/durable/catalog.js'
@@ -85,6 +86,7 @@ async function runCommand (t, fixture, name) {
 
     await commands[command](logger, applications[command].config, [], {
       application: applications[command],
+      parseArgs,
       logFatalError: (_, message) => errors.push(message)
     })
 
@@ -109,7 +111,9 @@ async function applyCluster (t, cluster, version, deployment) {
     PLT_TESTS_MEMBER_ID: 'pipeline',
     PLT_TESTS_DO_PORT: '0',
     PLT_TESTS_DO_STORAGE: storage,
-    PLT_TESTS_WORKERS: '2'
+    PLT_TESTS_WORKERS: '2',
+    PLT_TESTS_PROMOTED: 'true',
+    PLT_TESTS_ORDERING: 'command'
   })
 
   if (deployment) {
@@ -172,7 +176,7 @@ test('the exports rename and delete classes with local storage', { skip: linuxOn
 
   // The status lists the namespaces, and the tombstones which can be removed
   deepStrictEqual(await status(t), [
-    'Durable Objects catalog of the application "objects" (local), revision 3:',
+    'Durable Objects catalog of the application "objects" (local), revision 3, ordered by the apply command:',
     '  Counter: deleted, generation 1, sqlite',
     '  Room: live, generation 1, sqlite, previously ChatRoom',
     'The renamed entry of the class "ChatRoom" is applied, and can be removed from the exports.',

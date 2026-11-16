@@ -429,10 +429,15 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
    message implement the flag of a staged deployment, kept in the record of the member for all its threads and reset
    by a new process from its configuration; the admission is re-read with every catalog refresh, since the command
    can admit a running deployment without changing its classes; every move, by the command too, marks the object for
-   the cooldown; the rebalancing claim is renewed before and during each request of a round, and the source checks it before each move, so that both stop when it is lost; the flag of a staged member is written with its first heartbeat, before its record is live, and again after the record expires. Not done, left to the ICC integration of task 9, which defines
-   the approval generation: staged client resolution of unapplied classes, catalog adoption (`ordering: icc`), the
-   generation-checked promotion which applies the declaration, re-admission, and the `--readmit` and `--approval`
-   flags, with the catalog tests below. The rebalancer runs on its interval only, not sooner on membership changes.
+   the cooldown; the rebalancing claim is renewed before and during each request of a round, and the source checks it before each move, so that both stop when it is lost; the flag of a staged member is written with its first heartbeat, before its record is live, and again after the record expires. The approval generation is done in this branch: `placement.ordering: "icc"` adopts the catalog
+   (`adoptCatalog()`, under the compare-and-swap, creating it when there is none), the promote message carries
+   `{ generation }` and applies the declaration in the admit mode under the gate of `planCatalog()` (applied, duplicate,
+   superseded, unadopted; a declaration invalid against the catalog fails as the command would), the member is promoted
+   only once its deployment is admitted, a staged member resolves its unapplied classes through the admitted
+   deployments by name and previous names, `durable-objects:apply` takes `--readmit` and `--approval`, the status
+   reports the ordering, and the host answers the promote and drain requests through the ITC of the runtime too, for
+   watt-extra. The catalog tests below are in `durable-catalog.test.js`, and the promotion with a generation in
+   `durable-icc.test.js`. The rebalancer runs on its interval only, not sooner on membership changes.
    Tested: scale-up within a few rounds with the data following, busy-object avoidance, cooldown, the promotion flag
    and the admission advertisement, and the scheduler in isolation. Catalog tests must cover:
 
@@ -456,8 +461,22 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
    `placement.rebalance`) and `deployment.md` (rebalancing during scale-up and rollouts, `minReadySeconds`, schema
    compatibility). The demo of scale-up rebalancing and deployment draining in lavoratore-demo waits for the release
    of these changes.
-9. **ICC integration.** Implement ICC/watt-extra adoption before registration, staged startup, promotion and
-   reconciliation on registration and reconnect, rollback re-admission, and retirement without a deadline, with
-   overdue alerts and recorded forced expiry. Test replacement and scale-up after approval, lost promotion messages,
-   and replacement pods during retirement. Demonstrate deployment and retirement without invoking a Watt command.
+9. **ICC integration.** The Lavoratore side is done with task 6: adoption, the gated promotion, re-admission, the
+   ITC handlers, and the drain message answering at once with `{ wait: false }` for a poller. Implemented in their
+   repositories, in branches: watt-extra (`feat/durable-objects`: the `durableObjects.staged` flag of the registration
+   patches `placement.promoted` and `placement.ordering` of the Lavoratore applications, the `durable-objects-promote`
+   and `durable-objects-drain` commands are forwarded to them through the ITC of the runtime and answered with their
+   aggregate result; additive, older ICC and applications unaffected) and ICC (`feat/durable-objects`; see
+   `docs/durable-objects.md` of ICC). ICC keeps its two expire policies and declares nothing at deploy time: a version
+   whose pods run Lavoratore, known from the application types watt-extra reports, is asked to drain when it is
+   demoted to draining and on every check, and is torn down only once its policy agrees and every pod answered
+   `drained`; past max-alive an undrained version is marked overdue and reported instead of being expired, and a
+   manual expiry is recorded as forced. Every version becoming active takes the next approval generation of its
+   application, delivered to the pods running Lavoratore until acknowledged, again when a pod reports running or its
+   state, and from the leader on every check. This replaces the "expire policy" and `plt.dev/durable-objects`
+   selection of the section above. Scale-down stays on the shutdown drain, bounded by `placement.drainTimeout`: ICC
+   choosing and draining the pods before the replica count changes, then steering the ReplicaSet with the deletion
+   cost annotation (or ECS scale-in protection), is future work in the scaler and machinist. Left: end-to-end tests of
+   replacement and scale-up after approval, lost promotion messages and replacement pods during retirement against a
+   cluster, and the demonstration of deployment and retirement without invoking a Watt command.
 10. **Later work.** Database transfer without a replica and policies based on size or traffic.

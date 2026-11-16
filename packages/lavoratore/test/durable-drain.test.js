@@ -130,6 +130,11 @@ test('a member drained on request receives no new Durable Objects until it resta
   // Draining again finds nothing to do
   deepStrictEqual(await getJSON(a, '/drain'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
 
+  // A poller, such as ICC, does not wait: it gets the result of the last drain of the thread it reached, or "draining"
+  // while one runs. Every thread answers, so the first answers of a member can still be "draining".
+  ok(await waitFor(async () => (await getJSON(a, '/drain?wait=false')).status === 'drained'), 'The poll never found the member drained')
+  deepStrictEqual(await getJSON(a, '/drain?wait=false'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
+
   // The member restarted with its identity receives objects again
   await a.close()
   const restarted = await cluster.start({ memberId: a.memberId, port: a.port, storage: a.storage })

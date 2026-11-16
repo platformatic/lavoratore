@@ -1,17 +1,15 @@
 import { backends } from '@platformatic/lavoratore-replication/test/backends.js'
-import { loadApplicationsCommands } from '@platformatic/runtime'
 import { deepStrictEqual, match, ok, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { parseArgs } from 'node:util'
 import { Redis } from 'iovalkey'
 import { catalogKeyId } from '../lib/durable/catalog.js'
 import { createApplicationKey, defaultSecret, idFromName, namespaceKeyId, objectKey as objectKeyOf } from '../lib/durable/ids.js'
 import { Mover } from '../lib/durable/move.js'
 import { ValkeyRegistry } from '../lib/durable/valkey.js'
-import { call, createCluster, getJSON, valkeyUrl, waitFor } from './cluster.js'
-import { fixturesDir, linkPackage } from './helper.js'
+import { call, createCluster, getJSON, runCommand, valkeyUrl, waitFor } from './cluster.js'
+import { fixturesDir } from './helper.js'
 
 // Replicas outlive the tests, and their prefix is derived from the name of the object
 const run = randomUUID().slice(0, 8)
@@ -22,48 +20,6 @@ const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : backend === null ?
 const command = 'objects:durable-objects:move'
 const statusCommand = 'objects:durable-objects:status'
 const counterKeyId = namespaceKeyId('objects', 'Counter')
-
-// Runs a command as wattpm does, from the folder of the runtime, with the configuration of a member
-async function runCommand (t, member, cluster, name, args, fixture = 'durable-replicated') {
-  await linkPackage()
-
-  Object.assign(process.env, {
-    PLT_TESTS_KEY_PREFIX: cluster.keyPrefix,
-    PLT_TESTS_MEMBER_ID: member.memberId,
-    PLT_TESTS_DO_PORT: String(member.port),
-    PLT_TESTS_DO_STORAGE: member.storage,
-    PLT_TESTS_IDLE_TIMEOUT: '60000',
-    PLT_TESTS_DRAIN_TIMEOUT: '10000',
-    PLT_TESTS_REBALANCE: 'false',
-    PLT_TESTS_REBALANCE_INTERVAL: '2000',
-    PLT_TESTS_PROMOTED: 'true',
-    PLT_TESTS_WORKERS: '2'
-  })
-
-  // The commands read the configuration of the runtime from the current folder
-  const cwd = process.cwd()
-  process.chdir(join(fixturesDir, fixture))
-
-  try {
-    const { commands, applications } = await loadApplicationsCommands()
-    ok(commands[name], `The ${name} command was not found`)
-
-    const messages = []
-    const warnings = []
-    const failures = []
-    const logger = { info: message => messages.push(message), debug () {}, warn: message => warnings.push(message), error: message => warnings.push(message) }
-
-    await commands[name](logger, applications[name].config, args, {
-      application: applications[name],
-      parseArgs,
-      logFatalError: (_, message) => failures.push(message)
-    })
-
-    return { messages, warnings, failures }
-  } finally {
-    process.chdir(cwd)
-  }
-}
 
 // Activates counters until one is placed on the owner, and returns it
 async function findOwned (via, owner, prefix) {
@@ -258,7 +214,7 @@ test('wattpm resolves the classes against the catalog: a class created again, an
   // then Counter created again. The configuration of the last one knows nothing of the rename, nor of the generation.
   for (const version of ['v1', 'v2', 'v4']) {
     process.env.PLT_TESTS_WRANGLER = `wrangler-${version}.jsonc`
-    const result = await runCommand(t, pipeline, cluster, 'objects:durable-objects:apply', [], 'durable-exports-replicated')
+    const result = await runCommand(t, pipeline, cluster, 'objects:durable-objects:apply', [], { fixture: 'durable-exports-replicated' })
     deepStrictEqual(result.failures, [], version)
   }
 
@@ -280,7 +236,7 @@ test('wattpm resolves the classes against the catalog: a class created again, an
     ok(members[from], `${objectKey} is not placed on a member`)
     const to = other(from)
 
-    const result = await runCommand(t, a, cluster, command, ['--class', className, '--name', name, '--to', to.memberId], 'durable-exports-replicated')
+    const result = await runCommand(t, a, cluster, command, ['--class', className, '--name', name, '--to', to.memberId], { fixture: 'durable-exports-replicated' })
     deepStrictEqual(result.failures, [], className)
     strictEqual(result.messages.length, 1)
     ok(result.messages[0].startsWith(`Moved the Durable Object "${className}" named "${name}" (${objectKey}) from "${from}" to "${to.memberId}": `), result.messages[0])
@@ -300,7 +256,7 @@ test('wattpm resolves the classes against the catalog: a class created again, an
 
   for (const version of ['v5', 'v7']) {
     process.env.PLT_TESTS_WRANGLER = `wrangler-${version}.jsonc`
-    const result = await runCommand(t, pipeline, cluster, 'objects:durable-objects:apply', [], 'durable-exports-replicated')
+    const result = await runCommand(t, pipeline, cluster, 'objects:durable-objects:apply', [], { fixture: 'durable-exports-replicated' })
     deepStrictEqual(result.failures, [], version)
   }
 
@@ -311,7 +267,7 @@ test('wattpm resolves the classes against the catalog: a class created again, an
 
   const from = (await registry.getDestination(chat)).memberId
   const to = from === c.memberId ? d : c
-  let result = await runCommand(t, c, cluster, command, ['--class', 'ChatRoom', '--name', 'x', '--to', to.memberId], 'durable-exports-replicated')
+  let result = await runCommand(t, c, cluster, command, ['--class', 'ChatRoom', '--name', 'x', '--to', to.memberId], { fixture: 'durable-exports-replicated' })
   deepStrictEqual(result.failures, [])
   strictEqual(result.messages.length, 1)
   ok(result.messages[0].startsWith(`Moved the Durable Object "ChatRoom" named "x" (${chat}) from "${from}" to "${to.memberId}": `), result.messages[0])
@@ -319,7 +275,7 @@ test('wattpm resolves the classes against the catalog: a class created again, an
   strictEqual((await getJSON(c, '/CHAT/x/read')).value, 1)
 
   // The Room objects are not reached by their previous name anymore
-  result = await runCommand(t, c, cluster, command, ['--class', 'ChatRoom', '--name', 'lobby', '--to', to.memberId], 'durable-exports-replicated')
+  result = await runCommand(t, c, cluster, command, ['--class', 'ChatRoom', '--name', 'lobby', '--to', to.memberId], { fixture: 'durable-exports-replicated' })
   match(result.failures[0], new RegExp(`^The Durable Object "ChatRoom" named "lobby" \\(objects/${catalogKeyId('objects', 'ChatRoom', 2)}/.*was not moved .*: it was never activated`))
   strictEqual((await getJSON(c, '/ROOM/lobby/read')).value, 1)
 })
@@ -346,7 +302,7 @@ test('wattpm resolves a class by its current name before the previous names of t
     ok(members[from], `${objectKey} is not placed on a member`)
     const to = from === a.memberId ? b : a
 
-    const result = await runCommand(t, a, cluster, command, ['--class', className, '--name', name, '--to', to.memberId], 'durable-migrations-replicated')
+    const result = await runCommand(t, a, cluster, command, ['--class', className, '--name', name, '--to', to.memberId], { fixture: 'durable-migrations-replicated' })
     deepStrictEqual(result.failures, [], className)
     strictEqual(result.messages.length, 1)
     ok(result.messages[0].startsWith(`Moved the Durable Object "${className}" named "${name}" (${objectKey}) from "${from}" to "${to.memberId}": `), result.messages[0])
@@ -354,7 +310,7 @@ test('wattpm resolves a class by its current name before the previous names of t
   }
 
   // The previous name of Ledger reaches the current Counter, where y does not exist
-  const result = await runCommand(t, a, cluster, command, ['--class', 'Counter', '--name', 'y', '--to', b.memberId], 'durable-migrations-replicated')
+  const result = await runCommand(t, a, cluster, command, ['--class', 'Counter', '--name', 'y', '--to', b.memberId], { fixture: 'durable-migrations-replicated' })
   match(result.failures[0], new RegExp(`^The Durable Object "Counter" named "y" \\(objects/${namespaceKeyId('objects', 'Tally')}/.*: it was never activated`))
   strictEqual((await getJSON(b, '/COUNTER/x/read')).value, 1)
   strictEqual((await getJSON(b, '/LEDGER/y/read')).value, 1)

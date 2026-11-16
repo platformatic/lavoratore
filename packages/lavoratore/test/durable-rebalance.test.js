@@ -168,7 +168,7 @@ test('a member which is not promoted receives no objects until it is', { skip },
 
   // The promotion reaches one worker, and holds for the whole member across the heartbeats of its threads (every 3.3
   // seconds in the fixture)
-  deepStrictEqual(await getJSON(b, '/promote'), { promoted: true })
+  deepStrictEqual(await getJSON(b, '/promote'), { promoted: true, status: 'promoted', generation: null, admission: null })
   ok(await waitFor(async () => (await registry.getMember(b.memberId)).promoted), 'b was not promoted')
   await sleep(7500)
   strictEqual((await registry.getMember(b.memberId)).promoted, true)
