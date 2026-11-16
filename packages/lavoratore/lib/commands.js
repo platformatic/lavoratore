@@ -1,4 +1,5 @@
 import { kMetadata } from '@platformatic/foundation'
+import { parseArgs as parseCommandArgs } from 'node:util'
 import { needsDurableObjects, resolveDurableObjectsConfig } from './durable/config.js'
 import { idFromName, isValidId, objectKey as objectKeyOf } from './durable/ids.js'
 import { Mover } from './durable/move.js'
@@ -65,7 +66,7 @@ export async function loadDurableObjectsConfig (application, configFile) {
 }
 
 // wattpm <application>:durable-objects:apply [--readmit] [--approval <generation>]
-async function apply (logger, configFile, args, { application, parseArgs, logFatalError }) {
+async function apply (logger, configFile, args = [], { application, parseArgs = parseCommandArgs, logFatalError }) {
   const loaded = await loadApplication(application.id, configFile)
 
   if (!loaded) {
