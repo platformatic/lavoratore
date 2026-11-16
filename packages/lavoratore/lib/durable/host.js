@@ -7,8 +7,9 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
+import { Rebalancer } from './balance/rebalancer.js'
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
-import { commitDeletion, deploymentIdentity, readCatalog, reconcileCatalog } from './catalog.js'
+import { commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
 import { classDeleted, kOwnershipLost, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
 import { HibernationRecord } from './hibernation.js'
@@ -20,7 +21,7 @@ import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
-import { namespacesInterval, processIncarnation, sameIncarnation, ValkeyRegistry } from './valkey.js'
+import { namespacesInterval, ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
@@ -31,6 +32,13 @@ export const kMoveMessage = 'plt:lavoratore:durable-objects:move'
 export const kDrainMessage = 'plt:lavoratore:drain'
 // Asks a thread for the work it has in flight, see DurableObjectHost.pendingMember()
 export const kPendingMessage = 'plt:lavoratore:durable-objects:pending'
+// Asks a member to move objects of a namespace to another member, for the rebalancer: { from, keyId, count, to }, where
+// from is this member or another one, which it asks in turn
+export const kMoveObjectsMessage = 'plt:lavoratore:durable-objects:move-objects'
+// The objects active in a thread, with their activity, for the choice of the objects to move
+export const kInstancesMessage = 'plt:lavoratore:durable-objects:instances'
+// Promotes a staged deployment: from then on the member receives objects
+export const kPromoteMessage = 'plt:lavoratore:promote'
 
 // Why objects are moved, i.e. by whom
 const moveReasons = new Set(['command', 'drain', 'rebalance'])
@@ -149,6 +157,10 @@ class HostGateway extends RpcTarget {
   pending () {
     return this.#host.pendingMember()
   }
+
+  moveObjects (keyId, count, to, owner) {
+    return this.#host.moveObjects({ keyId, count, to, owner })
+  }
 }
 
 // What a host serves: its classes with their namespaces and previous names, and the classes waiting for the command
@@ -220,6 +232,8 @@ export class DurableObjectHost {
   #lastRefresh
   #cleaning
   #pending
+  #rebalancer
+  #deploymentInfo
 
   constructor ({ config, module, env, exports, logger, metrics, router, internalClasses = new Map() }) {
     this.#config = config
@@ -250,6 +264,8 @@ export class DurableObjectHost {
     this.#refreshing = null
     this.#lastRefresh = 0
     this.#cleaning = null
+    this.#rebalancer = null
+    this.#deploymentInfo = null
     this.#memberId = config.placement.type === 'coordinator' ? config.placement.memberId : hostname()
 
     // Unique for each thread, even when the same worker is restarted
@@ -318,8 +334,8 @@ export class DurableObjectHost {
         // Objects are spread evenly across the threads, so this estimates the load of the member. lavoratore-caposquadra
         // sums the active instances of all the threads instead.
         getLoad: () => (this.#instances.size + this.hibernated.length) * Math.max(getMessaging().getWorkers(this.#application).length, 1),
-        getNamespaces: () => this.#hostedNamespaces(),
-        join: placement.caposquadra ? () => joinCaposquadra(this.#config, this.#hostedNamespaces()) : null
+        getAdvertisement: () => this.#advertisement(),
+        join: placement.caposquadra ? () => joinCaposquadra(this.#config, this.#advertisement()) : null
       })
     }
 
@@ -333,6 +349,9 @@ export class DurableObjectHost {
       messaging.handle(kMoveMessage, message => this.moveObject(message))
       messaging.handle(kDrainMessage, () => this.drainMember())
       messaging.handle(kPendingMessage, () => this.#pendingHere())
+      messaging.handle(kMoveObjectsMessage, message => this.requestMoves(message))
+      messaging.handle(kInstancesMessage, () => this.#instancesHere())
+      messaging.handle(kPromoteMessage, () => this.promote())
 
       // The runtime tells its workers when the whole Watt instance stops: only then does this thread move its objects
       // to the other members when it closes, not when a worker is replaced or removed while the others keep running,
@@ -348,17 +367,17 @@ export class DurableObjectHost {
 
     // lavoratore-caposquadra asks for the options of the member when it restarts, and delivers the alarms it claims
     if (placement.caposquadra) {
-      messaging.handle(kPlacementMessage, () => ({ ...memberOptions(this.#config), namespaces: this.#hostedNamespaces() }))
+      messaging.handle(kPlacementMessage, () => ({ ...memberOptions(this.#config), ...this.#advertisement() }))
       messaging.handle(kAlarmMessage, alarm => this.#deliverAlarm(alarm))
     }
 
+    // The first heartbeat records the process of the member and whether it is promoted before the record is live, see
+    // ValkeyRegistry.heartbeat(): a member which drained, then restarted within the TTL of its record, receives objects
+    // again, and a staged one receives none from its first moment
     await this.#cluster?.start()
 
-    // A member which drained, then restarted within the TTL of its record, receives objects again: the threads of the
-    // new process clear the flag, not a thread added or replaced while the process runs, which would undo a drain. The
-    // process is told by its PID and start time, the same for all its threads, recorded with the member.
     if (this.#cluster) {
-      await this.#claimIncarnation()
+      await this.#ensureOwnedIndex()
     }
 
     // Expired leases are checked more often than they are renewed, so that instances stop before the lease expires
@@ -373,19 +392,53 @@ export class DurableObjectHost {
     // learned periodically
     await this.#cleanup()
     this.#refreshTimer = setInterval(() => this.#refreshCatalog(), this.#config.catalogRefreshInterval).unref()
+
+    // The objects are rebalanced between the members from the thread which schedules the alarms, unless
+    // lavoratore-caposquadra does both for the Watt instance
+    if (this.#cluster && placement.rebalance.enabled && !placement.caposquadra) {
+      this.#rebalancer = new Rebalancer({
+        registry: this.#registry,
+        logger: this.#logger,
+        options: placement.rebalance,
+        requestMoves: move => this.requestMoves(move),
+        isLeader: () => this.#isAlarmScheduler()
+      })
+      this.#rebalancer.start()
+    }
   }
 
   #validateModule () {
     validateWorkerModule(this.#config, this.#module, this.#internalClasses)
   }
 
-  // Records the process of this thread with the member, which clears the draining flag of a previous process
-  async #claimIncarnation () {
-    const current = processIncarnation()
-    const previous = await this.#registry.getMemberIncarnation(this.#memberId)
+  // Builds the index of the objects of each member when it does not exist yet, i.e. for the placements made by the
+  // versions of Lavoratore without it, once every live member maintains it: a member of an older version could still
+  // place objects without indexing them. One member builds it, under a claim; the others find the marker. Checked when
+  // the thread starts and with every refresh of the catalog, by the first worker: the drains scan the placements until
+  // then. Failures are logged, since the index is an optimization of the drains, which scan the placements until it is
+  // built.
+  async #ensureOwnedIndex () {
+    if (!this.#isFirstWorker()) {
+      return
+    }
 
-    if (!sameIncarnation(previous, current)) {
-      await this.#registry.setMemberIncarnation(this.#memberId, current)
+    try {
+      if (await this.#registry.indexReady()) {
+        return
+      }
+
+      if (!(await this.#registry.indexSupported())) {
+        this.#logger.debug('The index of the Durable Objects of each member is not built yet: a live member runs a version of Lavoratore without it.')
+        return
+      }
+
+      const result = await this.#registry.rebuildIndex()
+
+      if (result.status === 'built') {
+        this.#logger.info(result, 'Built the index of the Durable Objects of each member.')
+      }
+    } catch (err) {
+      this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot build the index of the Durable Objects of each member.')
     }
   }
 
@@ -481,6 +534,41 @@ export class DurableObjectHost {
     this.#retired = new Map(plan.retired.map(namespace => [namespace.keyId, namespace]))
     this.#pending = plan.pending
     this.#indexRecords()
+    this.#readDeployment(plan)
+  }
+
+  // The deployment is advertised with the member, with the order the command admitted it in, so that new and moved
+  // objects go to the members of the newest deployment, see ValkeyRegistry. Read from every plan, since the command can
+  // admit this deployment while it runs without changing its classes. Returns whether the advertisement changed.
+  #readDeployment (plan) {
+    if (!this.#deployment) {
+      return false
+    }
+
+    const id = identityKey(this.#deployment)
+    const seen = (plan.document?.deployments ?? []).find(entry => entry.id === id)
+    const admission = seen?.admission ?? null
+    const changed = this.#deploymentInfo?.admission !== admission
+    this.#deploymentInfo = { id, admission }
+    return changed
+  }
+
+  // What the member advertises with its record, see ValkeyRegistry.setMemberNamespaces()
+  #advertisement () {
+    return { namespaces: this.#hostedNamespaces(), deployment: this.#deploymentInfo }
+  }
+
+  // Promotes this member, i.e. the staged deployment it belongs to: from now on it receives new, orphaned and moved
+  // objects. The flag is kept in the record of the member, for all its threads, which learn it at their next heartbeat,
+  // until the Watt instance restarts with placement.promoted still false. Returns { promoted }.
+  async promote () {
+    if (!this.#cluster) {
+      throw new Error('Only the members of a "coordinator" placement can be promoted.')
+    }
+
+    await this.#registry.setMemberPromoted(this.#memberId)
+    this.#logger.info('This member is promoted: it receives Durable Objects from now on.')
+    return { promoted: true }
   }
 
   #indexRecords () {
@@ -500,7 +588,7 @@ export class DurableObjectHost {
       return
     }
 
-    const advertised = this.#config.placement.caposquadra ? joinCaposquadra(this.#config, this.#hostedNamespaces()) : this.#cluster.refresh()
+    const advertised = this.#config.placement.caposquadra ? joinCaposquadra(this.#config, this.#advertisement()) : this.#cluster.refresh()
 
     Promise.resolve(advertised).catch(err => {
       this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot advertise the Durable Object classes hosted by this member.')
@@ -536,6 +624,14 @@ export class DurableObjectHost {
 
     if (plan.unavailable.length > 0) {
       this.#logger.warn({ application, classes: plan.unavailable }, 'Durable Object classes deleted by a newer deployment are unavailable.')
+    }
+  }
+
+  // The admission of this deployment can change while its classes do not, when the command admits it: the member
+  // advertises it as soon as the catalog is read
+  #refreshDeployment (plan) {
+    if (this.#readDeployment(plan)) {
+      this.#advertiseNamespaces()
     }
   }
 
@@ -594,16 +690,22 @@ export class DurableObjectHost {
         } else {
           this.#retired = new Map(plan.retired.map(namespace => [namespace.keyId, namespace]))
           this.#pending = plan.pending
+          this.#refreshDeployment(plan)
         }
       } else {
         this.#retired = new Map(plan.retired.map(namespace => [namespace.keyId, namespace]))
         this.#pending = plan.pending
+        this.#refreshDeployment(plan)
       }
 
       this.#evictRetired()
       await this.#cleanup()
     } catch (err) {
       this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot refresh the Durable Objects catalog.')
+    }
+
+    if (this.#cluster) {
+      await this.#ensureOwnedIndex()
     }
   }
 
@@ -795,6 +897,7 @@ export class DurableObjectHost {
     clearInterval(this.#refreshTimer)
     clearTimeout(this.#alarmTimer)
     this.#unsubscribeWorkers?.()
+    this.#rebalancer?.stop()
 
     if (this.#onRuntimeEvent) {
       getITC({ throwOnMissing: false })?.removeListener('runtime:event', this.#onRuntimeEvent)
@@ -934,6 +1037,7 @@ export class DurableObjectHost {
         from,
         prepare,
         reason,
+        cooldown: this.#config.placement.rebalance.cooldown,
         logger: this.#logger,
         // From now on the object belongs to the target: callers with a stale placement learn it on their next call
         rebound: () => this.#cluster.invalidate(objectKey),
@@ -959,6 +1063,140 @@ export class DurableObjectHost {
     }
 
     return result
+  }
+
+  // Moves objects of a namespace away from this member, for the rebalancer, which chooses counts, see Rebalancer: up to
+  // count objects of the namespace placed on this member go to the given member. The objects which are not active go
+  // first, since they only need their placement rebound; then the active ones which have no event in flight and no open
+  // WebSocket, the least recently used first; then the others. The objects moved recently, see markMoved(), and those
+  // being moved or evicted, are left alone. The rebalancer names itself as the owner of the rebalancing claim: no move
+  // starts once it lost the claim, since another member plans from the current distribution then, and the moves not
+  // started are counted as lost. Returns { requested, moved, refused, failed, skipped, lost }.
+  async moveObjects ({ keyId, count, to, owner = null }) {
+    if (!this.#cluster) {
+      throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
+    }
+
+    if (!Number.isInteger(count) || count <= 0 || typeof keyId !== 'string' || typeof to !== 'string') {
+      throw new TypeError('Moving objects requires a namespace key, a positive count and a member to move them to.')
+    }
+
+    const memberId = this.#memberId
+    const owned = (await this.#registry.listOwned(memberId)).filter(objectKey => objectKey.split('/')[1] === keyId)
+    const activity = await this.#instancesMember()
+    const recent = await this.#registry.recentlyMoved(owned)
+    const candidates = owned.filter(objectKey => !recent.has(objectKey) && !activity.get(objectKey)?.moving)
+
+    const rank = objectKey => {
+      const active = activity.get(objectKey)
+
+      if (!active) {
+        return [0, 0]
+      }
+
+      return [active.inflight === 0 && active.webSockets === 0 ? 1 : 2, active.lastUsed]
+    }
+
+    candidates.sort((a, b) => {
+      const [rankA, usedA] = rank(a)
+      const [rankB, usedB] = rank(b)
+      return rankA - rankB || usedA - usedB || a.localeCompare(b)
+    })
+
+    const selected = candidates.slice(0, count)
+    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped: owned.length - candidates.length, lost: 0 }
+    const namespace = this.#recordsByKeyId.get(keyId)?.className ?? keyId
+    let next = 0
+
+    // Each worker takes the index of its object before it checks the claim, since the other workers take theirs during
+    // the check: a worker which finds the claim lost counts its own object and the ones nobody took yet, and leaves none
+    // to take
+    const worker = async () => {
+      while (next < selected.length) {
+        const index = next++
+
+        if (owner !== null && !(await this.#registry.rebalanceHeldBy(owner))) {
+          result.lost += 1 + Math.max(selected.length - next, 0)
+          next = selected.length
+          break
+        }
+
+        const objectKey = selected[index]
+
+        try {
+          const outcome = await this.#performMove(objectKey, namespace, { to, from: memberId, reason: 'rebalance', prepare: activity.has(objectKey) })
+
+          if (outcome.outcome === 'moved') {
+            result.moved++
+          } else if (outcome.outcome === 'refused') {
+            result.refused++
+          }
+        } catch (err) {
+          this.#logger.warn({ err: ensureLoggableError(err), objectKey, to }, 'Cannot move a Durable Object to another member.')
+          result.failed++
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(4, selected.length) }, worker))
+    return result
+  }
+
+  // Asks a member to move objects away, see moveObjects(): this member directly, another one through its gateway. For
+  // the rebalancer, in this thread or in lavoratore-caposquadra. Returns { moved, refused, failed, lost }.
+  async requestMoves ({ from, keyId, count, to, owner = null }) {
+    if (from === this.#memberId) {
+      return this.moveObjects({ keyId, count, to, owner })
+    }
+
+    const member = await this.#registry.getMember(from)
+
+    if (!member) {
+      return { requested: count, moved: 0, refused: count, failed: 0, skipped: 0, lost: 0 }
+    }
+
+    return this.#cluster.moveObjects(member, keyId, count, to, owner)
+  }
+
+  // The objects active in this thread, with their activity, see moveObjects()
+  #instancesHere () {
+    const instances = []
+
+    for (const instance of this.#instances.values()) {
+      instances.push({ objectKey: instance.objectKey, inflight: instance.inflight, webSockets: instance.webSockets, lastUsed: instance.lastUsed, moving: instance.draining || instance.closing })
+    }
+
+    for (const [objectKey, record] of this.#hibernations) {
+      if (record.hibernated && !this.#instances.has(objectKey)) {
+        instances.push({ objectKey, inflight: 0, webSockets: record.size, lastUsed: 0, moving: false })
+      }
+    }
+
+    return instances
+  }
+
+  // The same, over the running threads of this member, as a Map by object key
+  async #instancesMember () {
+    const messaging = getMessaging()
+    const activity = new Map()
+
+    for (const instance of this.#instancesHere()) {
+      activity.set(instance.objectKey, instance)
+    }
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      const affinity = affinityFor(messaging, this.#application, worker)
+
+      for (const instance of await messaging.send(this.#application, kInstancesMessage, {}, { affinity })) {
+        activity.set(instance.objectKey, instance)
+      }
+    }
+
+    return activity
   }
 
   // The work in flight in this thread which a drain of the member must wait for: the leases held by its active and
@@ -1052,14 +1290,11 @@ export class DurableObjectHost {
       // thread
       held: own ? null : async () => (await this.#registry.countLeases(memberId)) + (await this.pendingMember()),
       holdTimeout: this.#config.leaseTtl,
+      // From the owned set of the member once the index is built, by scanning the placements otherwise
       scan: async () => {
         const objectKeys = []
 
-        for await (const { objectKey, memberIds } of this.#registry.destinations()) {
-          if (!memberIds.includes(memberId)) {
-            continue
-          }
-
+        for (const objectKey of await this.#registry.placedOn(memberId)) {
           // When the Watt instance stops, each thread moves the objects it holds and rebinds the idle ones, which any
           // thread can do, leaving those held by the other threads to them: the list of the workers, which says which
           // thread owns an object, might be gone already

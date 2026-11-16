@@ -273,6 +273,9 @@ importers:
         specifier: workspace:*
         version: link:../lavoratore
     devDependencies:
+      '@platformatic/lavoratore-replication':
+        specifier: workspace:*
+        version: link:../lavoratore-replication
       '@platformatic/runtime':
         specifier: ^3.75.0
         version: 3.79.0(supports-color@7.2.0)

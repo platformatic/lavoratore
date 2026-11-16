@@ -1,7 +1,9 @@
 # Design: moving Durable Objects between members
 
-Status: in progress. Tasks 1 (move primitive), 3 (operator command) and 4 (drain) of the list at the end are
-implemented; the others are not.
+Status: in progress. Tasks 1 (move primitive), 2 (owned index), 3 (operator command), 4 (drain), 5 (policy), 7
+(caposquadra) and the scheduler, the deployment advertisements and the promotion flag of task 6 are implemented, as is
+the documentation of task 8; the generation-gated promotion, the catalog adoption and the re-admission of task 6, the
+demo of task 8, and tasks 9 and 10 are not.
 
 ## Problem
 
@@ -376,11 +378,17 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
    the object moved back, and a hibernated object waking up during a refused renewal. The rebind refuses a draining
    target atomically, as the resolve script of `@platformatic/coordinator` 0.6 refuses new placements and orphan
    reassignments to a draining member.
-2. **Owned index.** Release coordinator's `memberIndex`, maintain owned sets in all destination scripts, expose
-   them through the registry, and add backfill, its claim, marker, feature gate and rebuild command. Document and
-   enforce the minimum writer version and legacy write-access revocation before activation. Test every destination
-   mutation, existing destinations, single-member backfill, concurrent moves and the mixed-version gate. After
-   backfill, attempt a delayed legacy start and a rollback below the minimum: neither may write destinations.
+2. **Owned index.** Done in this branch: `memberIndex` of `@platformatic/coordinator` 0.6 on the registry and the
+   members, the owned sets maintained by the rebind, release and deletion scripts of `valkey.js`, `listOwned()`,
+   `countOwned()`, `ownedCounts()` and `placedOn()`, which the drain, the command and the status read instead of
+   scanning the placements once the marker `<prefix>:owned-index` exists. The members advertise the `owned-index`
+   feature with their records; the first worker of a member builds the index under a claim when the marker is absent
+   and every live member advertises the feature, at startup and with every catalog refresh, and
+   `durable-objects:rebuild-index` runs the same idempotent build by hand, which also removes stale entries. The
+   minimum writer version and the revocation of the write access of legacy writers are documented as the
+   responsibility of the deployment, not enforced: a legacy binary which starts after the build still writes
+   placements without indexing them. Tested: every destination mutation, existing placements and stale entries, the
+   claim, the feature gate with a legacy record, the build by the members and by the command, and the status line.
 3. **Optional commands.** Done in this branch: `durable-objects:move` in `commands.js`, with the single-object and
    the `--from` forms, and the live members with their object counts in `durable-objects:status`. The command runs
    the shared steps of `lib/durable/move.js` from outside the Watt instances, with a `ClusterNode` which advertises
@@ -406,13 +414,27 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
    activation, when another member can receive it. Tested: active and idle handover without membership expiry, a
    member killed while draining, the timeout, `blocked` without targets, concurrent requests waiting for the leases
    and the pending work, failed checks reported as partial, late placements, and the flag cleared by a restart.
-5. **Policy.** Add `lib/durable/balance/even.js`. Test balanced and newly joined members, draining exclusions,
-   namespaces with only one host, evacuation into empty new members, tolerance and the shared move limit.
-6. **Scheduler and deployment ordering.** Add deployment and promotion advertisements, shared target selection,
-   scheduler claim, `moveObjects`, cooldown, configuration and metrics. Implement staged client resolution, catalog
-   adoption at startup, generation-checked promotion, re-admission, and command flags `--readmit` and `--approval`.
-   Test scale-up within an interval, busy-object avoidance, cooldown and evacuation toward newer deployments.
-   Catalog tests must cover:
+5. **Policy.** Done in this branch: `lib/durable/balance/even.js`, with the two passes, the shared move limit and a
+   guard against moving an object back and forth (the two members must differ by more than one object). Tested:
+   balanced and newly joined members, draining and unpromoted exclusions, namespaces with only one host, evacuation
+   into empty members of a newer deployment, tolerance and the shared move limit.
+6. **Scheduler and deployment ordering.** Partly done in this branch: `lib/durable/balance/rebalancer.js` runs from
+   the alarm scheduler thread, or from lavoratore-caposquadra, under the claim `<prefix>:do:rebalance` which lasts an
+   interval, and only once the owned index is built; `DurableObjectHost.moveObjects()` chooses the objects of a
+   member (inactive first, then idle by least recent use, then busy, skipping those being moved and those moved within
+   the cooldown, marked in Valkey by every move) and `requestMoves()` reaches the source member through its gateway;
+   `placement.rebalance` holds the configuration; the members advertise `deployment: { id, admission }` from the
+   catalog and `promoted`, and the strategy, the rebind script and the policy apply the shared target rule (promoted,
+   not draining, hosting the namespace, newest admission). `placement.promoted` and the `plt:lavoratore:promote`
+   message implement the flag of a staged deployment, kept in the record of the member for all its threads and reset
+   by a new process from its configuration; the admission is re-read with every catalog refresh, since the command
+   can admit a running deployment without changing its classes; every move, by the command too, marks the object for
+   the cooldown; the rebalancing claim is renewed before and during each request of a round, and the source checks it before each move, so that both stop when it is lost; the flag of a staged member is written with its first heartbeat, before its record is live, and again after the record expires. Not done, left to the ICC integration of task 9, which defines
+   the approval generation: staged client resolution of unapplied classes, catalog adoption (`ordering: icc`), the
+   generation-checked promotion which applies the declaration, re-admission, and the `--readmit` and `--approval`
+   flags, with the catalog tests below. The rebalancer runs on its interval only, not sooner on membership changes.
+   Tested: scale-up within a few rounds with the data following, busy-object avoidance, cooldown, the promotion flag
+   and the admission advertisement, and the scheduler in isolation. Catalog tests must cover:
 
    - Two pods applying one approval generation only once.
    - A replacement or scale-up pod receiving the existing approval becomes eligible without changing the admission.
@@ -425,10 +447,15 @@ do not gate the automatic workflow; task 9 is required to deliver it with ICC.
      losing the compare-and-swap to adoption is refused on retry.
    - Reject promotion on an unadopted catalog.
 
-7. **Caposquadra.** Run the scheduler there when present, using existing loads; skip application-worker schedulers.
-8. **Documentation and demo.** Update `durable-objects.md`, the deployment guide and `configuration.md` with commands,
-   drain cost, grace periods, `minReadySeconds`, versions and schema compatibility. Demonstrate scale-up rebalancing
-   and deployment draining.
+7. **Caposquadra.** Done in this branch: the join carries the advertisement (namespaces, deployment, promotion) and
+   the rebalance options, lavoratore-caposquadra runs one rebalancer per application, asking the application for the
+   moves through `plt:lavoratore:durable-objects:move-objects`, and the application workers run none when it is
+   present. Tested with a replicated caposquadra fixture.
+8. **Documentation and demo.** Documentation done in this branch: `durable-objects.md` (index, rebalancing,
+   deployments and promotion, caposquadra, status, metrics), `configuration.md` (`placement.promoted`,
+   `placement.rebalance`) and `deployment.md` (rebalancing during scale-up and rollouts, `minReadySeconds`, schema
+   compatibility). The demo of scale-up rebalancing and deployment draining in lavoratore-demo waits for the release
+   of these changes.
 9. **ICC integration.** Implement ICC/watt-extra adoption before registration, staged startup, promotion and
    reconciliation on registration and reconnect, rollback re-admission, and retirement without a deadline, with
    overdue alerts and recorded forced expiry. Test replacement and scale-up after approval, lost promotion messages,

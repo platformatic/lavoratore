@@ -186,6 +186,8 @@ export class Instance {
   ready = null
   token = null
   leaseValidUntil = 0
+  // When the last event started, for the rebalancer, which moves the least recently used objects first
+  lastUsed = Date.now()
   draining = false
   // Why the instance is draining, i.e. the reason of its eviction
   drainReason = 'rebalance'
@@ -372,6 +374,7 @@ export class Instance {
   // events, whose CPU time is not reported.
   async dispatch (fn, measure = true) {
     this.#inflight++
+    this.lastUsed = Date.now()
     clearTimeout(this.#idleTimer)
 
     try {

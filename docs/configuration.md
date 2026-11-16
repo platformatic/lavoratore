@@ -61,6 +61,15 @@ Supported object properties:
   - **`placement.orphanPolicy`**: What happens to the objects of a dead Watt instance. `wait` makes them unavailable until it comes back. `reassign` moves them to another instance, **with empty storage**. `restore` moves them to another instance, which restores them from the replica. Default: `restore` with `storage.replica`, `wait` otherwise.
   - **`placement.drainOnStop`**: Whether a stopping Watt instance moves its objects to the other instances, which restore them from the replica, instead of leaving them until its record expires (see [draining a member](durable-objects.md#draining-a-member)). Requires `storage.replica`. Default: `true`.
   - **`placement.drainTimeout`**: Milliseconds a stopping Watt instance spends moving its objects, after which it stops with the objects left. Keep it below the graceful shutdown timeout of the runtime. Default: `10000`.
+  - **`placement.promoted`**: Whether the Watt instance receives objects. A staged deployment starts with `false`, and is promoted with the `plt:lavoratore:promote` message (see [deployments and promotion](durable-objects.md#deployments-and-promotion)). Default: `true`.
+  - **`placement.rebalance`**: How the objects are moved between the Watt instances to spread them evenly, and away from the draining ones and the older deployments (see [rebalancing](durable-objects.md#rebalancing)). Requires `storage.replica`. Supported object properties:
+    - **`enabled`**: Whether the objects are rebalanced. Default: `true` with `storage.replica`.
+    - **`policy`**: The policy which plans the moves: `even`. Default: `even`.
+    - **`interval`**: Milliseconds between two rounds of moves. Default: `30000`.
+    - **`tolerance`**: The share of the mean number of objects per instance within which the instances are left alone. Default: `0.2`.
+    - **`maxMovesPerRound`**: The objects moved per round, for all the classes together. Default: `20`.
+    - **`minMembers`**: The number of live instances below which nothing is rebalanced. Default: `2`.
+    - **`cooldown`**: Milliseconds after a move during which the object is not moved again by the rebalancer. Default: `300000`.
   - **`limits`**: The limits of each object, which are those of SQLite-backed Durable Objects on Cloudflare by default (see [limits](durable-objects.md#limits)). `false` disables them all, and `null` disables one.
     - **`maxStorageBytes`**: Bytes of storage of an object. Default: 10 GiB.
     - **`maxValueBytes`**: Bytes of a key plus its value in the key-value API. Default: 2 MiB.

@@ -1,0 +1,74 @@
+import { deepStrictEqual, throws } from 'node:assert'
+import { test } from 'node:test'
+import { plan } from '../lib/durable/balance/even.js'
+
+function member (memberId, objects, { draining = false, promoted = true, namespaces = null, admission = 1 } = {}) {
+  return { memberId, draining, promoted, namespaces, deployment: { id: `d${admission}`, admission }, objects }
+}
+
+test('balanced members, and members within the tolerance, need no move', () => {
+  deepStrictEqual(plan([member('a', { ns: 10 }), member('b', { ns: 10 })]), [])
+  deepStrictEqual(plan([member('a', { ns: 11 }), member('b', { ns: 9 })]), [])
+  deepStrictEqual(plan([member('a', { ns: 1 }), member('b', {})]), [])
+  deepStrictEqual(plan([]), [])
+})
+
+test('a member which joined receives objects until the members are within the tolerance', () => {
+  // Loads 20 and 0: the mean is 10, and the moves stop once the members are within 20% of it, at 12 and 8
+  deepStrictEqual(plan([member('a', { ns: 20 }), member('b', {})]), [{ from: 'a', to: 'b', keyId: 'ns', count: 8 }])
+  // Loads 100 and 0: the mean is 50, and 20 moves are allowed per round
+  deepStrictEqual(plan([member('a', { ns: 100 }), member('b', {})]), [{ from: 'a', to: 'b', keyId: 'ns', count: 20 }])
+  deepStrictEqual(plan([member('a', { ns: 100 }), member('b', {})], { maxMovesPerRound: 5 }), [{ from: 'a', to: 'b', keyId: 'ns', count: 5 }])
+  // With a tolerance of 0.5 around a mean of 10, members between 5 and 15 are left alone
+  deepStrictEqual(plan([member('a', { ns: 14 }), member('b', { ns: 6 })], { tolerance: 0.5 }), [])
+  deepStrictEqual(plan([member('a', { ns: 16 }), member('b', { ns: 4 })], { tolerance: 0.5 }), [{ from: 'a', to: 'b', keyId: 'ns', count: 1 }])
+})
+
+test('the most loaded members give to the least loaded ones, one object at a time', () => {
+  // The mean is 4: c receives until it is the most loaded of the two others, then b receives once, which leaves 4, 4, 4
+  deepStrictEqual(plan([member('a', { ns: 9 }), member('b', { ns: 3 }), member('c', { ns: 0 })]), [
+    { from: 'a', to: 'c', keyId: 'ns', count: 4 },
+    { from: 'a', to: 'b', keyId: 'ns', count: 1 }
+  ])
+})
+
+test('draining and unpromoted members are evacuated into the others, evenly', () => {
+  deepStrictEqual(plan([member('a', { ns: 6 }, { draining: true }), member('b', { ns: 2 }), member('c', {})]), [
+    { from: 'a', to: 'c', keyId: 'ns', count: 4 },
+    { from: 'a', to: 'b', keyId: 'ns', count: 2 }
+  ])
+  deepStrictEqual(plan([member('a', { ns: 2 }, { promoted: false }), member('b', {})]), [{ from: 'a', to: 'b', keyId: 'ns', count: 2 }])
+  // Nothing goes to a draining member
+  deepStrictEqual(plan([member('a', { ns: 10 }), member('b', {}, { draining: true })]), [])
+})
+
+test('the objects of an older deployment move to the members of the newest one', () => {
+  deepStrictEqual(plan([member('a', { ns: 4 }, { admission: 1 }), member('b', { ns: 4 }, { admission: 1 }), member('c', {}, { admission: 2 }), member('d', {}, { admission: 2 })]), [
+    { from: 'a', to: 'c', keyId: 'ns', count: 2 },
+    { from: 'a', to: 'd', keyId: 'ns', count: 2 },
+    { from: 'b', to: 'c', keyId: 'ns', count: 2 },
+    { from: 'b', to: 'd', keyId: 'ns', count: 2 }
+  ])
+  // Members which advertise no deployment count as the oldest one
+  deepStrictEqual(plan([{ memberId: 'a', draining: false, namespaces: null, deployment: null, objects: { ns: 2 } }, member('b', {}, { admission: 1 })]), [{ from: 'a', to: 'b', keyId: 'ns', count: 2 }])
+})
+
+test('a namespace with no other host stays where it is', () => {
+  deepStrictEqual(plan([member('a', { ns: 10 }, { namespaces: ['ns'] }), member('b', {}, { namespaces: ['other'] })]), [])
+  deepStrictEqual(plan([member('a', { ns: 10 }, { draining: true, namespaces: ['ns'] }), member('b', {}, { namespaces: ['other'] })]), [])
+  // The newest deployment hosts another namespace only: the objects stay with the members hosting theirs
+  deepStrictEqual(plan([member('a', { ns: 10 }, { namespaces: ['ns'], admission: 1 }), member('b', { ns: 10 }, { namespaces: ['ns'], admission: 1 }), member('c', {}, { namespaces: ['other'], admission: 2 })]), [])
+})
+
+test('the moves of a round are shared by the namespaces', () => {
+  // n1 reaches the tolerance (18 and 12) after 12 moves, which leaves 8 for n2
+  deepStrictEqual(plan([member('a', { n1: 30, n2: 30 }), member('b', {})], { maxMovesPerRound: 20 }), [
+    { from: 'a', to: 'b', keyId: 'n1', count: 12 },
+    { from: 'a', to: 'b', keyId: 'n2', count: 8 }
+  ])
+})
+
+test('the options are validated', () => {
+  throws(() => plan([], { tolerance: -1 }), TypeError)
+  throws(() => plan([], { maxMovesPerRound: 0 }), TypeError)
+})

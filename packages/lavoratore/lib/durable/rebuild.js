@@ -119,3 +119,25 @@ export async function rebuildAlarmIndex (config, { logger = silentLogger } = {})
 
   return result
 }
+
+// Builds the index of the objects placed on each member (the owned sets in Valkey) from the placements, see
+// ValkeyRegistry.rebuildIndex(): for the placements made by the versions of Lavoratore without the index, when no member
+// built it, or after the owned sets were lost. It runs while the application runs, whatever member builds the index
+// meanwhile, since the build is idempotent.
+export async function rebuildOwnedIndex (config, { logger = silentLogger } = {}) {
+  const { placement } = config
+
+  if (placement.type !== 'coordinator') {
+    throw new Error('The index of the Durable Objects of each member exists with the "coordinator" placement only.')
+  }
+
+  const registry = createRegistry(config, logger)
+
+  try {
+    const supported = await registry.indexSupported()
+    const result = await registry.rebuildIndex({ claim: false })
+    return { ...result, supported }
+  } finally {
+    await registry.close()
+  }
+}

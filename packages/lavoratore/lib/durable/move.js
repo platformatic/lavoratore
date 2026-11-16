@@ -15,12 +15,14 @@ import { namespacesInterval, ValkeyRegistry } from './valkey.js'
 // and returns { evicted }. activate(target) activates the object on its new member, and returns { prepared, reason }.
 // rebound() is called once the placement is rebound. The reason is the one of the move, for the logs. With the ID of
 // the member the object is expected on (from), the move is refused if the object is on another member: the mover
-// found it there before, and it moved meanwhile.
+// found it there before, and it moved meanwhile. A moved object is marked as such for cooldown milliseconds, so that the
+// rebalancer leaves it alone, whoever moved it.
 //
 // Returns { outcome, ... }, where outcome is "moved", "unchanged" (the object was on the target already) or "refused"
 // with a reason: "unplaced" (the object was never placed, or its member is dead), "moved" (it moved meanwhile),
-// "dead", "draining" or "unhosted" (the target is not live, is draining, or does not host the namespace).
-export async function performMove ({ registry, objectKey, to, from: expected = null, prepare = true, reason, logger, evict, activate, rebound = null }) {
+// "dead", "draining", "unpromoted" or "unhosted" (the target is not live, is draining, is not promoted, or does not host
+// the namespace).
+export async function performMove ({ registry, objectKey, to, from: expected = null, prepare = true, reason, cooldown = 0, logger, evict, activate, rebound = null }) {
   const refused = why => {
     logger.info({ objectKey, to, reason, refused: why }, 'A Durable Object was not moved.')
     return { outcome: 'refused', objectKey, to, reason: why }
@@ -53,6 +55,14 @@ export async function performMove ({ registry, objectKey, to, from: expected = n
   }
 
   rebound?.()
+
+  if (cooldown > 0) {
+    try {
+      await registry.markMoved(objectKey, cooldown)
+    } catch (err) {
+      logger.warn({ err: ensureLoggableError(err), objectKey }, 'Cannot mark a moved Durable Object: the rebalancer can move it again before the cooldown.')
+    }
+  }
 
   // The eviction names the activation to stop, with the token of its lease: delivered late, after the object moved
   // back to the previous member and was activated there again, it changes nothing. Without a lease, there is nothing
@@ -229,10 +239,12 @@ export class Mover {
   #registry
   #cluster
   #leaseTtl
+  #cooldown
 
   constructor (config, { logger }) {
     const { application, placement } = config
     this.#leaseTtl = config.leaseTtl
+    this.#cooldown = placement.rebalance?.cooldown ?? 0
 
     if (placement.type !== 'coordinator') {
       throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
@@ -267,12 +279,19 @@ export class Mover {
       members.set(memberId, { memberId, address, load, draining, namespaces: record?.namespaces ?? null, objects: 0 })
     }
 
-    for await (const { memberIds } of this.#registry.destinations()) {
-      for (const memberId of memberIds) {
-        const member = members.get(memberId)
+    // From the owned sets once the index is built, by scanning the placements otherwise
+    if (await this.#registry.indexReady()) {
+      for (const member of members.values()) {
+        member.objects = await this.#registry.countOwned(member.memberId)
+      }
+    } else {
+      for await (const { memberIds } of this.#registry.destinations()) {
+        for (const memberId of memberIds) {
+          const member = members.get(memberId)
 
-        if (member) {
-          member.objects++
+          if (member) {
+            member.objects++
+          }
         }
       }
     }
@@ -280,21 +299,14 @@ export class Mover {
     return Array.from(members.values())
   }
 
+  // Whether the index of the objects of each member is built, see ValkeyRegistry.indexReady()
+  indexReady () {
+    return this.#registry.indexReady()
+  }
+
   // The keys of the objects placed on a member, up to the limit
-  async placedOn (memberId, limit = Infinity) {
-    const objectKeys = []
-
-    for await (const { objectKey, memberIds } of this.#registry.destinations()) {
-      if (memberIds.includes(memberId)) {
-        objectKeys.push(objectKey)
-
-        if (objectKeys.length >= limit) {
-          break
-        }
-      }
-    }
-
-    return objectKeys
+  placedOn (memberId, limit = Infinity) {
+    return this.#registry.placedOn(memberId, limit)
   }
 
   // Picks the target of a move with the strategy of the placement, among the live members which host the namespace of
@@ -342,6 +354,7 @@ export class Mover {
       from,
       prepare,
       reason: 'command',
+      cooldown: this.#cooldown,
       logger: this.#logger,
       evict: (from, token) => this.#cluster.evict(from, objectKey, token),
       activate: target => this.#cluster.prepare(target, objectKey)

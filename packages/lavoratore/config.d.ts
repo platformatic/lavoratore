@@ -1319,6 +1319,51 @@ export interface PlatformaticLavoratoreConfig {
          * What happens to the objects of a dead Watt instance. "wait" makes them unavailable until it returns. "reassign" moves them to another instance with empty storage. "restore" moves them to another instance, which restores them from the replica. Defaults to "restore" when "storage.replica" is set, and to "wait" otherwise.
          */
         orphanPolicy?: "wait" | "reassign" | "restore";
+        /**
+         * Whether a stopping Watt instance moves its objects to the other instances, which restore them from the replica, instead of leaving them until its record expires. Requires "storage.replica".
+         */
+        drainOnStop?: boolean;
+        /**
+         * Milliseconds a stopping Watt instance spends moving its objects, after which it stops with the objects left. Keep it below the graceful shutdown timeout of the runtime.
+         */
+        drainTimeout?: number;
+        /**
+         * Whether the Watt instance receives objects. A staged deployment starts with false, and is promoted with the "plt:lavoratore:promote" message: until then its objects stay on the other instances, which its workers forward the calls to.
+         */
+        promoted?: boolean;
+        /**
+         * How the objects are moved between the Watt instances to spread them evenly, and away from the draining ones and the older deployments. Requires "storage.replica".
+         */
+        rebalance?: {
+          /**
+           * Whether the objects are rebalanced. Defaults to true with "storage.replica".
+           */
+          enabled?: boolean;
+          /**
+           * The policy which plans the moves.
+           */
+          policy?: "even";
+          /**
+           * Milliseconds between two rounds of moves.
+           */
+          interval?: number;
+          /**
+           * The share of the mean number of objects per instance within which the instances are left alone.
+           */
+          tolerance?: number;
+          /**
+           * The objects moved per round, for all the classes together.
+           */
+          maxMovesPerRound?: number;
+          /**
+           * The number of live instances below which nothing is rebalanced.
+           */
+          minMembers?: number;
+          /**
+           * Milliseconds after a move during which the object is not moved again by the rebalancer.
+           */
+          cooldown?: number;
+        };
       };
       /**
        * The limits of each object, which are those of SQLite-backed Durable Objects on Cloudflare by default. false disables them all, and null disables one.

@@ -119,7 +119,23 @@ function resolvePlacement (placement = {}, replicated, applications) {
     // Draining moves the objects to other members, which restore them from the replica: without one, the objects stay
     drainOnStop: replicated && (placement.drainOnStop ?? true),
     drainTimeout: placement.drainTimeout ?? 10000,
+    // A staged deployment receives no objects until it is promoted, see DurableObjectHost.promote()
+    promoted: placement.promoted ?? true,
+    rebalance: resolveRebalance(placement.rebalance, replicated),
     caposquadra: resolveCaposquadra(placement.caposquadra, applications)
+  }
+}
+
+// The rebalancer moves objects between members, which restore them from the replica: without one, it is disabled
+function resolveRebalance (rebalance = {}, replicated) {
+  return {
+    enabled: replicated && (rebalance.enabled ?? true),
+    policy: rebalance.policy ?? 'even',
+    interval: rebalance.interval ?? 30000,
+    tolerance: rebalance.tolerance ?? 0.2,
+    maxMovesPerRound: rebalance.maxMovesPerRound ?? 20,
+    minMembers: rebalance.minMembers ?? 2,
+    cooldown: rebalance.cooldown ?? 300000
   }
 }
 

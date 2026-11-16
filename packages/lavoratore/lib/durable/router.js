@@ -89,6 +89,11 @@ export class DurableObjectRouter {
     return this.#call(application, 'pending', false, gateway => gateway.pending())
   }
 
+  // Moves objects of a namespace away from this member, chosen by any of its threads (see DurableObjectHost.moveObjects())
+  moveObjects (application, keyId, count, to, owner) {
+    return this.#call(application, 'move-objects', false, gateway => gateway.moveObjects(keyId, count, to, owner))
+  }
+
   close () {
     for (const port of this.#ports) {
       port.close()
