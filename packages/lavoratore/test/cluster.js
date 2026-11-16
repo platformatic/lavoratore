@@ -136,7 +136,7 @@ export async function createCluster (t, fixture = 'durable-cluster') {
     member.close = async () => {
       if (child.exitCode === null && child.signalCode === null) {
         child.send('close')
-        await Promise.race([exited, sleep(10000)])
+        await Promise.race([exited, sleep(10000, null, { ref: false })])
         child.kill('SIGKILL')
       }
 
