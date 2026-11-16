@@ -443,3 +443,46 @@ test('Valkey indexes the objects placed on each member', { skip }, async t => {
   await redis.sadd(`${keyPrefix}:app:members`, 'legacy')
   strictEqual(await a.indexSupported(), false)
 })
+
+test('Valkey members follow the draining marker, whatever a stale heartbeat wrote', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const redis = new Redis(url)
+  t.after(() => redis.quit())
+  const record = `${keyPrefix}:app:member:d`
+  const first = createRegistry(t, { keyPrefix })
+  const second = createRegistry(t, { keyPrefix })
+  let resumed = 0
+  second.onResume(() => { resumed++ })
+  first.member({ memberId: 'd', address: 'ws://d', ttl: 60, getLoad: () => 0 })
+  second.member({ memberId: 'd', address: 'ws://d', ttl: 60, getLoad: () => 0 })
+  await first.heartbeat()
+  await second.heartbeat()
+
+  // One thread drains: the other adopts the marker at its heartbeat
+  await first.setMemberDraining('d', true)
+  deepStrictEqual((await redis.hmget(record, 'draining')), ['1'])
+  await second.heartbeat()
+  strictEqual((await first.getMember('d')).draining, true)
+
+  // A flag written without the marker, as a thread which did not learn of a resume does, is removed by any heartbeat;
+  // a marker without the flag is repaired
+  await first.setMemberDraining('d', false)
+  strictEqual(resumed, 0)
+  await second.heartbeat()
+  strictEqual(resumed, 1)
+  await redis.hset(record, 'draining', '1')
+  await first.heartbeat()
+  deepStrictEqual(await redis.hmget(record, 'draining', 'drainingAt'), [null, null])
+  strictEqual((await first.getMember('d')).draining, false)
+
+  await redis.hset(record, 'drainingAt', String(Date.now()))
+  await first.heartbeat()
+  deepStrictEqual(await redis.hmget(record, 'draining'), ['1'])
+  strictEqual((await first.getMember('d')).draining, true)
+  await second.heartbeat()
+  strictEqual(resumed, 1)
+
+  // A restart clears both
+  await first.setMemberIncarnation('d', { pid: 1, started: 1 })
+  deepStrictEqual(await redis.hmget(record, 'draining', 'drainingAt'), [null, null])
+})

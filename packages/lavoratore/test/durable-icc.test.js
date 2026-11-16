@@ -104,6 +104,11 @@ test('the approvals of ICC order the deployments: a promotion applies the classe
   strictEqual((await registry.getMember(a.memberId)).draining, true)
   strictEqual((await registry.getDestination(counterKey('x'))).memberId, b.memberId)
 
+  // A promotion of A delayed past the approval of B is superseded: A keeps retiring
+  deepStrictEqual(await getJSON(a, '/_promote?generation=1'), { promoted: true, status: 'superseded', generation: 1, admission: 1 })
+  await sleep(4000)
+  strictEqual((await registry.getMember(a.memberId)).draining, true)
+
   // A rollback to A, approved again: admitted above B, and the member resumes, so the new objects go to it
   deepStrictEqual(await getJSON(a, '/_promote?generation=3'), { promoted: true, status: 'applied', generation: 3, admission: 3 })
   ok(await waitFor(async () => (await registry.getMember(a.memberId)).draining === false), 'a is still draining')

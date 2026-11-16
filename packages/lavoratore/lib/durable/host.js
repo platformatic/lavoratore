@@ -41,6 +41,10 @@ export const kInstancesMessage = 'plt:lavoratore:durable-objects:instances'
 export const kPromoteMessage = 'plt:lavoratore:promote'
 // Stops the drain of this member and lets it receive objects again, see DurableObjectHost.resumeMember()
 export const kResumeMessage = 'plt:lavoratore:resume'
+// Stops the drain a thread runs, without resuming the member: the first step of a resume, see resumeMember()
+export const kStopDrainMessage = 'plt:lavoratore:durable-objects:stop-drain'
+// Asks a thread to read the catalog again now, i.e. after another thread applied the deployment
+export const kRefreshMessage = 'plt:lavoratore:durable-objects:refresh'
 
 // Why objects are moved, i.e. by whom
 const moveReasons = new Set(['command', 'drain', 'rebalance'])
@@ -353,6 +357,8 @@ export class DurableObjectHost {
       messaging.handle(kInstancesMessage, () => this.#instancesHere())
       messaging.handle(kPromoteMessage, message => this.promote(message ?? {}))
       messaging.handle(kResumeMessage, () => this.resumeMember())
+      messaging.handle(kStopDrainMessage, () => this.#stopDrain())
+      messaging.handle(kRefreshMessage, () => this.#refreshCatalog())
 
       // watt-extra forwards the promotions and the drains requested by ICC through the ITC of the runtime, with the same
       // names and payloads as the messages
@@ -377,6 +383,11 @@ export class DurableObjectHost {
     if (placement.caposquadra) {
       messaging.handle(kPlacementMessage, () => ({ ...memberOptions(this.#config), ...this.#advertisement() }))
       messaging.handle(kAlarmMessage, alarm => this.#deliverAlarm(alarm))
+    }
+
+    // A thread which learns from its heartbeat that the member resumed stops the drain it runs, see resumeMember()
+    if (this.#cluster) {
+      this.#registry.onResume(() => this.#stopDrain())
     }
 
     // The first heartbeat records the process of the member and whether it is promoted before the record is live, see
@@ -668,9 +679,9 @@ export class DurableObjectHost {
     if (status === 'applied') {
       this.#applyPlan(plan)
       this.#report(plan)
-      // The migrations of the deployment, i.e. its deletions, run now that it is approved
-      await this.#runMigrations(plan)
       this.#logger.info({ generation, changes: plan.changes.length }, 'Applied the Durable Object classes of this deployment with the approval of ICC.')
+      // The other threads serve the classes now, not at their next refresh of the catalog
+      await this.#refreshThreads()
     } else if (status === 'superseded') {
       this.#logger.warn({ generation, approval: plan.document.approval }, 'A promotion of ICC reached this member after a newer approval was applied: it changes nothing.')
     }
@@ -682,9 +693,20 @@ export class DurableObjectHost {
       return { promoted: false, status, generation, admission }
     }
 
+    // The migrations of an admitted deployment, i.e. its deletions of local data, replicas and alarms, run with every
+    // promotion: they are idempotent (the local registry records the tags applied, the replica the deletions done), so
+    // a promotion which failed them, in any thread, is completed by the retry of ICC, in any thread, before the member
+    // is promoted. The exports have no migrations: their deletions are cleaned up by every member, see #cleanup().
+    if (this.#config.declaration.kind === 'migrations') {
+      await this.#runMigrations({ applyMigrations: true })
+    }
+
     // A member promoted again after it started draining toward a newer deployment, i.e. a rollback, resumes: its drains
-    // stop, in every thread, and it receives objects again
-    await this.#resumeThreads()
+    // stop, in every thread, and it receives objects again. Only the newest admission resumes: a promotion delayed past
+    // a newer approval leaves the retirement of this member alone.
+    if (admission === plan.document.admissions) {
+      await this.resumeMember()
+    }
 
     // The admission is advertised with the record, so that new and moved objects come here
     this.#refreshDeployment(plan)
@@ -693,26 +715,8 @@ export class DurableObjectHost {
     return { promoted: true, status, generation, admission }
   }
 
-  // Stops the drain of this thread, if one runs, forgets its result and clears the draining flag of the member: the other
-  // threads learn it at their next heartbeat, see ValkeyRegistry.setMemberDraining(). Returns { resumed }.
-  async resumeMember () {
-    if (!this.#cluster) {
-      throw new Error('Only the members of a "coordinator" placement can be resumed.')
-    }
-
-    this.#drainController?.abort()
-
-    if (this.#draining) {
-      await this.#draining.catch(() => {})
-    }
-
-    this.#lastDrain = null
-    await this.#registry.setMemberDraining(this.#memberId, false)
-    return { resumed: true }
-  }
-
-  // Resumes every thread of the member, the others first, so that none keeps a drain running or writes the flag again
-  async #resumeThreads () {
+  // Asks the other threads of the member to read the catalog again, best effort: they refresh on their interval anyway
+  async #refreshThreads () {
     const messaging = getMessaging()
 
     for (const worker of messaging.getWorkers(this.#application)) {
@@ -721,13 +725,51 @@ export class DurableObjectHost {
       }
 
       try {
-        await messaging.send(this.#application, kResumeMessage, {}, { affinity: affinityFor(messaging, this.#application, worker) })
+        await messaging.send(this.#application, kRefreshMessage, {}, { affinity: affinityFor(messaging, this.#application, worker) })
       } catch (err) {
-        this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot resume a thread of this member: it resumes at its next heartbeat.')
+        this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot ask a thread of this member to read the catalog again: it does so at its next refresh.')
+      }
+    }
+  }
+
+  // Stops the drain of this thread, if one runs, and forgets its result. Returns { stopped }.
+  async #stopDrain () {
+    this.#drainController?.abort()
+
+    if (this.#draining) {
+      await this.#draining.catch(() => {})
+    }
+
+    this.#lastDrain = null
+    return { stopped: true }
+  }
+
+  // Resumes the member: it receives objects again. The drains stop first, in every thread, and only once every thread
+  // acknowledged is the draining flag of the member cleared, so that a thread which did not answer cannot keep moving
+  // objects away from a member which receives them. A thread which does not answer fails the resume, and the promotion
+  // behind it, which ICC repeats: the member stays draining meanwhile. Returns { resumed }.
+  async resumeMember () {
+    if (!this.#cluster) {
+      throw new Error('Only the members of a "coordinator" placement can be resumed.')
+    }
+
+    const messaging = getMessaging()
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      try {
+        await messaging.send(this.#application, kStopDrainMessage, {}, { affinity: affinityFor(messaging, this.#application, worker) })
+      } catch (err) {
+        throw new Error(`Cannot stop the drain of the thread ${worker.thread} of this member: ${err.message}`, { cause: err })
       }
     }
 
-    await this.resumeMember()
+    await this.#stopDrain()
+    await this.#registry.setMemberDraining(this.#memberId, false)
+    return { resumed: true }
   }
 
   #indexRecords () {
