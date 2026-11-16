@@ -598,11 +598,16 @@ for (const backend of backends) {
 
     deepStrictEqual(await replica.replicas(base), [`${deleted}a`, `${deleted}b`, `${kept}c`])
 
+    // The final snapshots of the released databases are taken in the background, after the release returns: one taken
+    // after the deletion would write the files of its replica again, since a deletion by tag leaves no generation to
+    // fence it. Closing the replicator waits for them.
+    await replicator.close()
+
     // Several threads and Watt instances apply the migration at the same time: one of them reports the deletion
-    const others = [replicatorFor(), replicatorFor()]
+    const [applying, ...others] = [replicatorFor(), replicatorFor(), replicatorFor()]
     const results = await Promise.all([
-      replicator.deleteNamespace({ url, prefix: deleted, tag: 'v2' }),
-      replicator.deleteNamespace({ url, prefix: deleted, tag: 'v2' }),
+      applying.deleteNamespace({ url, prefix: deleted, tag: 'v2' }),
+      applying.deleteNamespace({ url, prefix: deleted, tag: 'v2' }),
       ...others.map(other => other.deleteNamespace({ url, prefix: deleted, tag: 'v2' }))
     ])
 
@@ -620,9 +625,9 @@ for (const backend of backends) {
     // The class is created again with the same name: its new objects start from scratch, with lower lease tokens, and
     // the deletion is not applied again to them, even by a Watt instance which starts with empty storage
     const { path, db } = open('recreated')
-    deepStrictEqual(await replicator.activate({ path, url, prefix: `${deleted}a`, token: 1 }), { restored: false, paged: false, uri: null, txid: '0' })
+    deepStrictEqual(await applying.activate({ path, url, prefix: `${deleted}a`, token: 1 }), { restored: false, paged: false, uri: null, txid: '0' })
     db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)')
-    await replicator.sync({ path })
+    await applying.sync({ path })
 
     const late = replicatorFor()
     strictEqual(await late.deleteNamespace({ url, prefix: deleted, tag: 'v2' }), null)
