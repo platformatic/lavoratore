@@ -7,7 +7,17 @@ export default {
     // Drains this member, as watt-extra does on behalf of ICC
     if (binding === '_drain') {
       try {
-        return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:drain', {}))
+        const message = {}
+
+        if (url.searchParams.has('generation')) {
+          message.generation = Number(url.searchParams.get('generation'))
+        }
+
+        if (url.searchParams.has('wait')) {
+          message.wait = url.searchParams.get('wait') !== 'false'
+        }
+
+        return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:drain', message))
       } catch (err) {
         return Response.json({ code: err.code, message: err.message }, { status: 400 })
       }

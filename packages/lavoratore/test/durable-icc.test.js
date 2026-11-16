@@ -99,8 +99,16 @@ test('the approvals of ICC order the deployments: a promotion applies the classe
   result = await runCommand(t, pipeline, cluster, applyCommand, ['--approval', '1'], { fixture, env: { PLT_DEPLOYMENT_ID: 'A' } })
   match(result.failures[0], /superseded.*applied the approval 2 already/)
 
-  // A retires: drained, its objects move to B and it receives none
-  strictEqual((await getJSON(a, '/_drain')).status, 'drained')
+  // A retires. Its drain belongs to the approval of B: one sent before B applied waits, one delayed past a newer
+  // approval is superseded, and neither marks the member as draining
+  deepStrictEqual(await getJSON(a, '/_drain?generation=3'), { status: 'waiting', generation: 3, approval: 2 })
+  deepStrictEqual(await getJSON(a, '/_drain?generation=1&wait=false'), { status: 'superseded', generation: 1, approval: 2 })
+  strictEqual((await registry.getMember(a.memberId)).draining, false)
+
+  // Drained, its objects move to B and it receives none; a poll gets the result of the drain from any thread
+  strictEqual((await getJSON(a, '/_drain?generation=2')).status, 'drained')
+  strictEqual((await getJSON(a, '/_drain?generation=2&wait=false')).status, 'drained')
+  strictEqual((await getJSON(a, '/_drain?generation=2&wait=false')).status, 'drained')
   strictEqual((await registry.getMember(a.memberId)).draining, true)
   strictEqual((await registry.getDestination(counterKey('x'))).memberId, b.memberId)
 
@@ -117,7 +125,9 @@ test('the approvals of ICC order the deployments: a promotion applies the classe
   strictEqual(admissionOf(rolledBack, 'A'), 3)
   strictEqual(admissionOf(rolledBack, 'B'), 2)
   ok(await waitFor(async () => (await registry.getMember(a.memberId)).deployment?.admission === 3), 'a does not advertise its new admission')
-  // Every thread of a resumed: the flag is not written again by the heartbeats (every 3.3 seconds in the fixture)
+  // Every thread of a resumed: the flag is not written again by the heartbeats (every 3.3 seconds in the fixture), nor
+  // by the drain of its retirement arriving late
+  deepStrictEqual(await getJSON(a, '/_drain?generation=2&wait=false'), { status: 'superseded', generation: 2, approval: 3 })
   await sleep(4000)
   strictEqual((await registry.getMember(a.memberId)).draining, false)
   strictEqual((await getJSON(b, '/COUNTER/w/increment')).value, 1)

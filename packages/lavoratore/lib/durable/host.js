@@ -232,7 +232,6 @@ export class DurableObjectHost {
   #deletedClasses
   #unappliedClasses
   #clientNamespaces
-  #lastDrain
   #drainController
   #retired
   #recordsByKeyId
@@ -269,7 +268,6 @@ export class DurableObjectHost {
     this.#deletedClasses = new Set()
     this.#unappliedClasses = new Set()
     this.#clientNamespaces = new Map()
-    this.#lastDrain = null
     this.#drainController = null
     this.#retired = new Map()
     this.#recordsByKeyId = new Map()
@@ -435,8 +433,15 @@ export class DurableObjectHost {
   #indexClientNamespaces (plan) {
     this.#clientNamespaces = new Map()
 
+    const { declaration } = this.#config
+    const declared = new Set(declaration?.kind === 'exports' ? declaration.live.keys() : (declaration?.classes ?? []).map(record => record.className))
+
     for (const className of this.#config.placement.promoted === false ? this.#unappliedClasses : []) {
-      const namespace = (plan.document?.namespaces ?? []).find(namespace => namespace.state === 'live' && (namespace.name === className || namespace.aliases.includes(className)))
+      const live = (plan.document?.namespaces ?? []).filter(namespace => namespace.state === 'live')
+      // By name first. By a previous name only when the deployment does not declare the current name of the namespace
+      // too: then the class is a new one which takes a name the other left, and has no data to reach yet.
+      const namespace = live.find(namespace => namespace.name === className) ??
+        live.find(namespace => namespace.aliases.includes(className) && !declared.has(namespace.name))
 
       if (namespace) {
         this.#clientNamespaces.set(className, namespace.keyId)
@@ -446,11 +451,20 @@ export class DurableObjectHost {
 
   // Runs the migrations of the deployment when the plan allows it, with their deletions of local data, replicas and
   // alarms: at startup, and when a promotion of ICC applies the deployment
-  async #runMigrations (plan, deleted = []) {
+  async #runMigrations (plan, deleted = [], { replay = false } = {}) {
     const applied = plan && !plan.applyMigrations ? null : applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
 
     if (this.#replication) {
       await this.#deleteReplicas(applied)
+    }
+
+    // The local registry reports the deletions of the tags it applies now only: a retry after a failure below finds
+    // them applied. With replay, the alarms of every class the applied migrations deleted are deleted again, unless a
+    // class of this deployment lives in the same namespace, i.e. was created again.
+    if (replay && applied !== null) {
+      const { steps } = this.#config
+      const last = steps.findIndex(step => step.tag === applied)
+      deleted = steps.slice(0, last + 1).flatMap(step => step.deleted).filter(record => !this.#recordsByKeyId.has(record.keyId))
     }
 
     if (this.#config.placement.type === 'coordinator') {
@@ -633,7 +647,12 @@ export class DurableObjectHost {
     }
 
     if (generation === null) {
-      if (this.#catalogStore && (await this.#catalogStore.load()).document?.ordering === 'icc') {
+      // A catalog which cannot be read does not stop the promotion of an operator: only Valkey is needed for it
+      const adopted = this.#catalogStore
+        ? await this.#catalogStore.load().then(({ document }) => document?.ordering === 'icc', () => false)
+        : false
+
+      if (adopted) {
         this.#logger.warn('A promotion without the generation of an approval reached this member, whose deployments are ordered by ICC: it is ignored.')
         return { promoted: false, status: 'generation-required', generation: null, admission: null }
       }
@@ -686,23 +705,28 @@ export class DurableObjectHost {
       return { promoted: false, status, generation, admission }
     }
 
-    // The migrations of an admitted deployment, i.e. its deletions of local data, replicas and alarms, run with every
-    // promotion: they are idempotent (the local registry records the tags applied, the replica the deletions done), so
-    // a promotion which failed them, in any thread, is completed by the retry of ICC, in any thread, before the member
-    // is promoted. The exports have no migrations: their deletions are cleaned up by every member, see #cleanup().
-    if (this.#config.declaration.kind === 'migrations') {
-      await this.#runMigrations({ applyMigrations: true })
+    const newest = admission === plan.document.admissions
+
+    // The migrations of the newest admitted deployment, i.e. its deletions of local data, replicas and alarms, run with
+    // every promotion of it, replayed: the local registry records the tags applied, the replica the deletions done, and
+    // the alarms are deleted again, so a promotion which failed them, in any thread, is completed by the retry of ICC,
+    // in any thread, before the member is promoted. A deployment superseded by a newer one runs none, as at startup: the
+    // newer one may have created its deleted classes again. The exports have no migrations: their deletions are cleaned
+    // up by every member, see #cleanup().
+    if (newest && this.#config.declaration.kind === 'migrations') {
+      await this.#runMigrations({ applyMigrations: true }, [], { replay: true })
     }
 
     // A member promoted again after it started draining toward a newer deployment, i.e. a rollback, resumes: its drains
     // stop, in every thread, and it receives objects again. Only the newest admission resumes: a promotion delayed past
     // a newer approval leaves the retirement of this member alone.
-    if (admission === plan.document.admissions) {
+    if (newest) {
       await this.resumeMember()
     }
 
-    // The admission is advertised with the record, so that new and moved objects come here
+    // The namespaces and the admission are advertised with the record now, so that new and moved objects come here
     this.#refreshDeployment(plan)
+    this.#advertiseNamespaces()
     await this.#registry.setMemberPromoted(this.#memberId)
     this.#logger.info({ generation, admission }, 'This member is promoted: it receives Durable Objects from now on.')
     return { promoted: true, status, generation, admission }
@@ -725,7 +749,7 @@ export class DurableObjectHost {
     }
   }
 
-  // Stops the drain of this thread, if one runs, and forgets its result. Returns { stopped }.
+  // Stops the drain of this thread, if one runs: its result is not recorded. Returns { stopped }.
   async #stopDrain () {
     this.#drainController?.abort()
 
@@ -733,7 +757,6 @@ export class DurableObjectHost {
       await this.#draining.catch(() => {})
     }
 
-    this.#lastDrain = null
     return { stopped: true }
   }
 
@@ -1446,10 +1469,25 @@ export class DurableObjectHost {
   }
 
   // The drain requested by a message, or by ICC through watt-extra. By default the request waits for the drain, as an
-  // operator does. With wait false, for a poller, it answers at once: { status: 'draining' } while a drain runs, otherwise
-  // the result of the last drain of this thread, and starts a new drain unless the last one drained everything: a
-  // draining member receives no new objects, so a drained member stays drained.
-  async requestDrain ({ wait = true } = {}) {
+  // operator does. With wait false, for a poller, it answers at once: { status: 'draining' } while a drain runs in this
+  // thread, otherwise the result of the last drain of the member, shared by its threads since a poll reaches any of
+  // them, and starts a new drain unless that one drained everything: a draining member receives no new objects, so a
+  // drained member stays drained. A drain which cannot run at all answers { status: 'unsupported', error }, and one which
+  // fails { status: 'partial', error }.
+  //
+  // ICC gives the approval generation its drain belongs to, the one of the version which replaced this one. The drain
+  // runs only when it is the last one applied to the catalog: before, the newer version does not receive objects yet
+  // ({ status: 'waiting' }); after, this version was approved again meanwhile, i.e. a rollback, and a drain delayed past
+  // it must not retire the member ({ status: 'superseded' }).
+  async requestDrain ({ wait = true, generation = null } = {}) {
+    if (generation !== null && this.#catalogStore) {
+      const approval = (await this.#catalogStore.load()).document?.approval ?? 0
+
+      if (approval !== generation) {
+        return { status: approval < generation ? 'waiting' : 'superseded', generation, approval }
+      }
+    }
+
     if (wait) {
       return this.drainMember()
     }
@@ -1458,11 +1496,24 @@ export class DurableObjectHost {
       return { status: 'draining' }
     }
 
-    const last = this.#lastDrain
+    const last = await this.#registry?.getDrainResult(this.#memberId) ?? null
 
-    if (last?.status !== 'drained') {
-      this.#background(() => this.drainMember(), 'Cannot drain this member.')
+    if (last?.status === 'drained') {
+      return last
     }
+
+    let drain
+
+    try {
+      drain = this.drainMember()
+    } catch (err) {
+      return { status: 'unsupported', error: err.message }
+    }
+
+    drain.catch(async err => {
+      this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot drain this member.')
+      await this.#registry.setDrainResult(this.#memberId, { status: 'partial', error: err.message }).catch(() => {})
+    })
 
     return last ?? { status: 'draining' }
   }
@@ -1490,10 +1541,10 @@ export class DurableObjectHost {
     const controller = new AbortController()
     this.#drainController = controller
 
-    this.#draining = this.#drain({ own, deadline, signal: controller.signal }).then(result => {
-      // A drain stopped by a resume leaves no result to report
-      if (!controller.signal.aborted) {
-        this.#lastDrain = result
+    this.#draining = this.#drain({ own, deadline, signal: controller.signal }).then(async result => {
+      // A drain stopped by a resume leaves no result to report, and neither does the one of a thread at shutdown
+      if (!controller.signal.aborted && !own) {
+        await this.#registry.setDrainResult(this.#memberId, result).catch(() => {})
       }
 
       return result

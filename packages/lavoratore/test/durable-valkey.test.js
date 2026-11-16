@@ -444,45 +444,63 @@ test('Valkey indexes the objects placed on each member', { skip }, async t => {
   strictEqual(await a.indexSupported(), false)
 })
 
-test('Valkey members follow the draining marker, whatever a stale heartbeat wrote', { skip }, async t => {
+test('Valkey members follow the draining marker, across stale flags, record expiry and resumes', { skip }, async t => {
   const keyPrefix = `lavoratore-test-${randomUUID()}`
   const redis = new Redis(url)
   t.after(() => redis.quit())
   const record = `${keyPrefix}:app:member:d`
   const first = createRegistry(t, { keyPrefix })
   const second = createRegistry(t, { keyPrefix })
-  let resumed = 0
-  second.onResume(() => { resumed++ })
+  const resumed = { first: 0, second: 0 }
+  first.onResume(() => { resumed.first++ })
+  second.onResume(() => { resumed.second++ })
   first.member({ memberId: 'd', address: 'ws://d', ttl: 60, getLoad: () => 0 })
   second.member({ memberId: 'd', address: 'ws://d', ttl: 60, getLoad: () => 0 })
   await first.heartbeat()
   await second.heartbeat()
 
-  // One thread drains: the other adopts the marker at its heartbeat
+  // One thread drains: the other learns the marker at its heartbeat
   await first.setMemberDraining('d', true)
-  deepStrictEqual((await redis.hmget(record, 'draining')), ['1'])
   await second.heartbeat()
   strictEqual((await first.getMember('d')).draining, true)
 
-  // A flag written without the marker, as a thread which did not learn of a resume does, is removed by any heartbeat;
-  // a marker without the flag is repaired
-  await first.setMemberDraining('d', false)
-  strictEqual(resumed, 0)
+  // The record expires and the thread which did not start the drain writes it again: either thread restores the marker
+  await redis.del(record)
   await second.heartbeat()
-  strictEqual(resumed, 1)
+  strictEqual((await first.getMember('d')).draining, true)
+  await redis.del(record)
+  await first.heartbeat()
+  strictEqual((await first.getMember('d')).draining, true)
+  deepStrictEqual(resumed, { first: 0, second: 0 })
+
+  // A flag written without the marker is removed, and a marker without the flag repaired
+  await first.setDrainResult('d', { status: 'drained' })
+  await first.setMemberDraining('d', false)
+  strictEqual(await first.getDrainResult('d'), null)
   await redis.hset(record, 'draining', '1')
   await first.heartbeat()
   deepStrictEqual(await redis.hmget(record, 'draining', 'drainingAt'), [null, null])
-  strictEqual((await first.getMember('d')).draining, false)
+  deepStrictEqual(resumed, { first: 0, second: 0 })
 
-  await redis.hset(record, 'drainingAt', String(Date.now()))
-  await first.heartbeat()
-  deepStrictEqual(await redis.hmget(record, 'draining'), ['1'])
-  strictEqual((await first.getMember('d')).draining, true)
+  // The other thread still knows the drain: it resumes, and does not bring the drain back when the record expired
+  // before it learned of the resume
+  await redis.del(record)
   await second.heartbeat()
-  strictEqual(resumed, 1)
+  deepStrictEqual(resumed, { first: 0, second: 1 })
+  strictEqual((await first.getMember('d')).draining, false)
+  await second.heartbeat()
+  deepStrictEqual(resumed, { first: 0, second: 1 })
 
-  // A restart clears both
+  // A new drain after the resume is restored again
+  await sleep(5)
+  await second.setMemberDraining('d', true)
+  await redis.del(record)
+  await second.heartbeat()
+  strictEqual((await first.getMember('d')).draining, true)
+
+  // A restart clears the marker and the result of the drain
+  await first.setDrainResult('d', { status: 'drained' })
   await first.setMemberIncarnation('d', { pid: 1, started: 1 })
   deepStrictEqual(await redis.hmget(record, 'draining', 'drainingAt'), [null, null])
+  strictEqual(await first.getDrainResult('d'), null)
 })
