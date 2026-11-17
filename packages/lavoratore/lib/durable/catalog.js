@@ -388,7 +388,7 @@ function planRecorded (application, catalog, seen, declaration) {
 
   if (result.unapplied.length > 0) {
     result.warnings.push(
-      `This deployment was not applied: run "wattpm ${application}:durable-objects:apply" before rolling it out. Meanwhile, these Durable Object classes are unavailable: ${result.unapplied.join(', ')}.`
+      `This deployment was not applied: under ICC it is applied when ICC promotes its version, otherwise run "wattpm ${application}:durable-objects:apply" before rolling it out. Meanwhile, these Durable Object classes are unavailable: ${result.unapplied.join(', ')}.`
     )
   }
 

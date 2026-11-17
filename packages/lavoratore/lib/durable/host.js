@@ -1776,7 +1776,7 @@ export class DurableObjectHost {
       }
 
       throw unavailable(
-        `The Durable Object class "${className}" of the application "${this.#application}" needs the changes of this deployment, which "wattpm ${this.#application}:durable-objects:apply" applies.`
+        `The Durable Object class "${className}" of the application "${this.#application}" needs the changes of this deployment, which are applied when ICC promotes its version, or by "wattpm ${this.#application}:durable-objects:apply" without ICC.`
       )
     }
 
