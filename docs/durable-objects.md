@@ -200,7 +200,7 @@ Each member keeps a record in Valkey, with its address and its load, which expir
 with `caposquadra/watt.json` set to:
 
 ```json
-{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-caposquadra/0.5.0.json" }
+{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-caposquadra/0.6.0.json" }
 ```
 
 - Lavoratore applications use it when the Watt instance has an application with the ID `lavoratore-caposquadra`, or the one set in `placement.caposquadra`. They declare it as a dependency, so it starts before them and stops after them.
@@ -290,7 +290,7 @@ where `replication/watt.json` is:
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.5.0.json",
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.6.0.json",
   "replication": { "snapshotTxids": 1000, "snapshotInterval": 86400000, "retention": true }
 }
 ```
