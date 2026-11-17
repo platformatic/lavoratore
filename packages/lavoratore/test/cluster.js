@@ -14,12 +14,36 @@ import { fixturesDir, linkPackage } from './helper.js'
 
 export const valkeyUrl = process.env.PLT_TESTS_VALKEY_URL
 
+// The next port to try, in a block of this process: test files run in a process each
+let nextPort = 20000 + (process.pid % 90) * 100
+
+// A free port for the listener of a member, below the ports the kernel hands out when a server listens on port 0, as
+// the HTTP server of each runtime does. A port found by listening on 0 and closing can be handed out again to that
+// server before the member listens on it: both allow the port to be reused, so both would listen on it, and the kernel
+// would deliver HTTP requests to the listener of the member, which answers 426.
 export async function getFreePort () {
-  const server = createServer().listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const { port } = server.address()
-  server.close()
-  return port
+  for (let attempts = 0; attempts < 1000; attempts++) {
+    const port = nextPort++
+
+    if (nextPort >= 30000) {
+      nextPort = 20000
+    }
+
+    const server = createServer()
+
+    try {
+      server.listen(port, '127.0.0.1')
+      await once(server, 'listening')
+    } catch {
+      continue
+    } finally {
+      server.close()
+    }
+
+    return port
+  }
+
+  throw new Error('No free port found')
 }
 
 export async function call (member, path) {
@@ -162,6 +186,32 @@ export async function createCluster (t, fixture = 'durable-cluster') {
   }
 
   return { start, keyPrefix }
+}
+
+// Sends a command to an application of a member through the ITC of its runtime, as watt-extra sends the ones of ICC
+export async function sendCommand (member, application, name, payload) {
+  const id = randomUUID()
+
+  const answer = new Promise((resolve, reject) => {
+    function onMessage (message) {
+      if (message?.command !== id) {
+        return
+      }
+
+      member.child.off('message', onMessage)
+
+      if (message.error) {
+        reject(new Error(message.error))
+      } else {
+        resolve(message.result)
+      }
+    }
+
+    member.child.on('message', onMessage)
+  })
+
+  member.child.send({ command: { id, application, name, payload } })
+  return answer
 }
 
 // Runs a command as wattpm does, from the folder of the runtime, with the configuration of a member
