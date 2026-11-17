@@ -46,6 +46,24 @@ export const kStopDrainMessage = 'plt:lavoratore:durable-objects:stop-drain'
 // Asks a thread to read the catalog again now, i.e. after another thread applied the deployment
 export const kRefreshMessage = 'plt:lavoratore:durable-objects:refresh'
 
+// watt-extra forwards the promotions and the drains requested by ICC through the ITC of the runtime, with the same names
+// and payloads as the messages. Every Lavoratore application answers them, so that no answer always means that the
+// application was not reached: one which has nothing to promote or drain, i.e. without Durable Objects or without the
+// "coordinator" placement, answers { status: 'unsupported' }, and whoever asks has nothing to wait for.
+export function handleOrchestration (host) {
+  const itc = getITC({ throwOnMissing: false })
+
+  if (!itc) {
+    return
+  }
+
+  const placed = host?.placed === true
+
+  itc.handle(kPromoteMessage, message => (placed ? host.promote(message ?? {}) : { promoted: false, status: 'unsupported' }))
+  itc.handle(kDrainMessage, message => (placed ? host.requestDrain(message ?? {}) : { status: 'unsupported' }))
+  itc.handle(kResumeMessage, () => (placed ? host.resumeMember() : { resumed: false, status: 'unsupported' }))
+}
+
 // Why objects are moved, i.e. by whom
 const moveReasons = new Set(['command', 'drain', 'rebalance'])
 
@@ -369,13 +387,6 @@ export class DurableObjectHost {
         return this.#refreshCatalog()
       })
 
-      // watt-extra forwards the promotions and the drains requested by ICC through the ITC of the runtime, with the same
-      // names and payloads as the messages
-      const itc = getITC({ throwOnMissing: false })
-      itc?.handle(kPromoteMessage, message => this.promote(message ?? {}))
-      itc?.handle(kDrainMessage, message => this.requestDrain(message ?? {}))
-      itc?.handle(kResumeMessage, () => this.resumeMember())
-
       // The runtime tells its workers when the whole Watt instance stops: only then does this thread move its objects
       // to the other members when it closes, not when a worker is replaced or removed while the others keep running,
       // whose objects move to the other threads of this member
@@ -636,6 +647,12 @@ export class DurableObjectHost {
   // What the member advertises with its record, see ValkeyRegistry.setMemberNamespaces()
   #advertisement () {
     return { namespaces: this.#hostedNamespaces(), deployment: this.#deploymentInfo }
+  }
+
+  // Whether the objects are placed across members, i.e. the placement is "coordinator": only then is there something
+  // to promote, drain or resume
+  get placed () {
+    return this.#cluster != null
   }
 
   // Promotes this member, i.e. the staged deployment it belongs to: from now on it receives new, orphaned and moved

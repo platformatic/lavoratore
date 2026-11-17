@@ -164,6 +164,32 @@ export async function createCluster (t, fixture = 'durable-cluster') {
   return { start, keyPrefix }
 }
 
+// Sends a command to an application of a member through the ITC of its runtime, as watt-extra sends the ones of ICC
+export async function sendCommand (member, application, name, payload) {
+  const id = randomUUID()
+
+  const answer = new Promise((resolve, reject) => {
+    function onMessage (message) {
+      if (message?.command !== id) {
+        return
+      }
+
+      member.child.off('message', onMessage)
+
+      if (message.error) {
+        reject(new Error(message.error))
+      } else {
+        resolve(message.result)
+      }
+    }
+
+    member.child.on('message', onMessage)
+  })
+
+  member.child.send({ command: { id, application, name, payload } })
+  return answer
+}
+
 // Runs a command as wattpm does, from the folder of the runtime, with the configuration of a member
 export async function runCommand (t, member, cluster, name, args, { fixture = 'durable-replicated', env = {} } = {}) {
   await linkPackage()

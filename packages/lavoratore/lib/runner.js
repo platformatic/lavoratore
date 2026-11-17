@@ -1,7 +1,7 @@
 import { importFile } from '@platformatic/basic'
 import { ensureLoggableError } from '@platformatic/foundation'
 import { existsSync } from 'node:fs'
-import { DurableObjectHost } from './durable/host.js'
+import { DurableObjectHost, handleOrchestration } from './durable/host.js'
 import { createMetrics } from './durable/metrics.js'
 import { idFromName } from './durable/ids.js'
 import { DurableObjectNamespace } from './durable/namespace.js'
@@ -194,6 +194,9 @@ export class WorkerRunner {
       await this.#host.start()
       this.#wakeQueues()
     }
+
+    // With or without Durable Objects: see handleOrchestration()
+    handleOrchestration(this.#host)
 
     this.#rpc.serve(this.#createRpcMain.bind(this))
   }
