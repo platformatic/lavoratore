@@ -1,6 +1,6 @@
 {
   "name": "@platformatic/lavoratore-caposquadra",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Coordinator members and alarm schedulers of Platformatic Lavoratore Durable Objects",
   "main": "index.js",
   "files": [

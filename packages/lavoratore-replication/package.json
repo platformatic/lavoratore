@@ -1,6 +1,6 @@
 {
   "name": "@platformatic/lavoratore-replication",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Replication of Platformatic Lavoratore Durable Objects",
   "main": "index.js",
   "files": [

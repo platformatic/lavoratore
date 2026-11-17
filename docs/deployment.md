@@ -72,7 +72,7 @@ Lavoratore requires Node.js 24.15 or later. The packages are restricted packages
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.6.0.json",
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.7.0.json",
   "module": "@platformatic/lavoratore",
   "lavoratore": {
     "durableObjects": {
@@ -101,11 +101,11 @@ Lavoratore requires Node.js 24.15 or later. The packages are restricted packages
 `services/caposquadra/watt.json` and `services/replication/watt.json` only name their module:
 
 ```json
-{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-caposquadra/0.6.0.json", "module": "@platformatic/lavoratore-caposquadra" }
+{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-caposquadra/0.7.0.json", "module": "@platformatic/lavoratore-caposquadra" }
 ```
 
 ```json
-{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.6.0.json", "module": "@platformatic/lavoratore-replication" }
+{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.7.0.json", "module": "@platformatic/lavoratore-replication" }
 ```
 
 Each of the three applications has a `package.json` with `"type": "module"`. The Worker is copied as it is: Lavoratore reads `main`, the Durable Object bindings and the `exports` or the `migrations` from `wrangler.jsonc`, and ignores the fields it does not use, such as `account_id`. Two things differ from Wrangler:
