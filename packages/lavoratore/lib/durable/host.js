@@ -9,7 +9,7 @@ import { threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
 import { Rebalancer } from './balance/rebalancer.js'
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
-import { commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
+import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
 import { classDeleted, kOwnershipLost, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
 import { HibernationRecord } from './hibernation.js'
@@ -39,6 +39,12 @@ export const kMoveObjectsMessage = 'plt:lavoratore:durable-objects:move-objects'
 export const kInstancesMessage = 'plt:lavoratore:durable-objects:instances'
 // Promotes a staged deployment: from then on the member receives objects
 export const kPromoteMessage = 'plt:lavoratore:promote'
+// Stops the drain of this member and lets it receive objects again, see DurableObjectHost.resumeMember()
+export const kResumeMessage = 'plt:lavoratore:resume'
+// Stops the drain a thread runs, without resuming the member: the first step of a resume, see resumeMember()
+export const kStopDrainMessage = 'plt:lavoratore:durable-objects:stop-drain'
+// Asks a thread to read the catalog again now, i.e. after another thread applied the deployment
+export const kRefreshMessage = 'plt:lavoratore:durable-objects:refresh'
 
 // Why objects are moved, i.e. by whom
 const moveReasons = new Set(['command', 'drain', 'rebalance'])
@@ -225,6 +231,9 @@ export class DurableObjectHost {
   #deployment
   #deletedClasses
   #unappliedClasses
+  #clientNamespaces
+  #drainController
+  #staged
   #retired
   #recordsByKeyId
   #refreshTimer
@@ -259,6 +268,11 @@ export class DurableObjectHost {
     this.#lastRenewal = 0
     this.#deletedClasses = new Set()
     this.#unappliedClasses = new Set()
+    this.#clientNamespaces = new Map()
+    this.#drainController = null
+    // A member started unpromoted waits for its promotion: it applies nothing to the catalog and runs no migration,
+    // see planCatalog()
+    this.#staged = config.placement?.promoted === false
     this.#retired = new Map()
     this.#recordsByKeyId = new Map()
     this.#refreshing = null
@@ -312,17 +326,9 @@ export class DurableObjectHost {
 
     // The migrations of the deployment, with their deletions of local data, alarms and replicas, run only when the plan
     // allows it: a stale deployment, or one the command did not admit, could delete classes the catalog keeps
-    const applied = plan && !plan.applyMigrations ? null : applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
-
-    if (this.#replication) {
-      await this.#deleteReplicas(applied)
-    }
+    await this.#runMigrations(plan, deleted)
 
     if (placement.type === 'coordinator') {
-      for (const record of deleted) {
-        await this.#registry.deleteAlarms(`${this.#application}/${record.keyId}/`)
-      }
-
       this.#cluster = new ClusterNode({
         application: this.#application,
         placement,
@@ -347,11 +353,28 @@ export class DurableObjectHost {
 
     if (this.#cluster) {
       messaging.handle(kMoveMessage, message => this.moveObject(message))
-      messaging.handle(kDrainMessage, () => this.drainMember())
+      messaging.handle(kDrainMessage, message => this.requestDrain(message ?? {}))
       messaging.handle(kPendingMessage, () => this.#pendingHere())
       messaging.handle(kMoveObjectsMessage, message => this.requestMoves(message))
       messaging.handle(kInstancesMessage, () => this.#instancesHere())
-      messaging.handle(kPromoteMessage, () => this.promote())
+      messaging.handle(kPromoteMessage, message => this.promote(message ?? {}))
+      messaging.handle(kResumeMessage, () => this.resumeMember())
+      messaging.handle(kStopDrainMessage, () => this.#stopDrain())
+      messaging.handle(kRefreshMessage, message => {
+        // The member was promoted by another thread: this one is not staged anymore
+        if (message?.promoted) {
+          this.#staged = false
+        }
+
+        return this.#refreshCatalog()
+      })
+
+      // watt-extra forwards the promotions and the drains requested by ICC through the ITC of the runtime, with the same
+      // names and payloads as the messages
+      const itc = getITC({ throwOnMissing: false })
+      itc?.handle(kPromoteMessage, message => this.promote(message ?? {}))
+      itc?.handle(kDrainMessage, message => this.requestDrain(message ?? {}))
+      itc?.handle(kResumeMessage, () => this.resumeMember())
 
       // The runtime tells its workers when the whole Watt instance stops: only then does this thread move its objects
       // to the other members when it closes, not when a worker is replaced or removed while the others keep running,
@@ -369,6 +392,11 @@ export class DurableObjectHost {
     if (placement.caposquadra) {
       messaging.handle(kPlacementMessage, () => ({ ...memberOptions(this.#config), ...this.#advertisement() }))
       messaging.handle(kAlarmMessage, alarm => this.#deliverAlarm(alarm))
+    }
+
+    // A thread which learns from its heartbeat that the member resumed stops the drain it runs, see resumeMember()
+    if (this.#cluster) {
+      this.#registry.onResume(() => this.#stopDrain())
     }
 
     // The first heartbeat records the process of the member and whether it is promoted before the record is live, see
@@ -404,6 +432,56 @@ export class DurableObjectHost {
         isLeader: () => this.#isAlarmScheduler()
       })
       this.#rebalancer.start()
+    }
+  }
+
+  // The classes of a staged member, i.e. one started unpromoted by ICC and waiting for its approval, run on the members
+  // of the admitted deployments: the live namespaces of the catalog bearing their names, now or before a rename, are
+  // reached through their owners, see #getInstance(). The classes the deployment creates or renames wait for the
+  // approval. A member started promoted with unapplied classes, i.e. a deployment rolled out without the command, is
+  // not served so: a name proves nothing about the namespace it meant. Read again with every refresh of the catalog,
+  // since a class can be deleted and created again meanwhile.
+  #indexClientNamespaces (plan) {
+    this.#clientNamespaces = new Map()
+
+    const { declaration } = this.#config
+    const declared = new Set(declaration?.kind === 'exports' ? declaration.live.keys() : (declaration?.classes ?? []).map(record => record.className))
+
+    for (const className of this.#staged ? this.#unappliedClasses : []) {
+      const live = (plan.document?.namespaces ?? []).filter(namespace => namespace.state === 'live')
+      // By name first. By a previous name only when the deployment does not declare the current name of the namespace
+      // too: then the class is a new one which takes a name the other left, and has no data to reach yet.
+      const namespace = live.find(namespace => namespace.name === className) ??
+        live.find(namespace => namespace.aliases.includes(className) && !declared.has(namespace.name))
+
+      if (namespace) {
+        this.#clientNamespaces.set(className, namespace.keyId)
+      }
+    }
+  }
+
+  // Runs the migrations of the deployment when the plan allows it, with their deletions of local data, replicas and
+  // alarms: at startup, and when a promotion of ICC applies the deployment
+  async #runMigrations (plan, deleted = [], { replay = false } = {}) {
+    const applied = plan && !plan.applyMigrations ? null : applyMigrations(this.#local, this.#config, this.#logger, record => deleted.push(record))
+
+    if (this.#replication) {
+      await this.#deleteReplicas(applied)
+    }
+
+    // The local registry reports the deletions of the tags it applies now only: a retry after a failure below finds
+    // them applied. With replay, the alarms of every class the applied migrations deleted are deleted again, unless a
+    // class of this deployment lives in the same namespace, i.e. was created again.
+    if (replay && applied !== null) {
+      const { steps } = this.#config
+      const last = steps.findIndex(step => step.tag === applied)
+      deleted = steps.slice(0, last + 1).flatMap(step => step.deleted).filter(record => !this.#recordsByKeyId.has(record.keyId))
+    }
+
+    if (this.#config.placement.type === 'coordinator') {
+      for (const record of deleted) {
+        await this.#registry.deleteAlarms(`${this.#application}/${record.keyId}/`)
+      }
     }
   }
 
@@ -484,6 +562,7 @@ export class DurableObjectHost {
       declaration,
       deployment: this.#deployment,
       mode: this.#config.apply === 'command' ? 'follow' : 'start',
+      staged: this.#staged,
       externalBindings: this.#config.externalBindings
     })
     this.#applyPlan(plan)
@@ -524,6 +603,7 @@ export class DurableObjectHost {
 
     this.#deletedClasses = new Set(plan.unavailable)
     this.#unappliedClasses = new Set(plan.unapplied ?? [])
+    this.#indexClientNamespaces(plan)
 
     if (declaration?.kind === 'exports') {
       for (const className of declaration.deleted) {
@@ -560,15 +640,184 @@ export class DurableObjectHost {
 
   // Promotes this member, i.e. the staged deployment it belongs to: from now on it receives new, orphaned and moved
   // objects. The flag is kept in the record of the member, for all its threads, which learn it at their next heartbeat,
-  // until the Watt instance restarts with placement.promoted still false. Returns { promoted }.
-  async promote () {
+  // until the Watt instance restarts with placement.promoted still false.
+  //
+  // Under ICC, the promotion carries the generation of the approval behind it. The first one adopts the catalog, see
+  // adoptCatalog(): the approvals of ICC order the deployments from then on, and the command needs one. The promotion
+  // applies the classes of this deployment to the catalog under its gate, see planCatalog(): a generation above the
+  // last one applied applies them and admits the deployment, the same one was applied already (by another thread or
+  // Watt instance of the deployment), and a lower one is superseded by a newer approval and changes nothing. In every
+  // case the member is promoted only if its deployment is admitted, by this promotion or an earlier one: otherwise it
+  // keeps forwarding the calls to the owners. A promotion without a generation is refused on an adopted catalog. ICC
+  // repeats a promotion until it is acknowledged, so a refused or failed one is retried.
+  //
+  // Returns { promoted, status, generation, admission }, where status is "promoted" (no generation), "applied",
+  // "duplicate", "superseded" or "generation-required".
+  async promote ({ generation = null } = {}) {
     if (!this.#cluster) {
       throw new Error('Only the members of a "coordinator" placement can be promoted.')
     }
 
+    if (generation === null) {
+      // A catalog which cannot be read does not stop the promotion of an operator: only Valkey is needed for it
+      const adopted = this.#catalogStore
+        ? await this.#catalogStore.load().then(({ document }) => document?.ordering === 'icc', () => false)
+        : false
+
+      if (adopted) {
+        this.#logger.warn('A promotion without the generation of an approval reached this member, whose deployments are ordered by ICC: it is ignored.')
+        return { promoted: false, status: 'generation-required', generation: null, admission: null }
+      }
+
+      // A staged member applied nothing at startup: it plans as any member of its deployment now, and runs its migrations
+      if (this.#staged) {
+        this.#staged = false
+
+        if (this.#catalogStore) {
+          const plan = await this.#reconcile()
+          await this.#runMigrations(plan)
+          this.#advertiseNamespaces()
+        }
+
+        await this.#refreshThreads({ promoted: true })
+      }
+
+      await this.#registry.setMemberPromoted(this.#memberId)
+      this.#logger.info('This member is promoted: it receives Durable Objects from now on.')
+      return { promoted: true, status: 'promoted', generation: null, admission: null }
+    }
+
+    if (!Number.isInteger(generation) || generation < 1) {
+      throw new TypeError('The generation of an approval is a positive integer.')
+    }
+
+    // Without classes there is nothing to apply: the generation only promotes
+    if (!this.#catalogStore) {
+      await this.#registry.setMemberPromoted(this.#memberId)
+      this.#logger.info({ generation }, 'This member is promoted: it receives Durable Objects from now on.')
+      return { promoted: true, status: 'applied', generation, admission: null }
+    }
+
+    if (await adoptCatalog({ store: this.#catalogStore, application: this.#application })) {
+      this.#logger.info({ application: this.#application, generation }, 'The Durable Objects catalog is ordered by the approvals of ICC from now on.')
+    }
+
+    const plan = await reconcileCatalog({
+      store: this.#catalogStore,
+      application: this.#application,
+      declaration: this.#config.declaration,
+      deployment: this.#deployment,
+      mode: 'admit',
+      approval: generation,
+      externalBindings: this.#config.externalBindings
+    })
+    const status = plan.gate
+
+    if (status === 'applied') {
+      this.#applyPlan(plan)
+      this.#report(plan)
+      this.#logger.info({ generation, changes: plan.changes.length }, 'Applied the Durable Object classes of this deployment with the approval of ICC.')
+    } else if (status === 'superseded') {
+      this.#logger.warn({ generation, approval: plan.document.approval }, 'A promotion of ICC reached this member after a newer approval was applied: it changes nothing.')
+    }
+
+    const admission = plan.document.deployments.find(entry => entry.id === identityKey(this.#deployment))?.admission ?? null
+
+    if (admission === null) {
+      this.#logger.info({ generation, status }, 'This deployment is not admitted: this member keeps forwarding the calls to the owners of the objects.')
+      return { promoted: false, status, generation, admission }
+    }
+
+    const newest = admission === plan.document.admissions
+
+    // Admitted: no thread of the member is staged anymore, and all serve its classes now, not at their next refresh
+    this.#staged = false
+
+    if (status !== 'applied') {
+      this.#applyPlan(await readCatalog({ store: this.#catalogStore, application: this.#application, declaration: this.#config.declaration, deployment: this.#deployment, mode: 'follow' }))
+    }
+
+    await this.#refreshThreads({ promoted: true })
+
+    // The migrations of the newest admitted deployment, i.e. its deletions of local data, replicas and alarms, run with
+    // every promotion of it, replayed: the local registry records the tags applied, the replica the deletions done, and
+    // the alarms are deleted again, so a promotion which failed them, in any thread, is completed by the retry of ICC,
+    // in any thread, before the member is promoted. A deployment superseded by a newer one runs none, as at startup: the
+    // newer one may have created its deleted classes again. The exports have no migrations: their deletions are cleaned
+    // up by every member, see #cleanup().
+    if (newest && this.#config.declaration.kind === 'migrations') {
+      await this.#runMigrations({ applyMigrations: true }, [], { replay: true })
+    }
+
+    // A member promoted again after it started draining toward a newer deployment, i.e. a rollback, resumes: its drains
+    // stop, in every thread, and it receives objects again. Only the newest admission resumes: a promotion delayed past
+    // a newer approval leaves the retirement of this member alone.
+    if (newest) {
+      await this.resumeMember()
+    }
+
+    // The namespaces and the admission are advertised with the record now, so that new and moved objects come here
+    this.#refreshDeployment(plan)
+    this.#advertiseNamespaces()
     await this.#registry.setMemberPromoted(this.#memberId)
-    this.#logger.info('This member is promoted: it receives Durable Objects from now on.')
-    return { promoted: true }
+    this.#logger.info({ generation, admission }, 'This member is promoted: it receives Durable Objects from now on.')
+    return { promoted: true, status, generation, admission }
+  }
+
+  // Asks the other threads of the member to read the catalog again, best effort: they refresh on their interval anyway
+  async #refreshThreads (message = {}) {
+    const messaging = getMessaging()
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      try {
+        await messaging.send(this.#application, kRefreshMessage, message, { affinity: affinityFor(messaging, this.#application, worker) })
+      } catch (err) {
+        this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot ask a thread of this member to read the catalog again: it does so at its next refresh.')
+      }
+    }
+  }
+
+  // Stops the drain of this thread, if one runs: its result is not recorded. Returns { stopped }.
+  async #stopDrain () {
+    this.#drainController?.abort()
+
+    if (this.#draining) {
+      await this.#draining.catch(() => {})
+    }
+
+    return { stopped: true }
+  }
+
+  // Resumes the member: it receives objects again. The drains stop first, in every thread, and only once every thread
+  // acknowledged is the draining flag of the member cleared, so that a thread which did not answer cannot keep moving
+  // objects away from a member which receives them. A thread which does not answer fails the resume, and the promotion
+  // behind it, which ICC repeats: the member stays draining meanwhile. Returns { resumed }.
+  async resumeMember () {
+    if (!this.#cluster) {
+      throw new Error('Only the members of a "coordinator" placement can be resumed.')
+    }
+
+    const messaging = getMessaging()
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      try {
+        await messaging.send(this.#application, kStopDrainMessage, {}, { affinity: affinityFor(messaging, this.#application, worker) })
+      } catch (err) {
+        throw new Error(`Cannot stop the drain of the thread ${worker.thread} of this member: ${err.message}`, { cause: err })
+      }
+    }
+
+    await this.#stopDrain()
+    await this.#registry.setMemberDraining(this.#memberId, false)
+    return { resumed: true }
   }
 
   #indexRecords () {
@@ -661,7 +910,8 @@ export class DurableObjectHost {
         application: this.#application,
         declaration: this.#config.declaration,
         deployment: this.#deployment,
-        mode: this.#config.apply === 'command' ? 'follow' : 'start'
+        mode: this.#config.apply === 'command' ? 'follow' : 'start',
+        staged: this.#staged
       })
 
       // The plan describes the catalog as it is when it changes nothing: then its classes replace the current ones, i.e.
@@ -690,11 +940,13 @@ export class DurableObjectHost {
         } else {
           this.#retired = new Map(plan.retired.map(namespace => [namespace.keyId, namespace]))
           this.#pending = plan.pending
+          this.#indexClientNamespaces(plan)
           this.#refreshDeployment(plan)
         }
       } else {
         this.#retired = new Map(plan.retired.map(namespace => [namespace.keyId, namespace]))
         this.#pending = plan.pending
+        this.#indexClientNamespaces(plan)
         this.#refreshDeployment(plan)
       }
 
@@ -1249,6 +1501,56 @@ export class DurableObjectHost {
     return total + uploads
   }
 
+  // The drain requested by a message, or by ICC through watt-extra. By default the request waits for the drain, as an
+  // operator does. With wait false, for a poller, it answers at once: { status: 'draining' } while a drain runs in this
+  // thread, otherwise the result of the last drain of the member, shared by its threads since a poll reaches any of
+  // them, and starts a new drain unless that one drained everything: a draining member receives no new objects, so a
+  // drained member stays drained. A drain which cannot run at all answers { status: 'unsupported', error }, and one which
+  // fails { status: 'partial', error }.
+  //
+  // ICC gives the approval generation its drain belongs to, the one of the version which replaced this one. The drain
+  // runs only when it is the last one applied to the catalog: before, the newer version does not receive objects yet
+  // ({ status: 'waiting' }); after, this version was approved again meanwhile, i.e. a rollback, and a drain delayed past
+  // it must not retire the member ({ status: 'superseded' }).
+  async requestDrain ({ wait = true, generation = null } = {}) {
+    if (generation !== null && this.#catalogStore) {
+      const approval = (await this.#catalogStore.load()).document?.approval ?? 0
+
+      if (approval !== generation) {
+        return { status: approval < generation ? 'waiting' : 'superseded', generation, approval }
+      }
+    }
+
+    if (wait) {
+      return this.drainMember()
+    }
+
+    if (this.#draining) {
+      return { status: 'draining' }
+    }
+
+    const last = await this.#registry?.getDrainResult(this.#memberId) ?? null
+
+    if (last?.status === 'drained') {
+      return last
+    }
+
+    let drain
+
+    try {
+      drain = this.drainMember()
+    } catch (err) {
+      return { status: 'unsupported', error: err.message }
+    }
+
+    drain.catch(async err => {
+      this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot drain this member.')
+      await this.#registry.setDrainResult(this.#memberId, { status: 'partial', error: err.message }).catch(() => {})
+    })
+
+    return last ?? { status: 'draining' }
+  }
+
   // Moves the objects placed on this member to the other members, see drainObjects(): the member is marked as draining
   // first, so that it receives no new objects, and stays so until it restarts. With own, only the objects of this
   // thread are moved, each thread moving its own when the Watt instance stops; otherwise all the objects of the member
@@ -1269,20 +1571,35 @@ export class DurableObjectHost {
       return this.#draining
     }
 
-    this.#draining = this.#drain({ own, deadline }).finally(() => {
+    const controller = new AbortController()
+    this.#drainController = controller
+
+    this.#draining = this.#drain({ own, deadline, signal: controller.signal }).then(async result => {
+      // A drain stopped by a resume leaves no result to report, and neither does the one of a thread at shutdown
+      if (!controller.signal.aborted && !own) {
+        await this.#registry.setDrainResult(this.#memberId, result).catch(() => {})
+      }
+
+      return result
+    }).finally(() => {
       this.#draining = null
+
+      if (this.#drainController === controller) {
+        this.#drainController = null
+      }
     })
 
     return this.#draining
   }
 
-  async #drain ({ own, deadline }) {
+  async #drain ({ own, deadline, signal }) {
     const memberId = this.#memberId
     await this.#registry.setMemberDraining(memberId, true)
 
     const result = await drainObjects({
       logger: this.#logger,
       deadline,
+      signal,
       // The strategies of the members read the flag at most once per namespacesInterval
       settle: () => sleep(Math.min(namespacesInterval + 100, Math.max(deadline - Date.now(), 0)), null, { ref: false }),
       // Each thread releases the leases of its own objects before reporting: a drain of the whole member waits for the
@@ -1434,6 +1751,13 @@ export class DurableObjectHost {
     }
 
     if (!record && this.#unappliedClasses.has(className)) {
+      const clientKeyId = this.#clientNamespaces.get(className)
+
+      // A staged member reaches the live class of that name through its owners
+      if (clientKeyId !== undefined) {
+        return this.#unhosted(clientKeyId, className, id, forwarded)
+      }
+
       throw unavailable(
         `The Durable Object class "${className}" of the application "${this.#application}" needs the changes of this deployment, which "wattpm ${this.#application}:durable-objects:apply" applies.`
       )

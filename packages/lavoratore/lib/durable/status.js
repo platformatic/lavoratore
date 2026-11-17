@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { resolveEntrypoint } from '../entrypoint.js'
 import { registerModuleRules, registerWorkersModule } from '../hooks.js'
-import { deploymentIdentity, planCatalog, reconcileCatalog } from './catalog.js'
+import { adoptCatalog, deploymentIdentity, planCatalog, reconcileCatalog } from './catalog.js'
 import { collectExternalBindings } from './bindings.js'
 import { validateWorkerModule } from './host.js'
 import { LocalRegistry } from './registry.js'
@@ -90,7 +90,7 @@ export async function catalogStatus (config, options) {
   let error = null
 
   try {
-    plan = planCatalog({ application: config.application, declaration: config.declaration, document, deployment, mode: 'admit' })
+    plan = planCatalog({ application: config.application, declaration: config.declaration, document, deployment, mode: 'admit', inspect: true })
   } catch (err) {
     error = err.message
   }
@@ -106,6 +106,8 @@ export async function catalogStatus (config, options) {
     pending: namespaces.filter(namespace => namespace.state === 'deleting').map(namespace => namespace.name),
     removable: plan?.removable ?? [],
     admissions: document?.admissions ?? 0,
+    ordering: document?.ordering ?? 'command',
+    approval: document?.approval ?? 0,
     // The changes this configuration would apply
     changes: plan?.changes ?? [],
     error
@@ -131,7 +133,7 @@ async function loadExternalBindings (application, logger) {
 // Applies the changes of the configuration to the catalog, as the first step of a deployment, and records the
 // deployment as admitted: the order of the admissions is the order of the deployments. Everything the hosts check at
 // startup is checked first, so that a deployment which would not start changes nothing.
-export async function applyCatalog (config, { root, options, wrangler, wranglerPath, logger = silentLogger }) {
+export async function applyCatalog (config, { root, options, wrangler, wranglerPath, logger = silentLogger, approval = null, readmit = false }) {
   const { application, declaration } = config
 
   // The Worker must export the live classes, and not the deleted ones
@@ -149,12 +151,19 @@ export async function applyCatalog (config, { root, options, wrangler, wranglerP
   const store = await openCatalogStore(config, { logger })
 
   try {
+    // An approval of ICC orders the deployments from the first one on, see adoptCatalog()
+    if (approval !== null) {
+      await adoptCatalog({ store, application })
+    }
+
     const plan = await reconcileCatalog({
       store,
       application,
       declaration,
       deployment: deploymentIdentity(declaration),
       mode: 'admit',
+      approval,
+      readmit,
       externalBindings: bindings
     })
 

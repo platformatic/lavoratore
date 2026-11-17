@@ -37,6 +37,10 @@ export function emptyCatalog () {
     admissions: 0,
     // The tags of the migrations applied by the newest deployment using migrations
     appliedMigrations: null,
+    // What orders the admissions: the command, or the approvals of ICC once the catalog was adopted, see adoptCatalog()
+    ordering: 'command',
+    // The last approval generation of ICC applied, see the gate of planCatalog()
+    approval: 0
   }
 }
 
@@ -178,11 +182,41 @@ function recordOf (namespace) {
 // - retired: the namespaces which are not live, whose local data every member deletes;
 // - pending: the namespaces whose deletion still needs its shared cleanup;
 // - changes, removable, warnings: what to report.
-export function planCatalog ({ application, declaration, document, deployment, mode = 'start' }) {
+// Plans the changes of a declaration against the catalog. mode is "start" (the Watt instance applies the changes itself,
+// see "durableObjects.apply"), "follow" (the Watt instance serves what the command admitted) or "admit" (the command, or
+// a promotion of ICC, applies the changes and admits the deployment). In the admit mode, approval is the generation of
+// the approval of ICC behind the request, which gates the changes once the catalog is ordered by ICC (see
+// adoptCatalog()): the result reports the gate as "applied", "duplicate" (the generation was applied already),
+// "superseded" (a higher one was) or "unadopted" (the catalog is ordered by the command), and only an applied one
+// changes the catalog. With readmit, a deployment admitted before is admitted again, above the newer ones: a rollback.
+// inspect plans in the admit mode without the authorization of the gate, for a read-only look at what an apply would do.
+// staged is a member which waits for its promotion: it changes nothing and runs no migration whatever orders the
+// catalog, and serves what the catalog records for its deployment, like one the command did not admit.
+export function planCatalog ({ application, declaration, document, deployment, mode = 'start', approval = null, readmit = false, inspect = false, staged = false }) {
   const next = { ...emptyCatalog(), ...structuredClone(document ?? {}) }
 
   if (next.version !== kCatalogVersion) {
     throw new CatalogError(`The Durable Objects catalog of the application "${application}" has the unsupported version ${next.version}.`)
+  }
+
+  let gate = null
+
+  if (mode === 'admit' && !inspect) {
+    if (next.ordering === 'icc') {
+      if (approval === null) {
+        throw new CatalogError(`The Durable Objects catalog of the application "${application}" is ordered by the approvals of ICC: the command needs the generation of an approval (--approval).`)
+      }
+
+      gate = approval > next.approval ? 'applied' : approval === next.approval ? 'duplicate' : 'superseded'
+    } else if (approval !== null) {
+      gate = 'unadopted'
+    }
+
+    // The deployment serves what the catalog records for it, and nothing changes
+    if (gate !== null && gate !== 'applied') {
+      const result = planCatalog({ application, declaration, document, deployment, mode: 'follow' })
+      return { ...result, changed: false, applyMigrations: false, changes: [], gate }
+    }
   }
 
   // With the command, only the deployments it admitted plan against the catalog. Any other deployment serves what was
@@ -190,8 +224,10 @@ export function planCatalog ({ application, declaration, document, deployment, m
   // deployment can declare a class which was deleted and created again since, i.e. another namespace.
   //
   // Migrations order themselves, so an application using them needs no command, as before the exports existed, until a
-  // deployment used the exports: from then on migrations are rejected, and only the command decides.
-  if (mode === 'follow' && (declaration.kind === 'exports' || next.exportsUsed)) {
+  // deployment used the exports: from then on migrations are rejected, and only the command decides. Under ICC the
+  // approvals order every deployment, migrations included: a staged deployment must not run its migrations, i.e. its
+  // deletions, before it is approved.
+  if (staged || (mode === 'follow' && (declaration.kind === 'exports' || next.exportsUsed || next.ordering === 'icc'))) {
     const seen = next.deployments.find(entry => entry.id === identityKey(deployment))
 
     if (!seen?.admission) {
@@ -199,7 +235,7 @@ export function planCatalog ({ application, declaration, document, deployment, m
     }
   }
 
-  const result = { document: next, changed: false, stale: false, records: [], unavailable: [], retired: [], pending: [], changes: [], removable: [], warnings: [] }
+  const result = { document: next, changed: false, stale: false, gate, records: [], unavailable: [], retired: [], pending: [], changes: [], removable: [], warnings: [] }
   const revision = next.revision + 1
   const identity = identityKey(deployment)
 
@@ -212,7 +248,8 @@ export function planCatalog ({ application, declaration, document, deployment, m
     result.changed = true
   }
 
-  result.stale = isStale(declaration, next, identity, seen)
+  // An approval of ICC orders the deployment above the admitted ones, whenever it was first seen, as a readmission does
+  result.stale = gate === 'applied' || readmit ? false : isStale(declaration, next, identity, seen)
 
   if (result.stale && mode === 'admit') {
     throw new CatalogError(
@@ -244,6 +281,11 @@ export function planCatalog ({ application, declaration, document, deployment, m
 
     if (mode === 'admit' && seen.admission !== next.admissions) {
       seen.admission = ++next.admissions
+      result.changed = true
+    }
+
+    if (gate === 'applied' && next.approval !== approval) {
+      next.approval = approval
       result.changed = true
     }
   }
@@ -599,10 +641,10 @@ export function checkExternalBindings (application, declaration, plan, bindings 
 // Loads the catalog, plans against it and commits the plan when it changes the catalog, retrying when another member
 // committed in the meantime. A stale deployment commits nothing. store is { load(), commit(document, version) }. The
 // plan is validated against the bindings of the other applications before anything is written.
-export async function reconcileCatalog ({ store, application, declaration, deployment, mode = 'start', externalBindings, attempts = 20 }) {
+export async function reconcileCatalog ({ store, application, declaration, deployment, mode = 'start', approval = null, readmit = false, staged = false, externalBindings, attempts = 20 }) {
   for (let attempt = 0; attempt < attempts; attempt++) {
     const { document, version } = await store.load()
-    const plan = planCatalog({ application, declaration, document, deployment, mode })
+    const plan = planCatalog({ application, declaration, document, deployment, mode, approval, readmit, staged })
 
     if (!plan.stale) {
       checkExternalBindings(application, declaration, plan, externalBindings)
@@ -621,9 +663,38 @@ export async function reconcileCatalog ({ store, application, declaration, deplo
 }
 
 // Plans against the current catalog without committing anything, i.e. to learn about changes of newer deployments
-export async function readCatalog ({ store, application, declaration, deployment, mode = 'start' }) {
+export async function readCatalog ({ store, application, declaration, deployment, mode = 'start', staged = false }) {
   const { document } = await store.load()
-  return planCatalog({ application, declaration, document, deployment, mode })
+  return planCatalog({ application, declaration, document, deployment, mode, staged })
+}
+
+// Hands the ordering of the deployments to the approvals of ICC, once, with the first approval which reaches the catalog
+// (a promotion with a generation, or the command with --approval): from then on, the command needs the generation of an
+// approval, and a command racing with the adoption either committed before it, or loses the compare-and-swap and is
+// refused when it retries, see planCatalog(). A catalog which does not exist yet is created adopted. Returns whether the
+// catalog changed, i.e. false when it was adopted already.
+export async function adoptCatalog ({ store, application, attempts = 20 }) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const { document, version } = await store.load()
+    const next = { ...emptyCatalog(), ...structuredClone(document ?? {}) }
+
+    if (next.version !== kCatalogVersion) {
+      throw new CatalogError(`The Durable Objects catalog of the application "${application}" has the unsupported version ${next.version}.`)
+    }
+
+    if (next.ordering === 'icc') {
+      return false
+    }
+
+    next.ordering = 'icc'
+    next.revision++
+
+    if (await store.commit(next, version)) {
+      return true
+    }
+  }
+
+  throw new CatalogError(`Cannot adopt the Durable Objects catalog of the application "${application}": too many concurrent changes.`)
 }
 
 // Marks the deletion of a namespace as done, once its shared cleanup completed. Returns false when it was already done.

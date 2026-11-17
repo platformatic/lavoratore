@@ -13,7 +13,8 @@
         "listen": { "host": "127.0.0.1", "port": "{PLT_TESTS_DO_PORT}" },
         "strategy": "round-robin",
         "ttl": 10,
-        "leaseTtl": 2000
+        "leaseTtl": 2000,
+        "promoted": "{PLT_TESTS_PROMOTED}"
       },
       "catalogRefreshInterval": 500,
       "idleTimeout": 60000

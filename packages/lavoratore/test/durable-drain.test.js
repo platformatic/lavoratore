@@ -130,6 +130,11 @@ test('a member drained on request receives no new Durable Objects until it resta
   // Draining again finds nothing to do
   deepStrictEqual(await getJSON(a, '/drain'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
 
+  // A poller, such as ICC, does not wait: it gets the result of the last drain of the thread it reached, or "draining"
+  // while one runs. Every thread answers, so the first answers of a member can still be "draining".
+  deepStrictEqual(await getJSON(a, '/drain?wait=false'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
+  deepStrictEqual(await getJSON(a, '/drain?wait=false'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
+
   // The member restarted with its identity receives objects again
   await a.close()
   const restarted = await cluster.start({ memberId: a.memberId, port: a.port, storage: a.storage })
@@ -387,11 +392,11 @@ test('the draining flag of a member survives the expiry of its record', { skip }
   t.after(() => redis.quit())
   const record = member => `${cluster.keyPrefix}:objects:member:${member.memberId}`
 
-  // Drained on request: the record, deleted as if it expired, is written again by a heartbeat (every ttl / 3, 10 seconds)
+  // Drained on request: the record, deleted as if it expired, is written again by a heartbeat (every ttl / 3, 10 seconds),
+  // with the flag, once every thread learned of the drain at its own heartbeat
   deepStrictEqual((await getJSON(a, '/drain')).status, 'drained')
   await redis.del(record(a))
-  ok(await waitFor(async () => (await registry.getMember(a.memberId)) !== null, 10000), 'The record of a was not written again')
-  strictEqual((await registry.getMember(a.memberId)).draining, true)
+  ok(await waitFor(async () => (await registry.getMember(a.memberId))?.draining === true, 10000), 'The record of a was not written again as draining')
 
   // Drained by the command, which writes the flag from outside the member: its threads learn it at their next heartbeat
   await registry.setMemberDraining(b.memberId, true)

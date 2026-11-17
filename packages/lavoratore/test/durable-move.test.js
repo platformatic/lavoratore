@@ -79,6 +79,13 @@ function createNode (t) {
   return node
 }
 
+// Marks a member as draining, or not, as the registry does: the flag follows its marker, drainingAt, which the heartbeats
+// of the member enforce
+async function drainingFlag (redis, cluster, member, draining) {
+  const key = `${cluster.keyPrefix}:objects:member:${member.memberId}`
+  return draining ? redis.hset(key, 'drainingAt', String(Date.now()), 'draining', '1') : redis.hdel(key, 'drainingAt', 'draining')
+}
+
 test('Durable Objects cannot be moved without a replica', { skip: skipCluster }, async t => {
   const cluster = await createCluster(t)
   const [a, b] = await Promise.all([cluster.start(), cluster.start()])
@@ -187,9 +194,9 @@ for (const backend of backends) {
     deepStrictEqual(await getJSON(b, `/move/${object.name}?to=missing`), { outcome: 'refused', objectKey, to: 'missing', reason: 'dead' })
 
     // A draining member receives no objects
-    await redis.hset(`${cluster.keyPrefix}:objects:member:${b.memberId}`, 'draining', '1')
+    await drainingFlag(redis, cluster, b, true)
     deepStrictEqual(await getJSON(a, `/move/${object.name}?to=${b.memberId}`), { outcome: 'refused', objectKey, to: b.memberId, reason: 'draining' })
-    await redis.hdel(`${cluster.keyPrefix}:objects:member:${b.memberId}`, 'draining')
+    await drainingFlag(redis, cluster, b, false)
     deepStrictEqual(location(await getJSON(b, `/counter/${object.name}/read`)), { value: 1, member: a.memberId })
 
     // An object which was never activated has no member to move it from

@@ -1,3 +1,4 @@
+import { loadApplicationsCommands } from '@platformatic/runtime'
 import { fork } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -6,7 +7,8 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { strictEqual } from 'node:assert'
+import { ok, strictEqual } from 'node:assert'
+import { parseArgs } from 'node:util'
 import { request } from 'undici'
 import { fixturesDir, linkPackage } from './helper.js'
 
@@ -73,7 +75,7 @@ export async function createCluster (t, fixture = 'durable-cluster') {
   })
 
   // Restarting a member with the same options keeps its identity, address and storage
-  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000, drainTimeout = 10000, rebalance = false, rebalanceInterval = 2000, promoted = true } = {}) {
+  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000, drainTimeout = 10000, rebalance = false, rebalanceInterval = 2000, promoted = true, deployment = null } = {}) {
     port ??= await getFreePort()
 
     if (!storage) {
@@ -85,6 +87,8 @@ export async function createCluster (t, fixture = 'durable-cluster') {
     const child = fork(resolve(fixturesDir, fixture, 'start.js'), {
       env: {
         ...process.env,
+        // The deployment identity of the member, as ICC bakes it into the image, when given
+        ...(deployment ? { PLT_DEPLOYMENT_ID: deployment } : {}),
         PLT_TESTS_VALKEY_URL: redis,
         PLT_TESTS_KEY_PREFIX: keyPrefix,
         PLT_TESTS_MEMBER_ID: memberId,
@@ -158,4 +162,58 @@ export async function createCluster (t, fixture = 'durable-cluster') {
   }
 
   return { start, keyPrefix }
+}
+
+// Runs a command as wattpm does, from the folder of the runtime, with the configuration of a member
+export async function runCommand (t, member, cluster, name, args, { fixture = 'durable-replicated', env = {} } = {}) {
+  await linkPackage()
+
+  // A deployment identity given for the command does not outlive it
+  const previousDeployment = process.env.PLT_DEPLOYMENT_ID
+
+  Object.assign(process.env, {
+    PLT_TESTS_KEY_PREFIX: cluster.keyPrefix,
+    PLT_TESTS_MEMBER_ID: member.memberId,
+    PLT_TESTS_DO_PORT: String(member.port),
+    PLT_TESTS_DO_STORAGE: member.storage,
+    PLT_TESTS_IDLE_TIMEOUT: '60000',
+    PLT_TESTS_DRAIN_TIMEOUT: '10000',
+    PLT_TESTS_REBALANCE: 'false',
+    PLT_TESTS_REBALANCE_INTERVAL: '2000',
+    PLT_TESTS_PROMOTED: 'true',
+    PLT_TESTS_WORKERS: '2',
+    ...env
+  })
+
+  // The commands read the configuration of the runtime from the current folder
+  const cwd = process.cwd()
+  process.chdir(join(fixturesDir, fixture))
+
+  try {
+    const { commands, applications } = await loadApplicationsCommands()
+    ok(commands[name], `The ${name} command was not found`)
+
+    const messages = []
+    const warnings = []
+    const failures = []
+    const logger = { info: message => messages.push(message), debug () {}, warn: message => warnings.push(message), error: message => warnings.push(message) }
+
+    await commands[name](logger, applications[name].config, args, {
+      application: applications[name],
+      parseArgs,
+      logFatalError: (_, message) => failures.push(message)
+    })
+
+    return { messages, warnings, failures }
+  } finally {
+    process.chdir(cwd)
+
+    if ('PLT_DEPLOYMENT_ID' in env) {
+      if (previousDeployment === undefined) {
+        delete process.env.PLT_DEPLOYMENT_ID
+      } else {
+        process.env.PLT_DEPLOYMENT_ID = previousDeployment
+      }
+    }
+  }
 }

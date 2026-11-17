@@ -1,4 +1,5 @@
 import { kMetadata } from '@platformatic/foundation'
+import { parseArgs as parseCommandArgs } from 'node:util'
 import { needsDurableObjects, resolveDurableObjectsConfig } from './durable/config.js'
 import { idFromName, isValidId, objectKey as objectKeyOf } from './durable/ids.js'
 import { Mover } from './durable/move.js'
@@ -64,8 +65,8 @@ export async function loadDurableObjectsConfig (application, configFile) {
   return (await loadApplication(application, configFile))?.config ?? null
 }
 
-// wattpm <application>:durable-objects:apply
-async function apply (logger, configFile, _args, { application, logFatalError }) {
+// wattpm <application>:durable-objects:apply [--readmit] [--approval <generation>]
+async function apply (logger, configFile, args = [], { application, parseArgs = parseCommandArgs, logFatalError }) {
   const loaded = await loadApplication(application.id, configFile)
 
   if (!loaded) {
@@ -73,12 +74,43 @@ async function apply (logger, configFile, _args, { application, logFatalError })
     return
   }
 
+  let values
+
+  try {
+    ;({ values } = parseArgs({ args, options: { readmit: { type: 'boolean', default: false }, approval: { type: 'string' } }, strict: true }))
+  } catch (err) {
+    logFatalError(logger, err.message)
+    return
+  }
+
+  let approval = null
+
+  if (values.approval !== undefined) {
+    approval = Number(values.approval)
+
+    if (!Number.isInteger(approval) || approval < 1) {
+      logFatalError(logger, 'The --approval option takes the generation of an approval of ICC, a positive integer.')
+      return
+    }
+  }
+
   let plan
 
   try {
-    plan = await applyCatalog(loaded.config, { ...loaded, logger })
+    plan = await applyCatalog(loaded.config, { ...loaded, logger, approval, readmit: values.readmit })
   } catch (err) {
     logFatalError(logger, `Cannot apply the Durable Object classes of the application "${application.id}": ${err.message}`)
+    return
+  }
+
+  // The gate of a catalog ordered by the approvals of ICC, see planCatalog()
+  if (plan.gate === 'superseded') {
+    logFatalError(logger, `The approval ${approval} is superseded: the catalog of the application "${application.id}" applied the approval ${plan.document.approval} already.`)
+    return
+  }
+
+  if (plan.gate === 'duplicate') {
+    logger.info(`The approval ${approval} was applied to the Durable Object classes of the application "${application.id}" already: nothing changed.`)
     return
   }
 
@@ -336,7 +368,8 @@ async function status (logger, configFile, _args, { application, logFatalError }
   const result = await catalogStatus(config, { logger })
 
   if (result.document) {
-    logger.info(`Durable Objects catalog of the application "${application.id}" (${result.store}), revision ${result.revision}:`)
+    const ordering = result.ordering === 'icc' ? `ordered by the approvals of ICC, last approval ${result.approval}` : 'ordered by the apply command'
+    logger.info(`Durable Objects catalog of the application "${application.id}" (${result.store}), revision ${result.revision}, ${ordering}:`)
   } else {
     // With the command, the instances of the exports create nothing: the first command creates the catalog
     const creator = config.declaration.kind === 'exports' && config.apply === 'command'

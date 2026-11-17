@@ -274,6 +274,35 @@ export const memberFeatures = ['owned-index']
 // The claim of the build of the index is refreshed while the build runs, and expires if the builder dies
 const indexClaimTtl = 30000
 
+// Makes the draining flag of a member (KEYS[1]) follow its marker, drainingAt: a member with the marker is draining, one
+// without is not, whatever a transition racing with a heartbeat left. ARGV[1] is the epoch of the drain the calling thread
+// knows, or an empty string. A thread which knows a drain and finds no marker tells a resume from a record which expired
+// and was written again without it: a resume leaves a tombstone (KEYS[2]) at least as recent as the drain, and anything
+// else restores the marker. Returns the marker, "resumed", or an empty string when the member is not draining.
+const syncDrainingScript = `
+  local epoch = redis.call('HGET', KEYS[1], 'drainingAt')
+
+  if epoch then
+    redis.call('HSET', KEYS[1], 'draining', '1')
+    return epoch
+  end
+
+  redis.call('HDEL', KEYS[1], 'draining')
+
+  if ARGV[1] == '' then
+    return ''
+  end
+
+  local resumed = redis.call('GET', KEYS[2])
+
+  if resumed and tonumber(resumed) >= tonumber(ARGV[1]) then
+    return 'resumed'
+  end
+
+  redis.call('HSET', KEYS[1], 'drainingAt', ARGV[1], 'draining', '1')
+  return ARGV[1]
+`
+
 // Extends a claim (KEYS[1]) held by its owner (ARGV[1]) for ARGV[2] milliseconds. Returns 1, or 0 when the claim is held
 // by someone else or expired.
 const renewClaimScript = `
@@ -352,6 +381,8 @@ export class ValkeyRegistry {
   #coordinator
   #member
   #promoted
+  #drainEpoch
+  #onResume
   #members
   #draining
   #namespacesAt
@@ -378,9 +409,12 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doIndexDestination', { numberOfKeys: 1, lua: indexDestinationScript })
     this.#redis.defineCommand('doPruneOwned', { numberOfKeys: 1, lua: pruneOwnedScript })
     this.#redis.defineCommand('doRenewClaim', { numberOfKeys: 1, lua: renewClaimScript })
+    this.#redis.defineCommand('doSyncDraining', { numberOfKeys: 2, lua: syncDrainingScript })
 
     this.#member = null
     this.#promoted = true
+    this.#drainEpoch = null
+    this.#onResume = null
     this.#members = new Map()
     this.#draining = new Set()
     this.#namespacesAt = 0
@@ -413,9 +447,10 @@ export class ValkeyRegistry {
     return redis
   }
 
-  // Returns a coordinator Member sharing this connection, whose heartbeats keep its record alive, see heartbeat(). The
-  // Member holds the draining state of the record, see setMemberDraining(); this registry holds whether the member is
-  // promoted, from the configuration of its process until it is promoted, see setMemberPromoted()
+  // Returns a coordinator Member sharing this connection, whose heartbeats keep its record alive, see heartbeat(). This
+  // registry holds whether the member is draining, see setMemberDraining(), and whether it is promoted, from the
+  // configuration of its process until it is promoted, see setMemberPromoted(): the Member itself never writes the
+  // draining flag, so that no thread writes a stale one.
   member ({ memberId, address, ttl, getLoad, promoted = true }) {
     this.#member = new Member({ redis: this.#redis, keyPrefix: this.#prefix, memberId, address, ttl, getLoad, memberIndex: true })
     this.#promoted = promoted
@@ -432,17 +467,20 @@ export class ValkeyRegistry {
   // The record can be marked as draining, or promoted, by another thread of the member, by the command or by the
   // caposquadra, which this thread does not know: a thread which finds the record of its own process draining keeps it
   // so, and one which finds it promoted is promoted from then on, so that it never writes the record unpromoted again.
+  //
+  // Whether the member is draining is told by its marker, drainingAt, written with the flag when it starts draining and
+  // removed with it when it resumes, see setMemberDraining(). Nothing else writes the flag: every heartbeat makes it
+  // follow the marker, atomically (syncDrainingScript), which repairs whatever a transition racing with a heartbeat
+  // left, and reads the marker as the epoch of the drain this thread knows. A thread which finds the marker gone while
+  // it knew a drain resumes, i.e. stops the drain it runs, see onResume().
   async heartbeat () {
     const memberId = this.#member.memberId
+    const key = this.#memberKey(memberId)
     const current = processIncarnation()
-    const [draining, pid, started, promoted] = await this.#redis.hmget(this.#memberKey(memberId), 'draining', 'pid', 'started', 'promoted')
+    const [pid, started, promoted] = await this.#redis.hmget(key, 'pid', 'started', 'promoted')
     const previous = pid === null ? null : { pid: Number(pid), started: Number(started) }
 
     if (sameIncarnation(previous, current)) {
-      if (draining === '1' && !this.#member.draining) {
-        await this.#member.setDraining(true)
-      }
-
       if (promoted !== '0') {
         this.#promoted = true
       }
@@ -450,7 +488,23 @@ export class ValkeyRegistry {
       await this.setMemberIncarnation(memberId, current, { promoted: this.#promoted, expired: previous === null })
     }
 
+    // A record which expired is written again with the drain this thread knows, unless the member resumed since
+    const epoch = await this.#redis.doSyncDraining(key, this.#resumedKey(memberId), this.#drainEpoch ?? '')
+
+    if (epoch === 'resumed') {
+      this.#drainEpoch = null
+      await this.#onResume?.()
+    } else if (epoch !== '') {
+      this.#drainEpoch = epoch
+    }
+
     await this.#member.heartbeat()
+  }
+
+  // Called when a heartbeat finds that the member resumed, i.e. its marker is gone, while this thread knew a drain: the
+  // thread stops the drain it runs, if any, see DurableObjectHost.resumeMember()
+  onResume (fn) {
+    this.#onResume = fn
   }
 
   // Returns { token } when the lease is acquired (or already held by the owner), { owner, expiresAt } when another owner
@@ -936,7 +990,7 @@ export class ValkeyRegistry {
         multi.hsetnx(key, 'promoted', '0')
       }
     } else {
-      multi.hdel(key, 'draining')
+      multi.hdel(key, 'draining', 'drainingAt').del(this.#drainResultKey(memberId))
 
       if (promoted) {
         multi.hdel(key, 'promoted')
@@ -965,14 +1019,64 @@ export class ValkeyRegistry {
   // record clears it, see setMemberIncarnation(). The Member of this thread, when it is the one marked, keeps the flag
   // in a record it writes again after it expired; the command, which has no Member, writes the record directly, and the
   // Members of the member learn the flag at their next heartbeat, see heartbeat().
+  //
+  // drainingAt, written with the flag and removed with it, tells the threads whether the flag is current, see
+  // heartbeat(): a member resumes, i.e. receives objects again, when its deployment is promoted again after it started
+  // draining toward a newer one.
+  //
+  // The marker and the flag are written, and removed, together: a heartbeat racing with the transition makes the flag
+  // follow the marker, see heartbeat(), and never writes a stale one.
   async setMemberDraining (memberId, draining) {
-    if (this.#member?.memberId === memberId) {
-      await this.#member.setDraining(draining)
-    } else if (draining) {
-      await this.#redis.hset(this.#memberKey(memberId), 'draining', '1')
+    const key = this.#memberKey(memberId)
+    const own = this.#member?.memberId === memberId
+
+    if (draining) {
+      const epoch = String(Date.now())
+      await this.#redis.hset(key, 'drainingAt', epoch, 'draining', '1')
+
+      if (own) {
+        this.#drainEpoch = epoch
+      }
     } else {
-      await this.#redis.hdel(this.#memberKey(memberId), 'draining')
+      // The tombstone tells the threads which still know the drain that the member resumed, even after its record
+      // expired, see syncDrainingScript; the result of the drain goes with it
+      await this.#redis.multi()
+        .set(this.#resumedKey(memberId), String(Date.now()), 'PX', 86400000)
+        .hdel(key, 'drainingAt', 'draining')
+        .del(this.#drainResultKey(memberId))
+        .exec()
+
+      if (own) {
+        this.#drainEpoch = null
+      }
     }
+  }
+
+  // The result of the last drain of a member, shared by its threads: a poll reaches any of them, see
+  // DurableObjectHost.requestDrain(). Cleared when the member resumes or restarts.
+  // The result belongs to the process which drained: a member which restarted, even after its record expired, receives
+  // objects again, and the result of its previous process says nothing about them.
+  async setDrainResult (memberId, result) {
+    await this.#redis.set(this.#drainResultKey(memberId), JSON.stringify({ result, incarnation: processIncarnation() }), 'PX', 86400000)
+  }
+
+  async getDrainResult (memberId) {
+    const value = await this.#redis.get(this.#drainResultKey(memberId))
+
+    if (value === null) {
+      return null
+    }
+
+    const { result, incarnation } = JSON.parse(value)
+    return sameIncarnation(incarnation ?? null, processIncarnation()) ? result : null
+  }
+
+  #resumedKey (memberId) {
+    return `${this.#prefix}:do:resumed:${memberId}`
+  }
+
+  #drainResultKey (memberId) {
+    return `${this.#prefix}:do:drain:${memberId}`
   }
 
   // Writes what a member advertises in its record, see NamespaceStrategy: the namespaces it hosts, the features of its

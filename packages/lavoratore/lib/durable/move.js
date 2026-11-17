@@ -114,11 +114,12 @@ function keyIdOf (objectKey) {
 // Returns the counts and the status: "drained" when no object is left on the member and no lease is held, "blocked"
 // when some objects have no member to go to, "partial" when moves failed, leases are still held, or the deadline passed
 // with objects left. The blocked objects are reported by namespace key.
-export async function drainObjects ({ scan, pick, move, logger, settle = null, held = null, holdTimeout = 10000, concurrency = 8, passes = 2, deadline = Infinity }) {
+export async function drainObjects ({ scan, pick, move, logger, settle = null, held = null, holdTimeout = 10000, concurrency = 8, passes = 2, deadline = Infinity, signal = null }) {
   const result = { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] }
   let expired = false
   let broken = false
-  const isExpired = () => expired
+  // An aborted drain stops as an expired one: no new move starts, and the result is partial
+  const isExpired = () => expired || signal?.aborted === true
 
   const timeout = deadline === Infinity ? new Promise(() => {}) : sleep(Math.max(deadline - Date.now(), 0), null, { ref: false }).then(() => { expired = true })
   const bounded = promise => Promise.race([promise, timeout])
