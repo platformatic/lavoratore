@@ -333,8 +333,11 @@ for (const backend of backends) {
     proxy.bytesPerSecond = 8 * 1024
     notStrictEqual(await second.status('/counter/large/digest'), 200)
 
-    // Once the replica answers in time, the next event activates the object again, restoring it again
+    // Once the replica answers in time, an event activates the object again, restoring it again. Not necessarily the
+    // next one: the proxy still holds back the chunk it was delaying, for seconds at the slow pace, and a read waiting
+    // behind it on the same connection fails as the first did.
     proxy.bytesPerSecond = Infinity
+    await waitFor(async () => (await second.status('/counter/large/digest')) === 200)
     deepStrictEqual(await second.json('/counter/large/digest'), expected)
 
     // The reset evicted the object, and the next event activated it again (its pages may have been filled meanwhile,

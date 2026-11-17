@@ -14,12 +14,36 @@ import { fixturesDir, linkPackage } from './helper.js'
 
 export const valkeyUrl = process.env.PLT_TESTS_VALKEY_URL
 
+// The next port to try, in a block of this process: test files run in a process each
+let nextPort = 20000 + (process.pid % 90) * 100
+
+// A free port for the listener of a member, below the ports the kernel hands out when a server listens on port 0, as
+// the HTTP server of each runtime does. A port found by listening on 0 and closing can be handed out again to that
+// server before the member listens on it: both allow the port to be reused, so both would listen on it, and the kernel
+// would deliver HTTP requests to the listener of the member, which answers 426.
 export async function getFreePort () {
-  const server = createServer().listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const { port } = server.address()
-  server.close()
-  return port
+  for (let attempts = 0; attempts < 1000; attempts++) {
+    const port = nextPort++
+
+    if (nextPort >= 30000) {
+      nextPort = 20000
+    }
+
+    const server = createServer()
+
+    try {
+      server.listen(port, '127.0.0.1')
+      await once(server, 'listening')
+    } catch {
+      continue
+    } finally {
+      server.close()
+    }
+
+    return port
+  }
+
+  throw new Error('No free port found')
 }
 
 export async function call (member, path) {
