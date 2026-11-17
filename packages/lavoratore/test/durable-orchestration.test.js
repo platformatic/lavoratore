@@ -3,21 +3,22 @@ import { test } from 'node:test'
 import { createCluster, sendCommand, valkeyUrl } from './cluster.js'
 import { createRuntime } from './helper.js'
 
-const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : false
+const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : process.platform !== 'linux' ? 'Linux only' : false
 const promote = 'plt:lavoratore:promote'
 const drain = 'plt:lavoratore:drain'
 const resume = 'plt:lavoratore:resume'
 
-test('an application with nothing to place across members answers the commands of ICC as unsupported', async t => {
-  // Without Durable Objects, and with Durable Objects kept on one Watt instance
-  for (const [fixture, application] of [['kv', 'worker'], ['durable', 'objects']]) {
+// Without Durable Objects, and with Durable Objects kept on one Watt instance. One runtime per test: on Windows two
+// runtimes of the same process cannot run at once, since they share the pipe of the management API
+for (const [fixture, application, description] of [['kv', 'worker', 'without Durable Objects'], ['durable', 'objects', 'with Durable Objects kept on one Watt instance']]) {
+  test(`an application ${description} answers the commands of ICC as unsupported`, async t => {
     const { runtime } = await createRuntime(t, fixture)
 
-    deepStrictEqual(await runtime.sendCommandToApplication(application, promote, { generation: 1 }), { promoted: false, status: 'unsupported' }, fixture)
-    deepStrictEqual(await runtime.sendCommandToApplication(application, drain, { wait: false }), { status: 'unsupported' }, fixture)
-    deepStrictEqual(await runtime.sendCommandToApplication(application, resume), { resumed: false, status: 'unsupported' }, fixture)
-  }
-})
+    deepStrictEqual(await runtime.sendCommandToApplication(application, promote, { generation: 1 }), { promoted: false, status: 'unsupported' })
+    deepStrictEqual(await runtime.sendCommandToApplication(application, drain, { wait: false }), { status: 'unsupported' })
+    deepStrictEqual(await runtime.sendCommandToApplication(application, resume), { resumed: false, status: 'unsupported' })
+  })
+}
 
 test('the commands of ICC reach a member through the ITC of its runtime', { skip }, async t => {
   const cluster = await createCluster(t)
