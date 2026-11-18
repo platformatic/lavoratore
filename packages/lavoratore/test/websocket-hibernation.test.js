@@ -139,3 +139,25 @@ test('Hibernated sockets are closed with 1012 when the object changes owner', as
   const again = await connectWebSocket(t, `${url}/rooms/restart?name=bob`)
   strictEqual((await again.json('whoami')).users, 1)
 })
+
+test('The list of the objects counts the hibernatable WebSockets of an object, active or hibernated', async t => {
+  const { runtime, url } = await createChatRuntime(t)
+
+  const alice = await connectWebSocket(t, `${url}/rooms/lobby?name=alice`)
+  await connectWebSocket(t, `${url}/rooms/lobby?name=bob`)
+  await alice.json('whoami')
+
+  const list = () => runtime.sendCommandToApplication('chat', 'plt:lavoratore:objects')
+  const describe = ({ objects }) => objects.map(object => [object.className, object.name, object.state, object.webSockets])
+
+  // Listed again and again, a call keeps the object active long enough to be seen so
+  const active = await waitFor(async () => {
+    await alice.json('whoami')
+    const listed = await list()
+    return listed.objects[0]?.state === 'active' ? listed : null
+  })
+  deepStrictEqual(describe(active), [['ChatRoom', 'lobby', 'active', 2]])
+
+  ok(await waitFor(async () => (await hibernated(runtime)) === 1))
+  deepStrictEqual(describe(await list()), [['ChatRoom', 'lobby', 'hibernated', 2]])
+})
