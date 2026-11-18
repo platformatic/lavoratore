@@ -7,7 +7,7 @@ import { Redis } from 'iovalkey'
 import { ClusterNode } from '../lib/durable/cluster.js'
 import { defaultSecret, namespaceKeyId } from '../lib/durable/ids.js'
 import { ValkeyRegistry } from '../lib/durable/valkey.js'
-import { call, createCluster, getJSON, valkeyUrl, waitFor } from './cluster.js'
+import { call, createCluster, getJSON, sendCommand, valkeyUrl, waitFor } from './cluster.js'
 import { connectWebSocket } from './helper.js'
 
 // Replicas outlive the tests, and their prefix is derived from the name of the object
@@ -144,6 +144,23 @@ for (const backend of backends) {
       deepStrictEqual(await getJSON(b, `/move/${object.name}?to=${a.memberId}`), { outcome: 'moved', objectKey: objectKeyOf(object.id), from: b.memberId, to: a.memberId, evicted: true, prepared: true })
       deepStrictEqual(location(await getJSON(c, `/counter/${object.name}/read`)), { value: 1, member: a.memberId })
     }
+  })
+
+  test(`a moved Durable Object which is not called again is evicted when idle (${name})`, { skip }, async t => {
+    const cluster = await createReplicatedCluster(t)
+    const [a, b] = await Promise.all([cluster.start({ idleTimeout: 500 }), cluster.start({ idleTimeout: 500 })])
+    const object = await findOwned(b, a, 'idle')
+
+    // Activated on its new member by the move, with no call
+    const moved = await getJSON(b, `/move/${object.name}?to=${b.memberId}`)
+    strictEqual(moved.outcome, 'moved')
+    strictEqual(moved.prepared, true)
+
+    const held = async () => (await sendCommand(b, 'objects', 'plt:lavoratore:objects', {})).objects.filter(candidate => candidate.id === object.id).length
+    ok(await waitFor(async () => (await held()) === 0), 'The moved object stays in memory')
+
+    // It is activated again by its next call, with its data
+    deepStrictEqual(location(await getJSON(a, `/counter/${object.name}/read`)), { value: 1, member: b.memberId })
   })
 
   test(`alarms of a moved Durable Object are delivered to its new member (${name})`, { skip }, async t => {

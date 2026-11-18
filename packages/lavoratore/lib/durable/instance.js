@@ -760,6 +760,12 @@ export class Instance {
     }
   }
 
+  // Starts the idle timeout of an instance which was activated with no event to run, i.e. prepared by a move: the
+  // timeout otherwise starts when an event completes, and an instance which receives none would never be evicted
+  startIdleTimeout () {
+    this.#checkIdle()
+  }
+
   #checkIdle () {
     if (this.#inflight > 0) {
       return

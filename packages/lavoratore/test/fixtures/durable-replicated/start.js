@@ -20,6 +20,17 @@ process.on('message', async message => {
     process.exit(0)
   }
 
+  // A command for an application through the ITC of the runtime, as watt-extra sends the ones of ICC
+  if (message?.command) {
+    const { id, application, name, payload } = message.command
+
+    try {
+      process.send({ command: id, result: await runtime.sendCommandToApplication(application, name, payload) })
+    } catch (err) {
+      process.send({ command: id, error: err.message })
+    }
+  }
+
   // Changes the number of workers of the objects application while the Watt instance runs
   if (message?.workers) {
     await runtime.updateApplicationsResources([{ application: 'objects', workers: message.workers }])

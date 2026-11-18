@@ -1492,7 +1492,8 @@ export class DurableObjectHost {
         name: instance.id.name ?? null,
         state: 'active',
         storageBytes: instance.databaseSize,
-        webSockets: instance.webSockets,
+        // Those accepted with ws.accept(), and the hibernatable ones, which the host keeps
+        webSockets: instance.webSockets + (this.#hibernations.get(instance.objectKey)?.size ?? 0),
         inflight: instance.inflight,
         lastUsed: instance.lastUsed
       })
@@ -1819,6 +1820,8 @@ export class DurableObjectHost {
 
     try {
       await instance.ready
+      // No event follows the activation: the object is evicted if none comes
+      instance.startIdleTimeout()
       return { prepared: true }
     } catch (err) {
       return { prepared: false, reason: err.message }
