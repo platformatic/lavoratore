@@ -39,6 +39,10 @@ export const kMoveObjectsMessage = 'plt:lavoratore:durable-objects:move-objects'
 export const kInstancesMessage = 'plt:lavoratore:durable-objects:instances'
 // Promotes a staged deployment: from then on the member receives objects
 export const kPromoteMessage = 'plt:lavoratore:promote'
+// Lists the objects of this member, see DurableObjectHost.listObjects()
+export const kObjectsMessage = 'plt:lavoratore:objects'
+// The objects of a thread, see DurableObjectHost.listObjects()
+export const kThreadObjectsMessage = 'plt:lavoratore:durable-objects:objects'
 // Stops the drain of this member and lets it receive objects again, see DurableObjectHost.resumeMember()
 export const kResumeMessage = 'plt:lavoratore:resume'
 // Stops the drain a thread runs, without resuming the member: the first step of a resume, see resumeMember()
@@ -62,7 +66,12 @@ export function handleOrchestration (host) {
   itc.handle(kPromoteMessage, message => (placed ? host.promote(message ?? {}) : { promoted: false, status: 'unsupported' }))
   itc.handle(kDrainMessage, message => (placed ? host.requestDrain(message ?? {}) : { status: 'unsupported' }))
   itc.handle(kResumeMessage, () => (placed ? host.resumeMember() : { resumed: false, status: 'unsupported' }))
+  // The objects are listed with any placement: only an application without Durable Objects has none to list
+  itc.handle(kObjectsMessage, message => (host ? host.listObjects(message ?? {}) : { status: 'unsupported' }))
 }
+
+// The most objects a member lists, unless asked for fewer
+const maxListedObjects = 1000
 
 // Why objects are moved, i.e. by whom
 const moveReasons = new Set(['command', 'drain', 'rebalance'])
@@ -368,6 +377,9 @@ export class DurableObjectHost {
     const messaging = getMessaging()
     messaging.handle(kDurableObjectMessage, ({ port }) => this.accept(port))
     this.#unsubscribeWorkers = messaging.onWorkersChange(() => this.#rebalance())
+    // With any placement: for the other applications of the Watt instance, as handleOrchestration() for its runtime
+    messaging.handle(kObjectsMessage, message => this.listObjects(message ?? {}))
+    messaging.handle(kThreadObjectsMessage, () => this.#objectsHere())
 
     if (this.#cluster) {
       messaging.handle(kMoveMessage, message => this.moveObject(message))
@@ -1466,6 +1478,68 @@ export class DurableObjectHost {
     }
 
     return activity
+  }
+
+  // The objects this thread holds: the active ones, and those evicted while their hibernatable WebSockets stay open
+  #objectsHere () {
+    const objects = []
+
+    for (const instance of this.#instances.values()) {
+      objects.push({
+        className: instance.record.className,
+        internal: instance.record.internal === true,
+        id: instance.id.toString(),
+        name: instance.id.name ?? null,
+        state: 'active',
+        storageBytes: instance.databaseSize,
+        webSockets: instance.webSockets,
+        inflight: instance.inflight,
+        lastUsed: instance.lastUsed
+      })
+    }
+
+    for (const [objectKey, record] of this.#hibernations) {
+      if (record.hibernated && !this.#instances.has(objectKey)) {
+        objects.push({
+          className: record.className,
+          internal: this.#internalClasses.has(record.className),
+          id: record.id,
+          name: record.name ?? null,
+          state: 'hibernated',
+          storageBytes: null,
+          webSockets: record.size,
+          inflight: 0,
+          lastUsed: null
+        })
+      }
+    }
+
+    return objects
+  }
+
+  // The objects of this member, over its running threads, for whoever shows where the objects are, i.e. ICC through
+  // watt-extra: { status: 'ok', memberId, total, truncated, objects }, where each object has its class, its ID, its
+  // name when it is known, its state (active, or hibernated), the size of its database, its open WebSockets, its calls
+  // in flight and when it was last used. An object evicted with no WebSocket open is on no member, and is not listed.
+  // At most limit objects are returned, the most recently used first, and total counts them all.
+  async listObjects ({ limit = maxListedObjects } = {}) {
+    const messaging = getMessaging()
+    const objects = this.#objectsHere()
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      const affinity = affinityFor(messaging, this.#application, worker)
+      objects.push(...(await messaging.send(this.#application, kThreadObjectsMessage, {}, { affinity })))
+    }
+
+    objects.sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0) || a.className.localeCompare(b.className) || a.id.localeCompare(b.id))
+
+    const max = Number.isInteger(limit) && limit > 0 ? Math.min(limit, maxListedObjects) : maxListedObjects
+
+    return { status: 'ok', memberId: this.#memberId, total: objects.length, truncated: objects.length > max, objects: objects.slice(0, max) }
   }
 
   // The work in flight in this thread which a drain of the member must wait for: the leases held by its active and

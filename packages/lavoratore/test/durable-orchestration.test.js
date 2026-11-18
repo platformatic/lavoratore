@@ -1,4 +1,7 @@
 import { deepStrictEqual, match, strictEqual } from 'node:assert'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { createCluster, sendCommand, valkeyUrl } from './cluster.js'
 import { createRuntime } from './helper.js'
@@ -7,6 +10,7 @@ const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : process.platform !
 const promote = 'plt:lavoratore:promote'
 const drain = 'plt:lavoratore:drain'
 const resume = 'plt:lavoratore:resume'
+const objects = 'plt:lavoratore:objects'
 
 // Without Durable Objects, and with Durable Objects kept on one Watt instance. One runtime per test: on Windows two
 // runtimes of the same process cannot run at once, since they share the pipe of the management API
@@ -40,4 +44,46 @@ test('the commands of ICC reach a member through the ITC of its runtime', { skip
 
   // The application of the same Watt instance which places nothing
   deepStrictEqual(await sendCommand(member, 'front', promote, { generation: 1 }), { promoted: false, status: 'unsupported' })
+})
+
+test('an application without Durable Objects has no objects to list', async t => {
+  const { runtime } = await createRuntime(t, 'kv')
+
+  deepStrictEqual(await runtime.sendCommandToApplication('worker', objects), { status: 'unsupported' })
+})
+
+test('the objects of a Watt instance are listed with their class, name and state', async t => {
+  const storage = await mkdtemp(join(tmpdir(), 'lavoratore-do-'))
+  process.env.PLT_TESTS_DO_STORAGE = storage
+
+  const { runtime, url } = await createRuntime(t, 'durable')
+  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
+
+  deepStrictEqual((await runtime.sendCommandToApplication('objects', objects)).objects, [])
+
+  for (const name of ['a', 'b']) {
+    strictEqual((await fetch(`${url}/objects/counter/${name}/increment`)).status, 200)
+  }
+
+  const listed = await runtime.sendCommandToApplication('objects', objects)
+  strictEqual(listed.status, 'ok')
+  strictEqual(listed.total, 2)
+  strictEqual(listed.truncated, false)
+  deepStrictEqual(listed.objects.map(object => [object.className, object.name, object.state]).sort(), [['Counter', 'a', 'active'], ['Counter', 'b', 'active']])
+
+  for (const object of listed.objects) {
+    match(object.id, /^[0-9a-f]{64}$/)
+    strictEqual(object.internal, false)
+    strictEqual(object.storageBytes > 0, true)
+  }
+
+  const limited = await runtime.sendCommandToApplication('objects', objects, { limit: 1 })
+  strictEqual(limited.objects.length, 1)
+  strictEqual(limited.total, 2)
+  strictEqual(limited.truncated, true)
+
+  // Another application of the Watt instance asks the same through the messaging
+  const messaged = await (await fetch(`${url}/list-objects`)).json()
+  strictEqual(messaged.status, 'ok')
+  deepStrictEqual(messaged.objects.map(object => object.name).sort(), ['a', 'b'])
 })
