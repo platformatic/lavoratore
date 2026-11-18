@@ -20,6 +20,8 @@ Lavoratore requires Node.js 24.15 or later.
 npm install @platformatic/lavoratore
 ```
 
+The packages are private: installing them needs an npm account, or token, with access to the `@platformatic` organization.
+
 ## Configuration
 
 See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md), [Workers KV](docs/kv.md), [R2](docs/r2.md), [Queues](docs/queues.md) and the [configuration reference](docs/configuration.md). [Running a Worker project on Kubernetes](docs/deployment.md) shows how to set up a project with Durable Objects on several pods, with and without ICC.
@@ -30,7 +32,7 @@ The repository is a pnpm workspace:
 
 - [`packages/lavoratore`](packages/lavoratore): the capability.
 - [`packages/lavoratore-replication`](packages/lavoratore-replication): the replication of Durable Objects.
-- [`packages/lavoratore-caposquadra`](packages/lavoratore-caposquadra): the coordinator members and alarm schedulers of a Watt instance.
+- [`packages/lavoratore-caposquadra`](packages/lavoratore-caposquadra): the coordinator members, alarm schedulers and rebalancer of a Watt instance.
 
 ```bash
 pnpm install

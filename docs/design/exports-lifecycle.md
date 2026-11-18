@@ -1,6 +1,6 @@
 # Design: the Durable Objects lifecycle of the Wrangler exports
 
-Status: implemented on the branch `feat/do-exports-lifecycle`, on top of the live exports support (#61). The user documentation is the "Exports" section of [Durable Objects](../durable-objects.md#exports).
+Status: implemented, released in 0.4.0 (#64). Since 0.6.0 the deployments can also be ordered by the approvals of ICC instead of the command, and a deployment admitted before can be admitted again with `--readmit`: see [move and rebalance](move-and-rebalance.md). The user documentation is the "Exports" section of [Durable Objects](../durable-objects.md#exports).
 
 ## Problem
 
@@ -127,7 +127,7 @@ authoritative step per deployment, before its rollout: `wattpm <application>:dur
   number. Before writing, it checks what the pods check at startup: the declaration against the catalog, the exports
   of the Worker module (imported with the same loader hooks as the runner), and the bindings of the other applications
   (read from the runtime configuration of the project). Admitting a deployment older than the last admitted one is
-  refused.
+  refused, unless `--readmit` is given (0.6.0), which admits it again above the newer ones, for a rollback.
 - Pods plan in the `follow` mode. An admitted deployment older than the last admission is stale. A deployment never
   admitted writes nothing and serves only the mapping recorded for it, i.e. when it ran before the command was in use,
   for the namespaces still live: matching its declaration with the catalog is not enough, since an older deployment can

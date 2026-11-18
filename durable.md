@@ -1,6 +1,6 @@
 # Durable Objects in Lavoratore: Design
 
-Status: phases 0 to 5 implemented
+Status: phases 0 to 5 implemented. What came after them is in other documents: the Wrangler `exports` and the catalog of the classes in [docs/design/exports-lifecycle.md](docs/design/exports-lifecycle.md), and the moves, the drain, the rebalancer and the deployments ordered by ICC in [docs/design/move-and-rebalance.md](docs/design/move-and-rebalance.md). Where this document says that an object stays on its member, or that a stopping instance keeps its bindings, that holds without a replica only.
 Scope: `@platformatic/lavoratore`, plus changes to `@platformatic/runtime`, `@platformatic/coordinator` and `@platformatic/sqlite-js-stream`
 
 Phase 0 shipped in Watt 3.75.0. Phase 1 (single node) is implemented in Lavoratore in #3, and phase 2 (multiple pods) in #4, on top of `@platformatic/coordinator` 0.5. The user documentation is in [`docs/durable-objects.md`](docs/durable-objects.md). This document describes the implementation where it exists, and the proposal for the later phases. Notes marked **Phase 1** or **Phase 2** describe how the implementation differs from the original proposal or narrows it.
@@ -356,7 +356,7 @@ Implemented in phase 3 (#7). Running a `Member` on every thread works, but it ha
   Watt starts it, restarts it and routes to it by name, so, as for the replication application ([§9.6](#96-replicated-storage)), no runtime change is needed. Lavoratore applications in coordinator mode declare it as a dependency, so it starts before them and stops after them.
 - **Discovery.** Workers of Lavoratore applications join it with a `join` message when they start, carrying their resolved `placement` options, and the first record is written before the application starts. The options come from the workers rather than from `getApplicationConfig()`, which answers only once a worker has started and returns the configuration before Lavoratore applies its defaults. After a restart, lavoratore-caposquadra lists the running Lavoratore applications with `getApplications()` and asks them for their options.
 - **Membership.** It runs one `Member` per Lavoratore application, since each application keeps its own key prefix and strategy ([§7.1](#71-level-1-pod-placement-with-the-coordinator)), and the members share one Valkey connection per URL. The pod sends one heartbeat per application every `ttl / 3`, while at least one worker of the application is running according to `getWorkers()`. When the last one stops, heartbeats stop and the record expires after `ttl`. It is not deregistered, for the same reason as in phase 2.
-- **Load.** The load of an application is the sum of `lavoratore_do_active_instances` over its live workers, read with `getMetrics()`, so `least-loaded` sees the real number of active instances. A worker that exits drops out of `getWorkers()`, so a crashed thread leaves no stale load behind.
+- **Load.** The load of an application is the sum of `lavoratore_do_active_instances` and `lavoratore_do_hibernated_instances` over its live workers, read with `getMetrics()`, so `least-loaded` sees the real number of active instances. A worker that exits drops out of `getWorkers()`, so a crashed thread leaves no stale load behind.
 - **Alarm scheduler.** It polls the alarm index of every Lavoratore application of the pod and claims due alarms as described in [§11](#11-alarms). It dispatches each one through messaging, with the object key as the affinity, to the worker that is the rendezvous winner of the object, which delivers it through the normal routing path.
 - Threads keep their own Valkey connection for leases and resolution, which are on the hot path, and keep listening with `reusePort`. Node.js cannot transfer an accepted socket to a worker thread, so a listener in another thread would have to proxy every call between pods through it.
 - Without lavoratore-caposquadra in the Watt instance, Lavoratore keeps the phase 2 behavior and logs a warning, so single-node setups and tests don't need it.
@@ -653,7 +653,7 @@ With `wait`, no object is ever activated without its data, and the lease and fen
 
 ## 12. Migrations
 
-Wrangler `migrations` are replayed in order at startup to compute the hosted classes, their original names and their previous names. The last applied tag is recorded per application in the registry (`registry.db` or `<prefix>:do:migrations`), under the registry's write lock, so each migration is applied once even when several threads start together:
+Wrangler `migrations` are replayed in order at startup to compute the hosted classes, their original names and their previous names. The last applied tag is recorded per application in the registry (`registry.db`, and since the exports work in the catalog of the classes, see [docs/design/exports-lifecycle.md](docs/design/exports-lifecycle.md)), under the registry's write lock, so each migration is applied once even when several threads start together:
 
 | Directive | Handling |
 | --- | --- |
