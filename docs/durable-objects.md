@@ -162,6 +162,10 @@ wattpm <application>:durable-objects:rebuild-index
 
 It indexes every placement and removes the entries whose object is not placed on the member anymore. `durable-objects:status` says when the index is not built yet.
 
+### Listing the objects of a member
+
+The `plt:lavoratore:objects` message, sent to the application by another application of the Watt instance or by ICC through watt-extra, lists the objects the Watt instance holds, over its threads: `{ status: "ok", memberId, total, truncated, objects }`. Each object has its `className`, its `id`, its `name` when it is known, its `state` (`active`, or `hibernated` when it was evicted while its hibernatable WebSockets stay open), the size of its database as `storageBytes`, its open `webSockets`, its calls `inflight`, and `lastUsed`. An object evicted with no WebSocket open is on no member, and is not listed. At most `limit` objects are returned, 1000 by default and at most, the most recently used first, and `total` counts them all. The message works with any placement. ICC, which reaches every Lavoratore application of the Watt instance, gets `{ status: "unsupported" }` from one without Durable Objects; such an application does not handle the message of another application.
+
 ### Rebalancing
 
 With a [replica](#replication), the objects are moved between the members so that each class is spread evenly, and leaves the members which are draining or belong to an older deployment: a member which joins receives objects within a few rounds, instead of only the new ones, and a new deployment receives the objects of the previous one while both run, so that the shutdown drain of the old pods has less to move. The rebalancer runs from the thread which delivers the alarms, the worker with the lowest index of the application or [lavoratore-caposquadra](#lavoratore-caposquadra), and one member per application rebalances at a time, under a claim in Valkey. It needs the [index](#the-index-of-the-objects-of-each-member).

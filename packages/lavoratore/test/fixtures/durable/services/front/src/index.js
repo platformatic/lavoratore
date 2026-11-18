@@ -15,6 +15,9 @@ export default {
       // The binding uses the name the class had before being renamed
       case 'room':
         return Response.json({ messages: await env.ROOM.getByName(name).list() })
+      // The objects the Watt instance holds, asked to the application which hosts them
+      case 'list-objects':
+        return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:objects', {}))
       default:
         return new Response('Not Found', { status: 404 })
     }
