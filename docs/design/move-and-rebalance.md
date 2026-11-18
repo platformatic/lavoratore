@@ -388,7 +388,6 @@ left:
 - **Automated end-to-end tests against a cluster**: replacement and scale-up after an approval, lost promotion
   messages, and replacement pods during a retirement. So far a new version, scale-up and scale-down were run by
   hand on the local cluster of lavoratore-demo.
-- **Database transfer without a replica.**
 - **Rebalancing by load**, described below.
 
 ### Rebalancing by load
