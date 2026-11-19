@@ -1,35 +1,68 @@
 import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
 import { createTarget, kConditionalWritesUnsupported } from '../lib/targets.js'
 
-// A minimal S3: PUT, GET, HEAD and DELETE of objects, in memory. enforce chooses the conditional headers it obeys,
-// the others being accepted and ignored, as some S3-compatible stores do.
-async function startStore (t, enforce = { ifNoneMatch: true, ifMatch: true }) {
+// Single PUTs and multipart completions can enforce different preconditions.
+async function startStore (t, enforce = { ifNoneMatch: true, ifMatch: true }, multipart = enforce) {
   const objects = new Map()
   const requests = []
+  const uploads = new Map()
 
   const server = createServer(async (req, res) => {
-    const key = decodeURIComponent(new URL(req.url, 'http://store').pathname.slice(1))
+    const url = new URL(req.url, 'http://store')
+    const key = decodeURIComponent(url.pathname.slice(1))
+    const uploadId = url.searchParams.get('uploadId')
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
     const body = Buffer.concat(chunks)
     const current = objects.get(key)
-    requests.push({ method: req.method, key, ifNoneMatch: req.headers['if-none-match'] ?? null, ifMatch: req.headers['if-match'] ?? null })
+    requests.push({ method: req.method, key, uploadId, ifNoneMatch: req.headers['if-none-match'] ?? null, ifMatch: req.headers['if-match'] ?? null })
 
     const fail = (status, code) => {
       res.writeHead(status, { 'content-type': 'application/xml' })
       res.end(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>${code}</Code><Message>${code}</Message></Error>`)
     }
 
-    if (req.method === 'PUT') {
-      if (enforce.ifNoneMatch && req.headers['if-none-match'] === '*' && current) return fail(412, 'PreconditionFailed')
-      if (enforce.ifMatch && req.headers['if-match'] && req.headers['if-match'] !== current?.etag) return fail(412, 'PreconditionFailed')
+    const xml = data => {
+      res.writeHead(200, { 'content-type': 'application/xml' })
+      res.end(data)
+    }
 
-      const etag = `"${createHash('md5').update(body).digest('hex')}"`
-      objects.set(key, { body, etag })
+    if (req.method === 'POST' && url.searchParams.has('uploads')) {
+      const id = randomUUID()
+      uploads.set(id, null)
+      return xml(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`)
+    }
+
+    if (uploadId && !uploads.has(uploadId)) return fail(404, 'NoSuchUpload')
+
+    if (uploadId && req.method === 'PUT') {
+      uploads.set(uploadId, body)
+      res.writeHead(200, { etag: '"part"' })
+      return res.end()
+    }
+
+    if (uploadId && req.method === 'DELETE') {
+      uploads.delete(uploadId)
+      res.writeHead(204)
+      return res.end()
+    }
+
+    if (req.method === 'PUT' || (uploadId && req.method === 'POST')) {
+      const rules = uploadId ? multipart : enforce
+      if (rules.ifNoneMatch && req.headers['if-none-match'] === '*' && current) return fail(412, 'PreconditionFailed')
+      if (rules.ifMatch && req.headers['if-match'] && req.headers['if-match'] !== current?.etag) return fail(412, 'PreconditionFailed')
+
+      const data = uploadId ? uploads.get(uploadId) : body
+      const etag = `"${createHash('md5').update(data).digest('hex')}"`
+      objects.set(key, { body: data, etag })
+      if (uploadId) {
+        uploads.delete(uploadId)
+        return xml(`<CompleteMultipartUploadResult><ETag>${etag}</ETag></CompleteMultipartUploadResult>`)
+      }
       res.writeHead(200, { etag })
       return res.end()
     }
@@ -53,7 +86,7 @@ async function startStore (t, enforce = { ifNoneMatch: true, ifMatch: true }) {
   process.env.AWS_SECRET_ACCESS_KEY ??= 'test'
 
   const url = `s3://bucket/replicas?endpoint=${encodeURIComponent(`http://127.0.0.1:${server.address().port}`)}&region=us-east-1&forcePathStyle=true`
-  return { url, objects, requests }
+  return { url, objects, requests, uploads }
 }
 
 function keysOf (store) {
@@ -67,14 +100,16 @@ test('an S3 store which enforces conditional writes is accepted, and probed once
 
   await target.init()
 
-  // The probe is created, refused twice and removed
+  // Both operations must refuse a second create and a stale overwrite.
   const probes = store.requests.filter(request => request.key.includes('/.lavoratore/probes/'))
-  deepStrictEqual(probes.map(request => [request.method, request.ifNoneMatch, request.ifMatch !== null]), [
+  deepStrictEqual(probes.filter(request => request.ifNoneMatch || request.ifMatch).map(request => [request.method, request.ifNoneMatch, request.ifMatch !== null]), [
     ['PUT', '*', false],
     ['PUT', '*', false],
     ['PUT', null, true],
-    ['DELETE', null, false]
+    ['POST', '*', false],
+    ['POST', null, true]
   ])
+  strictEqual(store.uploads.size, 0)
   deepStrictEqual(keysOf(store), [])
 
   // Not again, by the next init or by a write
@@ -107,6 +142,21 @@ for (const [name, enforce, header] of [
     await rejects(target.commitCatalog('app', { version: 1 }, null), { code: kConditionalWritesUnsupported })
     await rejects(target.claimGeneration('app/ns/id/', 1n), { code: kConditionalWritesUnsupported })
     await rejects(target.deleteNamespace('app/ns/', 'tag'), { code: kConditionalWritesUnsupported })
+    deepStrictEqual(keysOf(store), [])
+  })
+}
+
+for (const [header, multipart] of [
+  ['If-None-Match', { ifNoneMatch: false, ifMatch: true }],
+  ['If-Match', { ifNoneMatch: true, ifMatch: false }]
+]) {
+  test(`a store enforcing PUT but ignoring multipart ${header} is refused`, async t => {
+    const store = await startStore(t, undefined, multipart)
+    const target = createTarget(store.url)
+    t.after(() => target.close())
+
+    await rejects(target.init(), { code: kConditionalWritesUnsupported, message: new RegExp(`${header} on CompleteMultipartUpload`) })
+    strictEqual(store.uploads.size, 0)
     deepStrictEqual(keysOf(store), [])
   })
 }

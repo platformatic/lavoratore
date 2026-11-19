@@ -70,7 +70,7 @@ Supported object properties:
     - **`maxMovesPerRound`**: The objects moved per round, for all the classes together. Default: `20`.
     - **`minMembers`**: The number of live instances below which nothing is rebalanced. Default: `2`.
     - **`cooldown`**: Milliseconds after a move during which the object is not moved again by the rebalancer. Default: `300000`.
-    - **`activeObjects`**: What balancing the Watt instances does with the objects in memory, whose move restores them from the replica and closes their WebSockets. `move` moves them after the others, `idle` leaves in place those with an event in flight or an open WebSocket, `keep` leaves them all in place. The objects of the instances which are draining, not promoted or of an older deployment always move. Default: `move`.
+    - **`activeObjects`**: What balancing the Watt instances does with the objects in memory, whose move restores them from the replica and closes their WebSockets. `move` moves them after the others, `idle` leaves in place those with an event in flight or an open WebSocket, `keep` leaves them all in place. The source checks activity again before each move. An object that becomes busy during handoff can still move. The objects of the instances which are draining, not promoted or of an older deployment always move. Default: `idle`.
   - **`limits`**: The limits of each object, which are those of SQLite-backed Durable Objects on Cloudflare by default (see [limits](durable-objects.md#limits)). `false` disables them all, and `null` disables one.
     - **`maxStorageBytes`**: Bytes of storage of an object. Default: 10 GiB.
     - **`maxValueBytes`**: Bytes of a key plus its value in the key-value API. Default: 2 MiB.

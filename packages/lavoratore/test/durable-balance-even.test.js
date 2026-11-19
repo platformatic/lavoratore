@@ -68,6 +68,37 @@ test('the moves of a round are shared by the namespaces', () => {
   ])
 })
 
+test('evacuations are planned for every namespace before any balance', () => {
+  // n1 only needs balancing, n2 has to leave a draining member: with one move, it goes to n2
+  const members = [member('a', { n1: 10 }), member('b', {}), member('c', { n2: 3 }, { draining: true })]
+  deepStrictEqual(plan(members, { maxMovesPerRound: 1 }), [{ from: 'c', to: 'a', keyId: 'n2', count: 1, evacuation: true }])
+
+  // With moves to spare, the evacuation is complete before the balance of n1 takes what is left
+  deepStrictEqual(plan(members, { maxMovesPerRound: 5 }), [
+    { from: 'c', to: 'a', keyId: 'n2', count: 2, evacuation: true },
+    { from: 'c', to: 'b', keyId: 'n2', count: 1, evacuation: true },
+    { from: 'a', to: 'b', keyId: 'n1', count: 2, evacuation: false }
+  ])
+})
+
+test('the namespace the plan starts from changes with the round', () => {
+  // Both namespaces need balancing and a round has one move: a source which moves nothing, i.e. one keeping its
+  // active objects in place, leaves the distribution as it is, and must not take the move of every round
+  const members = [member('a', { n1: 10, n2: 10 }), member('b', {})]
+  const first = keyId => [{ from: 'a', to: 'b', keyId, count: 1, evacuation: false }]
+
+  deepStrictEqual(plan(members, { maxMovesPerRound: 1 }), first('n1'))
+  deepStrictEqual(plan(members, { maxMovesPerRound: 1, round: 0 }), first('n1'))
+  deepStrictEqual(plan(members, { maxMovesPerRound: 1, round: 1 }), first('n2'))
+  deepStrictEqual(plan(members, { maxMovesPerRound: 1, round: 2 }), first('n1'))
+  deepStrictEqual(plan(members, { maxMovesPerRound: 1, round: 7 }), first('n2'))
+
+  // The same for evacuations, which a source can refuse too
+  const draining = [member('a', { n1: 2, n2: 2 }, { draining: true }), member('b', {})]
+  deepStrictEqual(plan(draining, { maxMovesPerRound: 1, round: 0 }), [{ from: 'a', to: 'b', keyId: 'n1', count: 1, evacuation: true }])
+  deepStrictEqual(plan(draining, { maxMovesPerRound: 1, round: 1 }), [{ from: 'a', to: 'b', keyId: 'n2', count: 1, evacuation: true }])
+})
+
 test('the options are validated', () => {
   throws(() => plan([], { tolerance: -1 }), TypeError)
   throws(() => plan([], { maxMovesPerRound: 0 }), TypeError)

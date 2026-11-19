@@ -1,6 +1,6 @@
-import { deepStrictEqual } from 'node:assert'
+import { deepStrictEqual, strictEqual } from 'node:assert'
 import { test } from 'node:test'
-import { selectObjects } from '../lib/durable/balance/select.js'
+import { isMovable, selectObjects } from '../lib/durable/balance/select.js'
 
 // Six objects of a member: two not in memory, two idle, one with an event in flight and one with an open WebSocket
 const owned = ['busy', 'evicted-b', 'idle-new', 'socket', 'evicted-a', 'idle-old']
@@ -19,8 +19,8 @@ function select (options) {
 test('the objects not in memory go first, then the idle ones by least recent use, then the busy ones', () => {
   deepStrictEqual(select({ count: 6 }), { selected: ['evicted-a', 'evicted-b', 'idle-old', 'idle-new', 'socket', 'busy'], skipped: 0, kept: 0 })
   deepStrictEqual(select({ count: 3 }).selected, ['evicted-a', 'evicted-b', 'idle-old'])
-  // By default a move which balances the members moves them all, as an evacuation does
-  deepStrictEqual(select({ count: 6, evacuation: false }).selected.length, 6)
+  deepStrictEqual(select({ count: 6, evacuation: false }), { selected: ['evicted-a', 'evicted-b', 'idle-old', 'idle-new'], skipped: 0, kept: 2 })
+  deepStrictEqual(select({ count: 6, evacuation: false, activeObjects: 'move' }).selected, ['evicted-a', 'evicted-b', 'idle-old', 'idle-new', 'socket', 'busy'])
 })
 
 test('the objects being moved and those moved within the cooldown are never chosen', () => {
@@ -45,4 +45,27 @@ test('an evacuation moves every object whatever the setting', () => {
   for (const activeObjects of ['move', 'idle', 'keep']) {
     deepStrictEqual(select({ count: 6, evacuation: true, activeObjects }), { selected: ['evicted-a', 'evicted-b', 'idle-old', 'idle-new', 'socket', 'busy'], skipped: 0, kept: 0 })
   }
+})
+
+test('an object is checked again as its move begins', () => {
+  const idle = { inflight: 0, webSockets: 0, lastUsed: 10, moving: false }
+  const balance = activeObjects => ({ evacuation: false, activeObjects })
+
+  // Not in memory anymore, or still: movable in every mode
+  for (const activeObjects of ['move', 'idle', 'keep']) {
+    strictEqual(isMovable(undefined, balance(activeObjects)), true)
+  }
+
+  // Activated since it was chosen
+  strictEqual(isMovable(idle, balance('keep')), false)
+  strictEqual(isMovable(idle, balance('idle')), true)
+
+  // A WebSocket accepted, or an event started, since it was chosen
+  strictEqual(isMovable({ ...idle, webSockets: 1 }, balance('idle')), false)
+  strictEqual(isMovable({ ...idle, inflight: 1 }, balance('idle')), false)
+  strictEqual(isMovable({ ...idle, inflight: 1 }, balance('move')), true)
+
+  // An evacuation moves it whatever happened, and nothing moves an object being moved
+  strictEqual(isMovable({ ...idle, inflight: 1, webSockets: 1 }, { evacuation: true, activeObjects: 'keep' }), true)
+  strictEqual(isMovable({ ...idle, moving: true }, { evacuation: true, activeObjects: 'move' }), false)
 })

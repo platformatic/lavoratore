@@ -13,15 +13,17 @@
 //
 // Returns { selected, skipped, kept }: the keys to move, how many objects could not be chosen at all, and how many
 // were left in place for being in memory, among those the count asked for.
+//
+// The choice is made once for the objects of a request, from their activity at that time. The member checks each
+// object again with isMovable() as its move begins, since the moves before it take time; an object which becomes
+// active during its own move still moves. So "idle" and "keep" are what the rebalancer aims for, not a guarantee.
 export const activeObjectsModes = ['move', 'idle', 'keep']
 
 const kInactive = 0
 const kIdle = 1
 const kBusy = 2
 
-function rankOf (activity, objectKey) {
-  const active = activity.get(objectKey)
-
+function rankOfEntry (active) {
   if (!active) {
     return kInactive
   }
@@ -29,18 +31,31 @@ function rankOf (activity, objectKey) {
   return active.inflight === 0 && active.webSockets === 0 ? kIdle : kBusy
 }
 
-export function selectObjects ({ owned, activity, recent, count, evacuation = true, activeObjects = 'move' }) {
+function rankOf (activity, objectKey) {
+  return rankOfEntry(activity.get(objectKey))
+}
+
+function highestRank ({ evacuation = true, activeObjects = 'idle' }) {
+  if (evacuation) {
+    return kBusy
+  }
+
+  return activeObjects === 'keep' ? kInactive : activeObjects === 'idle' ? kIdle : kBusy
+}
+
+// Whether an object can be moved now, from its entry in the activity of the member, undefined when it is not in memory
+export function isMovable (active, limits) {
+  return !active?.moving && rankOfEntry(active) <= highestRank(limits)
+}
+
+export function selectObjects ({ owned, activity, recent, count, evacuation = true, activeObjects = 'idle' }) {
   const candidates = owned.filter(objectKey => !recent.has(objectKey) && !activity.get(objectKey)?.moving)
 
   candidates.sort((a, b) => {
     return rankOf(activity, a) - rankOf(activity, b) || (activity.get(a)?.lastUsed ?? 0) - (activity.get(b)?.lastUsed ?? 0) || a.localeCompare(b)
   })
 
-  let highest = kBusy
-
-  if (!evacuation) {
-    highest = activeObjects === 'keep' ? kInactive : activeObjects === 'idle' ? kIdle : kBusy
-  }
+  const highest = highestRank({ evacuation, activeObjects })
 
   const wanted = candidates.slice(0, count)
   const selected = wanted.filter(objectKey => rankOf(activity, objectKey) <= highest)

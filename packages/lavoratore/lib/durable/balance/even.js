@@ -16,9 +16,12 @@
 //    mean * (1 - tolerance), the most loaded to the least loaded, as long as the two differ by more than one object, so
 //    that two rounds never move an object back and forth.
 //
+// The first pass runs for every namespace before the second runs for any, and both visit the namespaces from one which
+// changes with round, the number of the round: see plan().
+//
 // A namespace whose only eligible host is the member holding its objects is left alone. The policy chooses counts, not
 // objects: the source picks the objects to move, see Rebalancer.
-export const defaults = { tolerance: 0.2, maxMovesPerRound: 20 }
+export const defaults = { tolerance: 0.2, maxMovesPerRound: 20, round: 0 }
 
 function hosts (member, keyId) {
   return member.namespaces === null || member.namespaces === undefined || member.namespaces.includes(keyId)
@@ -49,10 +52,10 @@ function byLoad (loads, ascending) {
 }
 
 export function plan (members, options = {}) {
-  const { tolerance, maxMovesPerRound } = { ...defaults, ...options }
+  const { tolerance, maxMovesPerRound, round } = { ...defaults, ...options }
 
-  if (!(tolerance >= 0) || !(Number.isInteger(maxMovesPerRound) && maxMovesPerRound > 0)) {
-    throw new TypeError('The tolerance of the "even" policy must be a non-negative number, and maxMovesPerRound a positive integer.')
+  if (!(tolerance >= 0) || !(Number.isInteger(maxMovesPerRound) && maxMovesPerRound > 0) || !Number.isInteger(round)) {
+    throw new TypeError('The tolerance of the "even" policy must be a non-negative number, maxMovesPerRound a positive integer and round an integer.')
   }
 
   const keyIds = new Set()
@@ -65,6 +68,23 @@ export function plan (members, options = {}) {
     }
   }
 
+  // The namespaces are visited from one which changes with the round. The moves planned are requests: a source can
+  // refuse them, or leave its active objects in place, and the policy only sees the same distribution again at the next
+  // round. Always starting from the same namespace would let one which makes no progress take the moves of every round.
+  const sorted = Array.from(keyIds).sort()
+  const start = sorted.length === 0 ? 0 : ((round % sorted.length) + sorted.length) % sorted.length
+  const order = sorted.slice(start).concat(sorted.slice(0, start))
+
+  const namespaces = order.map(keyId => {
+    const targets = targetsOf(members, keyId)
+    return {
+      keyId,
+      targets,
+      targetIds: new Set(targets.map(member => member.memberId)),
+      loads: new Map(members.map(member => [member.memberId, member.objects?.[keyId] ?? 0]))
+    }
+  })
+
   const moves = new Map()
   let budget = maxMovesPerRound
 
@@ -76,16 +96,13 @@ export function plan (members, options = {}) {
     moves.set(key, entry)
   }
 
-  for (const keyId of Array.from(keyIds).sort()) {
+  // Pass 1, for every namespace before any balance: the members which are not targets give everything away, the most
+  // loaded first. A member which has to be emptied does not wait for the balance of another namespace.
+  for (const { keyId, targets, targetIds, loads } of namespaces) {
     if (budget === 0) {
       break
     }
 
-    const targets = targetsOf(members, keyId)
-    const targetIds = new Set(targets.map(member => member.memberId))
-    const loads = new Map(members.map(member => [member.memberId, member.objects?.[keyId] ?? 0]))
-
-    // Pass 1: the members which are not targets give everything away, the most loaded first
     const sources = members.filter(member => !targetIds.has(member.memberId) && loads.get(member.memberId) > 0).sort(byLoad(loads, false))
 
     for (const source of sources) {
@@ -98,8 +115,14 @@ export function plan (members, options = {}) {
         budget--
       }
     }
+  }
 
-    // Pass 2: the targets even out
+  // Pass 2: the targets even out, counting what the first pass gives them
+  for (const { keyId, targets, loads } of namespaces) {
+    if (budget === 0) {
+      break
+    }
+
     if (targets.length < 2) {
       continue
     }
@@ -110,9 +133,9 @@ export function plan (members, options = {}) {
     const low = mean * (1 - tolerance)
 
     while (budget > 0) {
-      const sorted = targets.slice().sort(byLoad(loads, false))
-      const most = sorted[0]
-      const least = sorted[sorted.length - 1]
+      const ranked = targets.slice().sort(byLoad(loads, false))
+      const most = ranked[0]
+      const least = ranked[ranked.length - 1]
       const difference = loads.get(most.memberId) - loads.get(least.memberId)
 
       if (!(loads.get(most.memberId) > high && loads.get(least.memberId) < low && difference > 1)) {

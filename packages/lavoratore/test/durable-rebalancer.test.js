@@ -88,6 +88,23 @@ test('a round asks the sources for the moves the policy plans', async () => {
   deepStrictEqual(await failing.round(), { status: 'moved', members: 2, planned: 4, moved: 0, refused: 0, failed: 4, kept: 0 })
 })
 
+test('a namespace with protected objects does not consume every round', async () => {
+  const requested = []
+  const rebalancer = new Rebalancer({
+    registry: fakeRegistry({ a: { objects: { first: 4, second: 4 } }, b: {} }),
+    logger,
+    options: { ...options, maxMovesPerRound: 1 },
+    requestMoves: async ({ keyId, count }) => {
+      requested.push(keyId)
+      return { moved: 0, refused: 0, failed: 0, kept: count }
+    }
+  })
+
+  await rebalancer.round()
+  await rebalancer.round()
+  deepStrictEqual(requested, ['first', 'second'])
+})
+
 test('a round which loses its claim stops asking for moves', async () => {
   // Two namespaces, two moves: the claim is renewed before each, and the second renewal fails
   const registry = fakeRegistry({ a: { objects: { n1: 10, n2: 10 } }, b: { objects: {} } }, { renewable: 1 })

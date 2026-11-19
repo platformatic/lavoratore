@@ -128,7 +128,7 @@ for (const [activeObjects, expected] of [['idle', { moved: 2, kept: 2 }], ['keep
     ok(await waitFor(() => registry.indexReady()), 'The index was not built')
     const [busy, socket, ...idle] = names
     const slow = call(a, `/counter/${busy}/slow?ms=4000`)
-    const ws = await connectWebSocket(t, `${a.url}/socket/${socket}`)
+    const ws = await connectWebSocket(t, `${a.url}/socket/${socket}?hibernate=1`)
     deepStrictEqual((await ws.json('hello')).member, a.memberId)
     await sleep(200)
 

@@ -184,10 +184,10 @@ export const durableObjects = {
             minMembers: { description: 'The number of live instances below which nothing is rebalanced.', type: 'integer', minimum: 1, default: 2 },
             cooldown: { description: 'Milliseconds after a move during which the object is not moved again by the rebalancer.', type: 'integer', minimum: 0, default: 300000 },
             activeObjects: {
-              description: 'What balancing the instances does with the objects in memory, whose move restores them from the replica and closes their WebSockets: "move" moves them after the others, "idle" leaves in place those with an event in flight or an open WebSocket, "keep" leaves them all in place. The objects of the instances which are draining, not promoted or of an older deployment always move.',
+              description: 'During ordinary balancing, the default mode ("idle") skips objects with an event in flight or an open WebSocket. "keep" skips all objects in memory. "move" also allows busy objects to move. The source rechecks activity before each move. An object that becomes busy during handoff can still move. Evacuation ignores this setting.',
               type: 'string',
               enum: ['move', 'idle', 'keep'],
-              default: 'move'
+              default: 'idle'
             }
           },
           additionalProperties: false

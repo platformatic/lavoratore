@@ -1,10 +1,14 @@
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
-  S3Client
+  S3Client,
+  UploadPartCommand
 } from '@aws-sdk/client-s3'
 import { randomUUID } from 'node:crypto'
 import { PgReplicaClient } from '@platformatic/sqlite-js-stream-pg'
@@ -31,10 +35,6 @@ const probesPrefix = '.lavoratore/probes'
 
 // An ETag no object has: a write conditional on it must be refused
 const unknownETag = '"00000000000000000000000000000000"'
-
-function isPreconditionFailure (err) {
-  return statusOf(err) === 412 || statusOf(err) === 409
-}
 
 // The deletions made through the catalog of the namespaces have tags starting with this. Their namespaces are never
 // created again, so activations under them are refused. Deletions made by migrations are not: a migration can create a
@@ -372,30 +372,40 @@ export class S3Target {
 
   async #probeConditionalWrites () {
     const key = joinKey(this.#prefix, probesPrefix, randomUUID())
-    const put = condition => this.#client.send(new PutObjectCommand({ Bucket: this.#bucket, Key: key, Body: 'probe', ContentType: 'text/plain', ...condition }))
-    const unsupported = header => {
+    const location = { Bucket: this.#bucket, Key: key }
+    const expectRefusal = async (command, header) => {
+      try {
+        await this.#client.send(command)
+      } catch (err) {
+        if (statusOf(err) === 412) return
+        throw err
+      }
+
       const store = this.#endpoint ? `The S3-compatible store at ${this.#endpoint}` : 'The S3 store'
-      const error = new Error(`${store} does not enforce conditional writes (${header}) on the bucket "${this.#bucket}": it cannot be used as a replica of Durable Objects, since a former owner of an object could overwrite the data of the new one.`)
+      const error = new Error(`${store} does not enforce ${header} on ${command.constructor.name.replace(/Command$/, '')} in the bucket "${this.#bucket}": it cannot safely store Durable Object replicas.`)
       error.code = kConditionalWritesUnsupported
-      return error
+      throw error
     }
 
     try {
-      await put({ IfNoneMatch: '*' })
+      await this.#client.send(new PutObjectCommand({ ...location, Body: 'probe', IfNoneMatch: '*' }))
+      const conditions = [['If-None-Match', { IfNoneMatch: '*' }], ['If-Match', { IfMatch: unknownETag }]]
 
-      // The object exists now: creating it again must be refused, and so must replacing another version of it
-      for (const [header, condition] of [['If-None-Match', { IfNoneMatch: '*' }], ['If-Match', { IfMatch: unknownETag }]]) {
+      for (const [header, condition] of conditions) {
+        await expectRefusal(new PutObjectCommand({ ...location, Body: 'probe', ...condition }), header)
+      }
+
+      // A failed completion may consume the upload. Use a fresh one-part upload for each condition.
+      for (const [header, condition] of conditions) {
+        const { UploadId } = await this.#client.send(new CreateMultipartUploadCommand(location))
+        const upload = { ...location, UploadId }
         try {
-          await put(condition)
-        } catch (err) {
-          if (isPreconditionFailure(err)) {
-            continue
-          }
-
-          throw err
+          const { ETag } = await this.#client.send(new UploadPartCommand({ ...upload, PartNumber: 1, Body: 'probe' }))
+          const part = { PartNumber: 1, ETag }
+          await expectRefusal(new CompleteMultipartUploadCommand({ ...upload, MultipartUpload: { Parts: [part] }, ...condition }), header)
+        } finally {
+          await this.#client.send(new AbortMultipartUploadCommand(upload)).catch(() => {})
         }
-
-        throw unsupported(header)
       }
     } finally {
       // Best effort: a probe left behind is a few bytes under its own prefix

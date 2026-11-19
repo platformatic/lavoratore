@@ -43,6 +43,8 @@ export class Rebalancer {
   #registry
   #logger
   #options
+  // The rounds planned by this thread, which rotate the namespace the policy starts from
+  #rounds = 0
   #requestMoves
   #isLeader
   #plan
@@ -130,7 +132,7 @@ export class Rebalancer {
       return { status: 'claimed' }
     }
 
-    const moves = this.#plan(members, { tolerance, maxMovesPerRound })
+    const moves = this.#plan(members, { tolerance, maxMovesPerRound, round: this.#rounds++ })
 
     if (moves.length === 0) {
       return { status: 'balanced', members: members.length }
