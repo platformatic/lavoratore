@@ -177,12 +177,13 @@ export const durableObjects = {
           type: 'object',
           properties: {
             enabled: { description: 'Whether the objects are rebalanced. Defaults to true with "storage.replica".', type: 'boolean', default: true },
-            policy: { description: 'The policy which plans the moves.', type: 'string', enum: ['even'], default: 'even' },
+            policy: { description: 'The policy which plans the moves: "even" spreads the objects of each class by their number, "load" also spreads the load of the objects in use, i.e. the CPU time of their events.', type: 'string', enum: ['even', 'load'], default: 'even' },
             interval: { description: 'Milliseconds between two rounds of moves.', type: 'integer', minimum: 100, default: 30000 },
             tolerance: { description: 'The share of the mean number of objects per instance within which the instances are left alone.', type: 'number', minimum: 0, default: 0.2 },
             maxMovesPerRound: { description: 'The objects moved per round, for all the classes together.', type: 'integer', minimum: 1, default: 20 },
             minMembers: { description: 'The number of live instances below which nothing is rebalanced.', type: 'integer', minimum: 1, default: 2 },
             cooldown: { description: 'Milliseconds after a move during which the object is not moved again by the rebalancer.', type: 'integer', minimum: 0, default: 300000 },
+            minLoad: { description: 'With the "load" policy, the difference of load between two instances, in cores, below which they are left alone.', type: 'number', minimum: 0, default: 0.05 },
             activeObjects: {
               description: 'During ordinary balancing, the default mode ("idle") skips objects with an event in flight or an open WebSocket. "keep" skips all objects in memory. "move" also allows busy objects to move. The source rechecks activity before each move. An object that becomes busy during handoff can still move. Evacuation ignores this setting.',
               type: 'string',

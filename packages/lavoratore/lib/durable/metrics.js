@@ -67,6 +67,19 @@ export function createMetrics (prometheus) {
     }
   })
 
+  metric(client.Gauge, {
+    name: 'lavoratore_do_cpu_load',
+    help: 'CPU time of the events of the active Durable Object instances per unit of time, in cores, averaged over a minute.',
+    labelNames: ['namespace'],
+    collect () {
+      this.reset()
+
+      for (const instance of getInstances()) {
+        this.inc({ namespace: instance.record.className }, instance.sampleLoad())
+      }
+    }
+  })
+
   const activations = metric(client.Counter, {
     name: 'lavoratore_do_activations_total',
     help: 'Number of Durable Object activations.',

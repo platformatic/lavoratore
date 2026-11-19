@@ -71,6 +71,8 @@ export default {
           return Response.json(await env.COUNTER.getByName(name).increment())
         case 'counter/read':
           return Response.json(await env.COUNTER.getByName(name).read())
+        case 'counter/burn':
+          return Response.json(await env.COUNTER.getByName(name).burn(Number(url.searchParams.get('ms') ?? 100)))
         case 'counter/slow':
           return Response.json(await env.COUNTER.getByName(name).slow(Number(url.searchParams.get('ms') ?? 3000)))
         case 'counter/closes':

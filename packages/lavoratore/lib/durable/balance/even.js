@@ -51,13 +51,9 @@ function byLoad (loads, ascending) {
   }
 }
 
-export function plan (members, options = {}) {
-  const { tolerance, maxMovesPerRound, round } = { ...defaults, ...options }
-
-  if (!(tolerance >= 0) || !(Number.isInteger(maxMovesPerRound) && maxMovesPerRound > 0) || !Number.isInteger(round)) {
-    throw new TypeError('The tolerance of the "even" policy must be a non-negative number, maxMovesPerRound a positive integer and round an integer.')
-  }
-
+// The state of a plan: the namespaces in the order they are visited, each with the members which can receive its
+// objects and the objects placed on each member, the moves planned so far and the moves left for the round
+export function createPlan (members, { maxMovesPerRound, round }) {
   const keyIds = new Set()
 
   for (const member of members) {
@@ -86,40 +82,56 @@ export function plan (members, options = {}) {
   })
 
   const moves = new Map()
-  let budget = maxMovesPerRound
 
-  // A member is a source of the first pass or a target, so the moves between two members are of one pass
-  const move = (from, to, keyId, evacuation) => {
-    const key = `${from}\n${to}\n${keyId}`
-    const entry = moves.get(key) ?? { from, to, keyId, count: 0, evacuation }
-    entry.count++
-    moves.set(key, entry)
+  return {
+    members,
+    namespaces,
+    budget: maxMovesPerRound,
+    // The moves of a kind between two members for a namespace are one move, with their count. A move which is not
+    // charged does not take from the moves of the round: see the pass by load of the "load" policy.
+    move (from, to, keyId, kind, count = 1, charged = true) {
+      const key = `${from}\n${to}\n${keyId}\n${kind}`
+      const entry = moves.get(key) ?? { from, to, keyId, count: 0, evacuation: kind === 'evacuation' }
+      entry.count += count
+      moves.set(key, entry)
+
+      if (charged) {
+        this.budget -= count
+      }
+
+      return entry
+    },
+    moves: () => Array.from(moves.values())
   }
+}
 
-  // Pass 1, for every namespace before any balance: the members which are not targets give everything away, the most
-  // loaded first. A member which has to be emptied does not wait for the balance of another namespace.
-  for (const { keyId, targets, targetIds, loads } of namespaces) {
-    if (budget === 0) {
+// Pass 1, for every namespace before any balance: the members which are not targets give everything away, the most
+// loaded first. A member which has to be emptied does not wait for the balance of another namespace.
+export function planEvacuation (state) {
+  for (const { keyId, targets, targetIds, loads } of state.namespaces) {
+    if (state.budget === 0) {
       break
     }
 
-    const sources = members.filter(member => !targetIds.has(member.memberId) && loads.get(member.memberId) > 0).sort(byLoad(loads, false))
+    const sources = state.members.filter(member => !targetIds.has(member.memberId) && loads.get(member.memberId) > 0).sort(byLoad(loads, false))
 
     for (const source of sources) {
       // Without a target, the objects stay where they are: the drain of the member reports them as blocked
-      while (budget > 0 && loads.get(source.memberId) > 0 && targets.length > 0) {
+      while (state.budget > 0 && loads.get(source.memberId) > 0 && targets.length > 0) {
         const target = targets.slice().sort(byLoad(loads, true))[0]
         loads.set(source.memberId, loads.get(source.memberId) - 1)
         loads.set(target.memberId, loads.get(target.memberId) + 1)
-        move(source.memberId, target.memberId, keyId, true)
-        budget--
+        state.move(source.memberId, target.memberId, keyId, 'evacuation')
       }
     }
   }
+}
 
-  // Pass 2: the targets even out, counting what the first pass gives them
-  for (const { keyId, targets, loads } of namespaces) {
-    if (budget === 0) {
+// Pass 2: the targets even out their objects, counting what the first pass gives them. With cold, for the "load"
+// policy, the moves carry a load of zero: their sources give only the objects without load.
+export function planBalance (state, tolerance, { cold = false } = {}) {
+  for (const { keyId, targets, loads } of state.namespaces) {
+    if (state.budget === 0) {
       break
     }
 
@@ -132,7 +144,7 @@ export function plan (members, options = {}) {
     const high = mean * (1 + tolerance)
     const low = mean * (1 - tolerance)
 
-    while (budget > 0) {
+    while (state.budget > 0) {
       const ranked = targets.slice().sort(byLoad(loads, false))
       const most = ranked[0]
       const least = ranked[ranked.length - 1]
@@ -144,10 +156,28 @@ export function plan (members, options = {}) {
 
       loads.set(most.memberId, loads.get(most.memberId) - 1)
       loads.set(least.memberId, loads.get(least.memberId) + 1)
-      move(most.memberId, least.memberId, keyId, false)
-      budget--
+      const move = state.move(most.memberId, least.memberId, keyId, 'balance')
+
+      if (cold) {
+        move.load = 0
+      }
     }
   }
+}
 
-  return Array.from(moves.values())
+export function validate ({ tolerance, maxMovesPerRound, round }, policy) {
+  if (!(tolerance >= 0) || !(Number.isInteger(maxMovesPerRound) && maxMovesPerRound > 0) || !Number.isInteger(round)) {
+    throw new TypeError(`The tolerance of the "${policy}" policy must be a non-negative number, maxMovesPerRound a positive integer and round an integer.`)
+  }
+}
+
+export function plan (members, options = {}) {
+  const { tolerance, maxMovesPerRound, round } = { ...defaults, ...options }
+  validate({ tolerance, maxMovesPerRound, round }, 'even')
+
+  const state = createPlan(members, { maxMovesPerRound, round })
+  planEvacuation(state)
+  planBalance(state, tolerance)
+
+  return state.moves()
 }
