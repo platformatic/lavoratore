@@ -46,8 +46,10 @@ export async function getFreePort () {
   throw new Error('No free port found')
 }
 
-export async function call (member, path) {
-  const { statusCode, body } = await request(member.url + path, { signal: AbortSignal.timeout(30000) })
+// With keepAlive false the connection is closed with the response, for the calls in flight while a member stops: left
+// open, it would hold the server of the member until the client drops it, seconds later
+export async function call (member, path, { keepAlive = true } = {}) {
+  const { statusCode, body } = await request(member.url + path, { signal: AbortSignal.timeout(30000), reset: !keepAlive })
   const text = await body.text()
 
   // A response which is not JSON, i.e. an empty one from a member which is stopping, is reported with its status
@@ -99,7 +101,7 @@ export async function createCluster (t, fixture = 'durable-cluster') {
   })
 
   // Restarting a member with the same options keeps its identity, address and storage
-  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000, drainTimeout = 10000, rebalance = false, rebalanceInterval = 2000, activeObjects = 'idle', promoted = true, deployment = null } = {}) {
+  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000, drainTimeout = 10000, rebalance = false, rebalanceInterval = 2000, activeObjects = 'idle', policy = 'even', promoted = true, deployment = null } = {}) {
     port ??= await getFreePort()
 
     if (!storage) {
@@ -124,6 +126,7 @@ export async function createCluster (t, fixture = 'durable-cluster') {
         PLT_TESTS_REBALANCE: String(rebalance),
         PLT_TESTS_REBALANCE_INTERVAL: String(rebalanceInterval),
         PLT_TESTS_REBALANCE_ACTIVE_OBJECTS: activeObjects,
+        PLT_TESTS_REBALANCE_POLICY: policy,
         PLT_TESTS_PROMOTED: String(promoted)
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc']
@@ -232,6 +235,7 @@ export async function runCommand (t, member, cluster, name, args, { fixture = 'd
     PLT_TESTS_REBALANCE: 'false',
     PLT_TESTS_REBALANCE_INTERVAL: '2000',
     PLT_TESTS_REBALANCE_ACTIVE_OBJECTS: 'idle',
+    PLT_TESTS_REBALANCE_POLICY: 'even',
     PLT_TESTS_PROMOTED: 'true',
     PLT_TESTS_WORKERS: '2',
     ...env

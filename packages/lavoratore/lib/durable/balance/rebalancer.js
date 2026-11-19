@@ -1,7 +1,13 @@
 import { ensureLoggableError } from '@platformatic/foundation'
 import { plan as even } from './even.js'
+import { plan as load, usesLoads } from './load.js'
 
-const policies = { even }
+const policies = { even, load }
+// The policies which plan from the load of the members, which the rebalancer asks them for
+const loadPolicies = new Set(usesLoads ? ['load'] : [])
+// The longest wait for the load of a member
+const kLoadsTimeout = 5000
+const kTimedOut = Symbol('timedOut')
 
 // The members of the application as the policies see them, see even.js: the live members with their records and the
 // objects placed on each, counted by namespace from its owned set
@@ -45,7 +51,11 @@ export class Rebalancer {
   #options
   // The rounds planned by this thread, which rotate the namespace the policy starts from
   #rounds = 0
+  // The requests of the load of the members which did not answer yet, by member
+  #pendingLoads = new Map()
   #requestMoves
+  #requestLoads
+  #usesLoads
   #isLeader
   #plan
   #owner
@@ -53,7 +63,7 @@ export class Rebalancer {
   #running
   #closed
 
-  constructor ({ registry, logger, options, requestMoves, isLeader = () => true }) {
+  constructor ({ registry, logger, options, requestMoves, requestLoads = null, isLeader = () => true }) {
     const policy = policies[options.policy]
 
     if (!policy) {
@@ -64,6 +74,13 @@ export class Rebalancer {
     this.#logger = logger
     this.#options = options
     this.#requestMoves = requestMoves
+    this.#requestLoads = requestLoads
+    this.#usesLoads = loadPolicies.has(options.policy)
+
+    if (this.#usesLoads && !requestLoads) {
+      throw new TypeError(`The rebalance policy "${options.policy}" needs the load of the members.`)
+    }
+
     this.#isLeader = isLeader
     this.#plan = policy
     this.#owner = `${process.pid}-${Math.random().toString(36).slice(2)}`
@@ -109,7 +126,7 @@ export class Rebalancer {
   // it, since that member plans from the current distribution, and the source stops too, since it checks the claim
   // before each move. Such a round reports "lost".
   async round () {
-    const { interval, minMembers, tolerance, maxMovesPerRound } = this.#options
+    const { interval, minMembers, tolerance, maxMovesPerRound, minLoad } = this.#options
 
     if (!this.#isLeader()) {
       return { status: 'follower' }
@@ -132,7 +149,21 @@ export class Rebalancer {
       return { status: 'claimed' }
     }
 
-    const moves = this.#plan(members, { tolerance, maxMovesPerRound, round: this.#rounds++ })
+    // A member which cannot report its load, i.e. one which runs a version of Lavoratore without it or which went away
+    // meanwhile, has none: the policy leaves it out of the moves by load
+    // The claim is renewed meanwhile, and a member which does not answer in time has no load either: the evacuations
+    // need none of this, and must not wait for a member which is slow or gone.
+    if (this.#usesLoads) {
+      let lost = false
+      await this.#whileRenewing(claimTtl, () => Promise.all(members.map(member => this.#readLoads(member, interval))), () => { lost = true })
+
+      if (lost) {
+        this.#logger.warn({ members: members.length }, 'The claim of the rebalancing was lost while reading the load of the members: no move is made.')
+        return { status: 'lost', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0, kept: 0 }
+      }
+    }
+
+    const moves = this.#plan(members, { tolerance, maxMovesPerRound, round: this.#rounds++, ...(minLoad === undefined ? {} : { minLoad }) })
 
     if (moves.length === 0) {
       return { status: 'balanced', members: members.length }
@@ -140,8 +171,51 @@ export class Rebalancer {
 
     const result = { status: 'moved', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0, kept: 0 }
 
-    for (const move of moves) {
+    if (this.#usesLoads) {
+      // The load asked to the sources, and the load of the objects they moved for it
+      result.plannedLoad = 0
+      result.movedLoad = 0
+    }
+
+    // The moves of the round are counted as they are made: a source asked for some of its load moves fewer objects than
+    // it could, and none when they are in use, and the moves it did not make are left for the ones planned after it
+    let remaining = maxMovesPerRound
+    // The objects the moves by load took off a member, and brought to another, by namespace: the moves by count were
+    // planned from the same objects, so what already moved is not asked again
+    const left = new Map()
+    const arrived = new Map()
+
+    for (const planned of moves) {
+      if (remaining <= 0) {
+        break
+      }
+
+      let count = planned.count
+      const source = `${planned.from}\n${planned.keyId}`
+      const target = `${planned.to}\n${planned.keyId}`
+      const byLoad = planned.load > 0
+
+      // What a move by load already moved is taken off first, then what is left is cut to the moves left in the round:
+      // the other way round, the same objects would be counted twice against the round
+      if (!planned.evacuation && !byLoad) {
+        const settled = Math.min(count, Math.max(left.get(source) ?? 0, arrived.get(target) ?? 0))
+        left.set(source, Math.max((left.get(source) ?? 0) - settled, 0))
+        arrived.set(target, Math.max((arrived.get(target) ?? 0) - settled, 0))
+        count -= settled
+      }
+
+      count = Math.min(count, remaining)
+
+      if (count === 0) {
+        continue
+      }
+
+      const move = count === planned.count ? planned : { ...planned, count }
       result.planned += move.count
+
+      if (byLoad) {
+        result.plannedLoad += move.load
+      }
 
       if (!(await this.#registry.renewRebalance(this.#owner, claimTtl))) {
         result.status = 'lost'
@@ -154,11 +228,19 @@ export class Rebalancer {
       try {
         const outcome = await this.#whileRenewing(claimTtl, () => this.#requestMoves({ ...move, owner: this.#owner }), () => { lost = true })
         result.moved += outcome.moved
+        remaining -= outcome.moved
         result.refused += outcome.refused
         result.failed += outcome.failed
         // The active objects a source left in place, see placement.rebalance.activeObjects; a source which predates it
         // reports none
         result.kept += outcome.kept ?? 0
+
+        if (byLoad) {
+          result.movedLoad += outcome.load ?? 0
+          left.set(source, (left.get(source) ?? 0) + outcome.moved)
+          arrived.set(target, (arrived.get(target) ?? 0) + outcome.moved)
+        }
+
         lost ||= outcome.lost > 0
       } catch (err) {
         this.#logger.warn({ err: ensureLoggableError(err), ...move }, 'Cannot move Durable Objects between members.')
@@ -180,6 +262,57 @@ export class Rebalancer {
   }
 
   // Runs fn while renewing the claim every third of its TTL, and calls onLost when a renewal finds the claim lost
+  // Reads the load of a member into it, null when the member cannot tell or does not answer within a third of the
+  // interval, 5 seconds at most
+  async #readLoads (member, interval) {
+    let timer
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => resolve(null), Math.min(kLoadsTimeout, Math.max(Math.floor(interval / 3), 100)))
+      timer.unref()
+    })
+
+    // A request which did not answer in time is not made again, nor awaited again: until it settles, the member has no
+    // load, at once. A member which never answers thus holds one request, with one handler, and the rounds which follow
+    // do not wait for it.
+    let pending = this.#pendingLoads.get(member.memberId)
+
+    if (pending?.timedOut) {
+      clearTimeout(timer)
+      member.loads = null
+      return
+    }
+
+    if (!pending) {
+      pending = { request: this.#requestLoads({ from: member.memberId }), timedOut: false }
+      this.#pendingLoads.set(member.memberId, pending)
+
+      const settle = () => {
+        if (this.#pendingLoads.get(member.memberId) === pending) {
+          this.#pendingLoads.delete(member.memberId)
+        }
+      }
+
+      pending.request.then(settle, settle)
+    }
+
+    try {
+      const loads = await Promise.race([pending.request, timeout.then(() => kTimedOut)])
+
+      if (loads === kTimedOut) {
+        pending.timedOut = true
+        member.loads = null
+        this.#logger.debug({ memberId: member.memberId }, 'A member did not report its load in time.')
+      } else {
+        member.loads = loads
+      }
+    } catch (err) {
+      member.loads = null
+      this.#logger.debug({ err: ensureLoggableError(err), memberId: member.memberId }, 'Cannot read the load of a member.')
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   async #whileRenewing (claimTtl, fn, onLost) {
     let renewal = null
 

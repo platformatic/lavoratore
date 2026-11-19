@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
 import { Rebalancer } from './balance/rebalancer.js'
-import { isMovable, selectObjects } from './balance/select.js'
+import { isCold, isMovable, selectByLoad, selectObjects } from './balance/select.js'
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
@@ -36,6 +36,11 @@ export const kPendingMessage = 'plt:lavoratore:durable-objects:pending'
 // Asks a member to move objects of a namespace to another member, for the rebalancer: { from, keyId, count, to }, where
 // from is this member or another one, which it asks in turn
 export const kMoveObjectsMessage = 'plt:lavoratore:durable-objects:move-objects'
+// Asks a member for the load of its objects by namespace, for the rebalancer: { from }, this member or another one, which
+// it asks in turn, see DurableObjectHost.requestLoads()
+export const kMemberLoadsMessage = 'plt:lavoratore:durable-objects:member-loads'
+// The load of the objects of a thread, by namespace key, see DurableObjectHost.loadsMember()
+export const kLoadsMessage = 'plt:lavoratore:durable-objects:loads'
 // The objects active in a thread, with their activity, for the choice of the objects to move
 export const kInstancesMessage = 'plt:lavoratore:durable-objects:instances'
 // Promotes a staged deployment: from then on the member receives objects
@@ -192,8 +197,12 @@ class HostGateway extends RpcTarget {
     return this.#host.pendingMember()
   }
 
-  moveObjects (keyId, count, to, owner, evacuation) {
-    return this.#host.moveObjects({ keyId, count, to, owner, evacuation })
+  moveObjects (keyId, count, to, owner, evacuation, load, maxLoad) {
+    return this.#host.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad })
+  }
+
+  loads () {
+    return this.#host.loadsMember()
   }
 }
 
@@ -387,6 +396,8 @@ export class DurableObjectHost {
       messaging.handle(kDrainMessage, message => this.requestDrain(message ?? {}))
       messaging.handle(kPendingMessage, () => this.#pendingHere())
       messaging.handle(kMoveObjectsMessage, message => this.requestMoves(message))
+      messaging.handle(kMemberLoadsMessage, message => this.requestLoads(message ?? {}))
+      messaging.handle(kLoadsMessage, () => this.#loadsHere())
       messaging.handle(kInstancesMessage, ({ objectKey }) => this.#instancesHere(objectKey))
       messaging.handle(kPromoteMessage, message => this.promote(message ?? {}))
       messaging.handle(kResumeMessage, () => this.resumeMember())
@@ -453,6 +464,7 @@ export class DurableObjectHost {
         logger: this.#logger,
         options: placement.rebalance,
         requestMoves: move => this.requestMoves(move),
+        requestLoads: member => this.requestLoads(member),
         isLeader: () => this.#isAlarmScheduler()
       })
       this.#rebalancer.start()
@@ -1354,7 +1366,7 @@ export class DurableObjectHost {
   // being moved or evicted, are left alone. The rebalancer names itself as the owner of the rebalancing claim: no move
   // starts once it lost the claim, since another member plans from the current distribution then, and the moves not
   // started are counted as lost. Returns { requested, moved, refused, failed, skipped, lost }.
-  async moveObjects ({ keyId, count, to, owner = null, evacuation = true }) {
+  async moveObjects ({ keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null }) {
     if (!this.#cluster) {
       throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
     }
@@ -1369,8 +1381,16 @@ export class DurableObjectHost {
     const recent = await this.#registry.recentlyMoved(owned)
     // A request without the flag comes from a rebalancer which predates it, and moves the objects as it always did
     const limits = { evacuation: evacuation !== false, activeObjects: this.#config.placement.rebalance.activeObjects }
-    const { selected, skipped, kept } = selectObjects({ owned, activity, recent, count, ...limits })
-    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0 }
+    // A move with a load, of the "load" policy, gives away that much load: the source picks the objects which carry it.
+    // Any other move gives away a number of objects, the ones which are not in memory first.
+    // With the "load" policy the moves which even out the number of the objects carry a load of zero: they give away
+    // none, so only the objects without load are moved, see selectObjects().
+    const byLoad = !limits.evacuation && typeof load === 'number' && load > 0
+    const cold = !limits.evacuation && load === 0
+    const { selected, skipped, kept } = byLoad
+      ? selectByLoad({ owned, activity, recent, count, load, maxLoad: maxLoad ?? load, activeObjects: limits.activeObjects })
+      : selectObjects({ owned, activity, recent, count, ...limits, cold })
+    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0, ...(byLoad ? { load: 0 } : {}) }
     // Whether the objects in memory can be left in place: then their activity is read again as each move begins
     const limited = !limits.evacuation && limits.activeObjects !== 'move'
     const namespace = this.#recordsByKeyId.get(keyId)?.className ?? keyId
@@ -1410,11 +1430,31 @@ export class DurableObjectHost {
           }
         }
 
+        // An object chosen for having no load which was called meanwhile stays too
+        if (cold) {
+          try {
+            current = limited ? current : await this.#instancesMember(objectKey)
+          } catch (err) {
+            this.#logger.warn({ err: ensureLoggableError(err), objectKey, to }, 'Cannot read the activity of the Durable Objects before a move.')
+            result.failed++
+            continue
+          }
+
+          if (!isCold(current.get(objectKey))) {
+            result.kept++
+            continue
+          }
+        }
+
         try {
           const outcome = await this.#performMove(objectKey, namespace, { to, from: memberId, reason: 'rebalance', prepare: current.has(objectKey) })
 
           if (outcome.outcome === 'moved') {
             result.moved++
+
+            if (byLoad) {
+              result.load += current.get(objectKey)?.load ?? 0
+            }
           } else if (outcome.outcome === 'refused') {
             result.refused++
           }
@@ -1431,9 +1471,9 @@ export class DurableObjectHost {
 
   // Asks a member to move objects away, see moveObjects(): this member directly, another one through its gateway. For
   // the rebalancer, in this thread or in lavoratore-caposquadra. Returns { moved, refused, failed, lost }.
-  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true }) {
+  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null }) {
     if (from === this.#memberId) {
-      return this.moveObjects({ keyId, count, to, owner, evacuation })
+      return this.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad })
     }
 
     const member = await this.#registry.getMember(from)
@@ -1442,7 +1482,51 @@ export class DurableObjectHost {
       return { requested: count, moved: 0, refused: count, failed: 0, skipped: 0, kept: 0, lost: 0 }
     }
 
-    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation)
+    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation, load, maxLoad)
+  }
+
+  // The load of the objects in memory in this thread, by namespace key: { [keyId]: cores }, see Instance.sampleLoad()
+  #loadsHere () {
+    const loads = {}
+
+    for (const [objectKey, instance] of this.#instances) {
+      const keyId = objectKey.split('/')[1]
+      loads[keyId] = (loads[keyId] ?? 0) + instance.sampleLoad()
+    }
+
+    return loads
+  }
+
+  // The same, summed over the running threads of this member
+  async loadsMember () {
+    const messaging = getMessaging()
+    const loads = this.#loadsHere()
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      const affinity = affinityFor(messaging, this.#application, worker)
+
+      for (const [keyId, load] of Object.entries(await messaging.send(this.#application, kLoadsMessage, {}, { affinity }))) {
+        loads[keyId] = (loads[keyId] ?? 0) + load
+      }
+    }
+
+    return loads
+  }
+
+  // Asks a member for the load of its objects, see loadsMember(): this member directly, another one through its gateway.
+  // For the rebalancer with the "load" policy, in this thread or in lavoratore-caposquadra. Returns null for a member
+  // which is gone, and fails for one which runs a version of Lavoratore without the load.
+  async requestLoads ({ from }) {
+    if (from === undefined || from === this.#memberId) {
+      return this.loadsMember()
+    }
+
+    const member = await this.#registry.getMember(from)
+    return member ? this.#cluster.loads(member) : null
   }
 
   #activityHere (objectKey) {
@@ -1450,10 +1534,10 @@ export class DurableObjectHost {
     const record = this.#hibernations.get(objectKey)
     if (instance) {
       const webSockets = instance.webSockets + (record?.size ?? 0)
-      return { objectKey, inflight: instance.inflight, webSockets, lastUsed: instance.lastUsed, moving: instance.draining || instance.closing }
+      return { objectKey, inflight: instance.inflight, webSockets, lastUsed: instance.lastUsed, load: instance.sampleLoad(), moving: instance.draining || instance.closing }
     }
     if (record?.hibernated) {
-      return { objectKey, inflight: 0, webSockets: record.size, lastUsed: 0, moving: false }
+      return { objectKey, inflight: 0, webSockets: record.size, lastUsed: 0, load: 0, moving: false }
     }
     return null
   }
@@ -1515,7 +1599,9 @@ export class DurableObjectHost {
         // Those accepted with ws.accept(), and the hibernatable ones, which the host keeps
         webSockets: instance.webSockets + (this.#hibernations.get(instance.objectKey)?.size ?? 0),
         inflight: instance.inflight,
-        lastUsed: instance.lastUsed
+        lastUsed: instance.lastUsed,
+        // The CPU time of its events, in cores, averaged over a minute
+        load: instance.sampleLoad()
       })
     }
 
@@ -1530,7 +1616,8 @@ export class DurableObjectHost {
           storageBytes: null,
           webSockets: record.size,
           inflight: 0,
-          lastUsed: null
+          lastUsed: null,
+          load: 0
         })
       }
     }

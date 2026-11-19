@@ -160,6 +160,109 @@ for (const [activeObjects, expected] of [['idle', { moved: 2, kept: 2 }], ['keep
   })
 }
 
+test('with the "load" policy a member gives a busy object to an idle member, and keeps the ones nobody uses', { skip }, async t => {
+  const { cluster, registry } = await setup(t, 'load')
+  const options = { rebalance: true, rebalanceInterval: 1000, policy: 'load' }
+  const a = await cluster.start(options)
+  const b = await cluster.start(options)
+  const onA = []
+  const onB = []
+
+  // Four objects on each member: by their number the members are even, and nothing would move
+  for (let i = 0; onA.length < 4 || onB.length < 4; i++) {
+    const name = `load-${run}-${i}`
+    const { member } = await getJSON(a, `/counter/${name}/increment`)
+    const list = member === a.memberId ? onA : onB
+
+    if (list.length < 4) {
+      list.push(name)
+    }
+  }
+
+  ok(await waitFor(() => registry.indexReady()), 'The index was not built')
+  const [first, second, ...quiet] = onA
+  const owners = async names => Promise.all(names.map(async name => (await registry.getDestination(objectKeyOf(name))).memberId))
+
+  // Two objects of a use CPU time, the others none: one of the two should go to b, which evens out the load. Each is
+  // idle between two calls, so "idle", the default of activeObjects, lets it move. Together they keep a thread busy
+  // less than half of the time, even when both are on the same one: a thread which synchronous work saturates cannot
+  // renew its leases, and loses its objects, which is not what this test is about.
+  const load = { running: true }
+  const burn = async name => {
+    while (load.running) {
+      // A call which fails, i.e. while its object moves, is made again
+      await call(a, `/counter/${name}/burn?ms=30`).catch(() => {})
+      await sleep(100)
+    }
+  }
+  const burners = Promise.all([burn(first), burn(second)])
+  t.after(async () => { load.running = false; await burners })
+
+  const moved = await waitFor(async () => {
+    const current = await owners([first, second])
+    return current.includes(b.memberId) ? current : null
+  }, 60000)
+
+  load.running = false
+  await burners
+
+  ok(moved, 'No busy object moved to the idle member')
+  deepStrictEqual(moved.slice().sort(), [a.memberId, b.memberId].sort(), 'Both busy objects moved, which moves the load instead of sharing it')
+
+  // The objects nobody uses stayed where they were: the members hold the same number of them
+  deepStrictEqual(await owners(quiet), [a.memberId, a.memberId])
+  deepStrictEqual(await owners(onB), Array(4).fill(b.memberId))
+
+  // The object which moved kept its data
+  for (const name of [first, second]) {
+    strictEqual((await getJSON(a, `/counter/${name}/increment`)).value, 2)
+  }
+})
+
+test('with the "load" policy a member which joins receives its share of busy objects, not all of them', { skip }, async t => {
+  const { cluster, registry } = await setup(t, 'load-join')
+  const options = { rebalance: true, rebalanceInterval: 1000, policy: 'load' }
+  const a = await cluster.start(options)
+  const names = Array.from({ length: 8 }, (_, i) => `load-join-${run}-${i}`)
+
+  for (const name of names) {
+    strictEqual((await getJSON(a, `/counter/${name}/increment`)).member, a.memberId)
+  }
+
+  ok(await waitFor(() => registry.indexReady()), 'The index was not built')
+
+  // Every object of a uses some CPU time, less than half a thread in all, and b joins with none: by load and by count
+  // half of them should go to b. The two passes plan the same objects, and must not send them all.
+  const load = { running: true }
+  const burn = async name => {
+    while (load.running) {
+      await call(a, `/counter/${name}/burn?ms=10`).catch(() => {})
+      await sleep(190)
+    }
+  }
+  const burners = Promise.all(names.map(burn))
+  t.after(async () => { load.running = false; await burners })
+
+  // The load is an average over a minute: after a while the objects of a carry more than minLoad between them, so that
+  // the pass by load has something to give when b joins
+  await sleep(14000)
+  const b = await cluster.start(options)
+  ok(await waitFor(async () => (await registry.countOwned(b.memberId)) >= 3, 60000), 'The member which joined did not receive its share')
+
+  // A few more rounds: the members stay within the tolerance of four objects each
+  await sleep(5000)
+  load.running = false
+  await burners
+
+  const [onA, onB] = [await registry.countOwned(a.memberId), await registry.countOwned(b.memberId)]
+  strictEqual(onA + onB, 8)
+  ok(onB >= 3 && onB <= 5, `b holds ${onB} of the 8 objects`)
+
+  for (const name of names) {
+    strictEqual((await getJSON(a, `/counter/${name}/increment`)).value, 2)
+  }
+})
+
 test('a member asked for more objects than its workers moves each once, and counts each as lost once', { skip }, async t => {
   const { cluster, registry } = await setup(t, 'tail')
   const a = await cluster.start()

@@ -1340,9 +1340,9 @@ export interface PlatformaticLavoratoreConfig {
            */
           enabled?: boolean;
           /**
-           * The policy which plans the moves.
+           * The policy which plans the moves: "even" spreads the objects of each class by their number, "load" also spreads the load of the objects in use, i.e. the CPU time of their events.
            */
-          policy?: "even";
+          policy?: "even" | "load";
           /**
            * Milliseconds between two rounds of moves.
            */
@@ -1363,6 +1363,10 @@ export interface PlatformaticLavoratoreConfig {
            * Milliseconds after a move during which the object is not moved again by the rebalancer.
            */
           cooldown?: number;
+          /**
+           * With the "load" policy, the difference of load between two instances, in cores, below which they are left alone.
+           */
+          minLoad?: number;
           /**
            * During ordinary balancing, the default mode ("idle") skips objects with an event in flight or an open WebSocket. "keep" skips all objects in memory. "move" also allows busy objects to move. The source rechecks activity before each move. An object that becomes busy during handoff can still move. Evacuation ignores this setting.
            */

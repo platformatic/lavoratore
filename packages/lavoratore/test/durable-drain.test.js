@@ -183,7 +183,8 @@ test('the drain of a stopping member is bounded by placement.drainTimeout', { sk
   const other = await findOwned(b, a, 'timeout-other')
 
   // An event in flight outlives the timeout: the member stops without waiting for it, and the object follows later
-  const slow = call(a, `/counter/${object.name}/slow?ms=4000`).catch(() => null)
+  // The connection of the call is not kept alive: the stop is measured, not the time the client takes to drop it
+  const slow = call(a, `/counter/${object.name}/slow?ms=4000`, { keepAlive: false }).catch(() => null)
   await sleep(200)
   const stopped = Date.now()
   await a.close()

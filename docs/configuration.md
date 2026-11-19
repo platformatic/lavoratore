@@ -64,12 +64,13 @@ Supported object properties:
   - **`placement.promoted`**: Whether the Watt instance receives objects. A staged deployment starts with `false`, and is promoted with the `plt:lavoratore:promote` message (see [deployments and promotion](durable-objects.md#deployments-and-promotion)). Default: `true`.
   - **`placement.rebalance`**: How the objects are moved between the Watt instances to spread them evenly, and away from the draining ones and the older deployments (see [rebalancing](durable-objects.md#rebalancing)). Requires `storage.replica`. Supported object properties:
     - **`enabled`**: Whether the objects are rebalanced. Default: `true` with `storage.replica`.
-    - **`policy`**: The policy which plans the moves: `even`. Default: `even`.
+    - **`policy`**: The policy which plans the moves. `even` spreads the objects of each class by their number. `load` also spreads the load of the objects in use, i.e. the CPU time of their events, see [rebalancing by load](durable-objects.md#rebalancing-by-load). Default: `even`.
     - **`interval`**: Milliseconds between two rounds of moves. Default: `30000`.
-    - **`tolerance`**: The share of the mean number of objects per instance within which the instances are left alone. Default: `0.2`.
+    - **`tolerance`**: The share of the mean number of objects per instance within which the instances are left alone. It is counted for each class on its own. With the `load` policy it applies to the mean load per instance too, again for each class. Default: `0.2`.
     - **`maxMovesPerRound`**: The objects moved per round, for all the classes together. Default: `20`.
     - **`minMembers`**: The number of live instances below which nothing is rebalanced. Default: `2`.
     - **`cooldown`**: Milliseconds after a move during which the object is not moved again by the rebalancer. Default: `300000`.
+    - **`minLoad`**: With the `load` policy, the difference of load between two Watt instances for a class, in cores, below which they are left alone. Default: `0.05`.
     - **`activeObjects`**: What balancing the Watt instances does with the objects in memory, whose move restores them from the replica and closes their WebSockets. `move` moves them after the others, `idle` leaves in place those with an event in flight or an open WebSocket, `keep` leaves them all in place. The source checks activity again before each move. An object that becomes busy during handoff can still move. The objects of the instances which are draining, not promoted or of an older deployment always move. Default: `idle`.
   - **`limits`**: The limits of each object, which are those of SQLite-backed Durable Objects on Cloudflare by default (see [limits](durable-objects.md#limits)). `false` disables them all, and `null` disables one.
     - **`maxStorageBytes`**: Bytes of storage of an object. Default: 10 GiB.

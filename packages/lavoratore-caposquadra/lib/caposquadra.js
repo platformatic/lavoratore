@@ -1,5 +1,5 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { kAlarmMessage, kMoveObjectsMessage, kPlacementMessage, Rebalancer, ValkeyRegistry } from '@platformatic/lavoratore/durable'
+import { kAlarmMessage, kMemberLoadsMessage, kMoveObjectsMessage, kPlacementMessage, Rebalancer, ValkeyRegistry } from '@platformatic/lavoratore/durable'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -164,6 +164,7 @@ export class Caposquadra {
         logger: this.#logger,
         options: rebalance,
         requestMoves: move => this.#messaging.send(application, kMoveObjectsMessage, move),
+        requestLoads: member => this.#messaging.send(application, kMemberLoadsMessage, member),
         isLeader: () => this.#squads.get(application) === squad
       })
       squad.rebalancer.start()

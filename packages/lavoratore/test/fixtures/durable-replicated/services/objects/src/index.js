@@ -19,6 +19,18 @@ export class Counter extends DurableObject {
     return { value: this.ctx.storage.kv.get('value') ?? 0, member, activation: this.activation, id: this.ctx.id.toString() }
   }
 
+  // Keeps the thread busy for a while, i.e. uses CPU time, without writing
+  burn (ms) {
+    const until = Date.now() + ms
+    let turns = 0
+
+    while (Date.now() < until) {
+      turns++
+    }
+
+    return { turns, member }
+  }
+
   // An event in flight for a while, which writes at its end
   async slow (ms) {
     await new Promise(resolve => setTimeout(resolve, ms))

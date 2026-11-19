@@ -150,6 +150,17 @@ class DurableObjectState {
   }
 }
 
+// The load of an object is averaged over a minute, from samples of at least a second, see Instance.sampleLoad()
+export const kLoadWindow = 60000
+export const kLoadMinSample = 1000
+
+// The load after a sample: cpuMicros microseconds of CPU time used over elapsed milliseconds, i.e. a rate in cores,
+// weighted by the share of the window the sample covers
+export function averageLoad (load, cpuMicros, elapsed) {
+  const rate = cpuMicros / 1000 / elapsed
+  return load + (rate - load) * (1 - Math.exp(-elapsed / kLoadWindow))
+}
+
 export class Instance {
   #record
   #objectKey
@@ -188,6 +199,10 @@ export class Instance {
   leaseValidUntil = 0
   // When the last event started, for the rebalancer, which moves the least recently used objects first
   lastUsed = Date.now()
+  // The CPU time of the events since the load was last sampled, in microseconds, and the load, see sampleLoad()
+  #cpuMicros = 0
+  #load = 0
+  #loadSampledAt = Date.now()
   draining = false
   // Why the instance is draining, i.e. the reason of its eviction
   drainReason = 'rebalance'
@@ -454,8 +469,32 @@ export class Instance {
       return instanceStorage.run(this, fn)
     } finally {
       const { user, system } = process.threadCpuUsage(start)
+      this.#cpuMicros += user + system
       this.#metrics.eventCpu(this.#record.className, (user + system) / 1e6)
     }
+  }
+
+  // The load of the object: the CPU time of its events per unit of time, in cores, i.e. 1 is a thread kept busy by this
+  // object alone. It is what the rebalancer evens out with the "load" policy, and it has the limits of the CPU time
+  // measured for each event, see #run(): the work done after the first await of an event is not counted, so the load is
+  // a lower bound, which ranks the objects of an application against each other well enough.
+  //
+  // The load is an exponential moving average over kLoadWindow, so that a burst does not make an object look busy for
+  // long, nor a pause make a busy one look idle. It is sampled when it is read, by the heartbeat of the member and by
+  // the rebalancer: the weight of a sample grows with the time it covers, so the readings need not be regular, and
+  // readings closer than kLoadMinSample apart return the last value, since they would be mostly noise.
+  sampleLoad (now = Date.now()) {
+    const elapsed = now - this.#loadSampledAt
+
+    if (elapsed < kLoadMinSample) {
+      return this.#load
+    }
+
+    this.#load = averageLoad(this.#load, this.#cpuMicros, elapsed)
+    this.#cpuMicros = 0
+    this.#loadSampledAt = now
+
+    return this.#load
   }
 
   // Events wait for the activation and for the input gate. New events are rejected once too many are waiting, or once
