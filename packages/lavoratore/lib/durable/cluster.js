@@ -69,8 +69,8 @@ class MemberGateway extends RpcTarget {
   }
 
   // Asks this member to move objects of a namespace to another member, for the rebalancer, which holds the claim as owner
-  moveObjects (keyId, count, to, owner) {
-    return this.#node.handle(this.#session, router => router.moveObjects(this.#node.application, keyId, count, to, owner))
+  moveObjects (keyId, count, to, owner, evacuation) {
+    return this.#node.handle(this.#session, router => router.moveObjects(this.#node.application, keyId, count, to, owner, evacuation))
   }
 }
 
@@ -250,8 +250,8 @@ export class ClusterNode {
   }
 
   // Asks a member to move objects of a namespace to another member, for the rebalancer, which holds the claim as owner
-  moveObjects (member, keyId, count, to, owner) {
-    return this.#send(member, 'moveObjects', gateway => gateway.moveObjects(keyId, count, to, owner))
+  moveObjects (member, keyId, count, to, owner, evacuation) {
+    return this.#send(member, 'moveObjects', gateway => gateway.moveObjects(keyId, count, to, owner, evacuation))
   }
 
   async #send (member, method, fn) {

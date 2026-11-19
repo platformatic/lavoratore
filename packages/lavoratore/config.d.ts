@@ -1363,6 +1363,10 @@ export interface PlatformaticLavoratoreConfig {
            * Milliseconds after a move during which the object is not moved again by the rebalancer.
            */
           cooldown?: number;
+          /**
+           * What balancing the instances does with the objects in memory, whose move restores them from the replica and closes their WebSockets: "move" moves them after the others, "idle" leaves in place those with an event in flight or an open WebSocket, "keep" leaves them all in place. The objects of the instances which are draining, not promoted or of an older deployment always move.
+           */
+          activeObjects?: "move" | "idle" | "keep";
         };
       };
       /**

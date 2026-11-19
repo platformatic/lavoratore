@@ -135,7 +135,8 @@ function resolveRebalance (rebalance = {}, replicated) {
     tolerance: rebalance.tolerance ?? 0.2,
     maxMovesPerRound: rebalance.maxMovesPerRound ?? 20,
     minMembers: rebalance.minMembers ?? 2,
-    cooldown: rebalance.cooldown ?? 300000
+    cooldown: rebalance.cooldown ?? 300000,
+    activeObjects: rebalance.activeObjects ?? 'move'
   }
 }
 

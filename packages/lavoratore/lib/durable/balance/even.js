@@ -6,7 +6,8 @@
 // deployment), deployment is { id, admission } (null when unknown, see DurableObjectHost) and objects counts the objects
 // placed on the member by namespace key, { [keyId]: count }, from its owned set.
 //
-// Returns the moves to make now, [{ from, to, keyId, count }], at most maxMovesPerRound objects in all, in two passes:
+// Returns the moves to make now, [{ from, to, keyId, count, evacuation }], at most maxMovesPerRound objects in all, in
+// two passes, evacuation telling the moves of the first from those of the second:
 //
 // 1. Evacuation: the objects of the members which are not targets (draining, not promoted, or of an older deployment than
 //    the newest one hosting the namespace) go to the targets, the least loaded first, so that the members of a new
@@ -67,9 +68,10 @@ export function plan (members, options = {}) {
   const moves = new Map()
   let budget = maxMovesPerRound
 
-  const move = (from, to, keyId) => {
+  // A member is a source of the first pass or a target, so the moves between two members are of one pass
+  const move = (from, to, keyId, evacuation) => {
     const key = `${from}\n${to}\n${keyId}`
-    const entry = moves.get(key) ?? { from, to, keyId, count: 0 }
+    const entry = moves.get(key) ?? { from, to, keyId, count: 0, evacuation }
     entry.count++
     moves.set(key, entry)
   }
@@ -92,7 +94,7 @@ export function plan (members, options = {}) {
         const target = targets.slice().sort(byLoad(loads, true))[0]
         loads.set(source.memberId, loads.get(source.memberId) - 1)
         loads.set(target.memberId, loads.get(target.memberId) + 1)
-        move(source.memberId, target.memberId, keyId)
+        move(source.memberId, target.memberId, keyId, true)
         budget--
       }
     }
@@ -119,7 +121,7 @@ export function plan (members, options = {}) {
 
       loads.set(most.memberId, loads.get(most.memberId) - 1)
       loads.set(least.memberId, loads.get(least.memberId) + 1)
-      move(most.memberId, least.memberId, keyId)
+      move(most.memberId, least.memberId, keyId, false)
       budget--
     }
   }

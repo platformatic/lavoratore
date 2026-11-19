@@ -6,12 +6,14 @@ import {
   PutObjectCommand,
   S3Client
 } from '@aws-sdk/client-s3'
+import { randomUUID } from 'node:crypto'
 import { PgReplicaClient } from '@platformatic/sqlite-js-stream-pg'
 import { GenerationObjectName, S3ReplicaClient } from '@platformatic/sqlite-js-stream-s3'
 import postgres from 'postgres'
 
 export const defaultTablePrefix = 'plt_ltx'
 export const kGenerationSuperseded = 'ERR_GENERATION_SUPERSEDED'
+export const kConditionalWritesUnsupported = 'PLT_LAVORATORE_REPLICA_CONDITIONAL_WRITES_UNSUPPORTED'
 
 // Raised when a generation is not above the one registered on a replica, like the error of the replica clients, with
 // the generation registered
@@ -25,6 +27,14 @@ export function superseded (generation) {
 // Objects with lavoratore's own records, next to the replicas but never under the prefix of a namespace
 const deletionsPrefix = '.lavoratore/deletions'
 const catalogPrefix = '.lavoratore/catalog'
+const probesPrefix = '.lavoratore/probes'
+
+// An ETag no object has: a write conditional on it must be refused
+const unknownETag = '"00000000000000000000000000000000"'
+
+function isPreconditionFailure (err) {
+  return statusOf(err) === 412 || statusOf(err) === 409
+}
 
 // The deletions made through the catalog of the namespaces have tags starting with this. Their namespaces are never
 // created again, so activations under them are refused. Deletions made by migrations are not: a migration can create a
@@ -324,14 +334,74 @@ export class S3Target {
   #client
   #bucket
   #prefix
+  #endpoint
+  #verified
 
   constructor ({ bucket, prefix, region, endpoint, forcePathStyle }) {
     this.#client = new S3Client({ region, endpoint, forcePathStyle })
     this.#bucket = bucket
     this.#prefix = prefix
+    this.#endpoint = endpoint ?? null
+    this.#verified = null
   }
 
-  async init () {}
+  // With verify false nothing is written, for the callers which only read: the conditional writes are then verified
+  // before the first write which depends on them
+  async init ({ verify = true } = {}) {
+    if (verify) {
+      await this.verifyConditionalWrites()
+    }
+  }
+
+  // The ownership of the replicas, the catalog and the deletions all rely on conditional writes: a former owner is
+  // stopped by If-Match on the generation object, and two writers by If-None-Match. Several S3-compatible stores accept
+  // these headers and ignore them, which would let a former owner overwrite the files of the new one without any
+  // error. So the store is probed once, with a real object, and refused if it does not enforce them.
+  verifyConditionalWrites () {
+    this.#verified ??= this.#probeConditionalWrites().catch(err => {
+      // A failure which is not the verdict, i.e. the store could not be reached, is tried again by the next caller
+      if (err.code !== kConditionalWritesUnsupported) {
+        this.#verified = null
+      }
+
+      throw err
+    })
+
+    return this.#verified
+  }
+
+  async #probeConditionalWrites () {
+    const key = joinKey(this.#prefix, probesPrefix, randomUUID())
+    const put = condition => this.#client.send(new PutObjectCommand({ Bucket: this.#bucket, Key: key, Body: 'probe', ContentType: 'text/plain', ...condition }))
+    const unsupported = header => {
+      const store = this.#endpoint ? `The S3-compatible store at ${this.#endpoint}` : 'The S3 store'
+      const error = new Error(`${store} does not enforce conditional writes (${header}) on the bucket "${this.#bucket}": it cannot be used as a replica of Durable Objects, since a former owner of an object could overwrite the data of the new one.`)
+      error.code = kConditionalWritesUnsupported
+      return error
+    }
+
+    try {
+      await put({ IfNoneMatch: '*' })
+
+      // The object exists now: creating it again must be refused, and so must replacing another version of it
+      for (const [header, condition] of [['If-None-Match', { IfNoneMatch: '*' }], ['If-Match', { IfMatch: unknownETag }]]) {
+        try {
+          await put(condition)
+        } catch (err) {
+          if (isPreconditionFailure(err)) {
+            continue
+          }
+
+          throw err
+        }
+
+        throw unsupported(header)
+      }
+    } finally {
+      // Best effort: a probe left behind is a few bytes under its own prefix
+      await this.#client.send(new DeleteObjectCommand({ Bucket: this.#bucket, Key: key })).catch(() => {})
+    }
+  }
 
   // Returns { document, version }, with a null document when the application has no catalog yet. The version is the
   // ETag of the object.
@@ -351,6 +421,8 @@ export class S3Target {
   // Writes the catalog unless another writer changed it since version was loaded, using conditional writes. Returns
   // whether it was written.
   async commitCatalog (application, document, version) {
+    await this.verifyConditionalWrites()
+
     try {
       await this.#client.send(
         new PutObjectCommand({
@@ -395,6 +467,8 @@ export class S3Target {
   // As PostgresTarget.claimGeneration(): the generation object is written with a conditional request, so that the
   // generation read is the one replaced, and the fences recorded by the replica client are kept
   async claimGeneration (prefix, generation) {
+    await this.verifyConditionalWrites()
+
     const key = joinKey(this.#prefix, prefix, GenerationObjectName)
 
     for (let attempt = 0; attempt < 10; attempt++) {
@@ -458,6 +532,8 @@ export class S3Target {
   // - Instances of the deleted class still running on Watt instances with the previous migrations can replicate after
   //   the deletion, as with Postgres.
   async deleteNamespace (prefix, tag) {
+    await this.verifyConditionalWrites()
+
     if (isCatalogDeletion(tag)) {
       return this.#deleteCatalogNamespace(prefix, tag)
     }

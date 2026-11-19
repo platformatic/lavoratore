@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
 import { Rebalancer } from './balance/rebalancer.js'
+import { selectObjects } from './balance/select.js'
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
@@ -191,8 +192,8 @@ class HostGateway extends RpcTarget {
     return this.#host.pendingMember()
   }
 
-  moveObjects (keyId, count, to, owner) {
-    return this.#host.moveObjects({ keyId, count, to, owner })
+  moveObjects (keyId, count, to, owner, evacuation) {
+    return this.#host.moveObjects({ keyId, count, to, owner, evacuation })
   }
 }
 
@@ -1353,7 +1354,7 @@ export class DurableObjectHost {
   // being moved or evicted, are left alone. The rebalancer names itself as the owner of the rebalancing claim: no move
   // starts once it lost the claim, since another member plans from the current distribution then, and the moves not
   // started are counted as lost. Returns { requested, moved, refused, failed, skipped, lost }.
-  async moveObjects ({ keyId, count, to, owner = null }) {
+  async moveObjects ({ keyId, count, to, owner = null, evacuation = true }) {
     if (!this.#cluster) {
       throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
     }
@@ -1366,26 +1367,16 @@ export class DurableObjectHost {
     const owned = (await this.#registry.listOwned(memberId)).filter(objectKey => objectKey.split('/')[1] === keyId)
     const activity = await this.#instancesMember()
     const recent = await this.#registry.recentlyMoved(owned)
-    const candidates = owned.filter(objectKey => !recent.has(objectKey) && !activity.get(objectKey)?.moving)
-
-    const rank = objectKey => {
-      const active = activity.get(objectKey)
-
-      if (!active) {
-        return [0, 0]
-      }
-
-      return [active.inflight === 0 && active.webSockets === 0 ? 1 : 2, active.lastUsed]
-    }
-
-    candidates.sort((a, b) => {
-      const [rankA, usedA] = rank(a)
-      const [rankB, usedB] = rank(b)
-      return rankA - rankB || usedA - usedB || a.localeCompare(b)
+    // A request without the flag comes from a rebalancer which predates it, and moves the objects as it always did
+    const { selected, skipped, kept } = selectObjects({
+      owned,
+      activity,
+      recent,
+      count,
+      evacuation: evacuation !== false,
+      activeObjects: this.#config.placement.rebalance.activeObjects
     })
-
-    const selected = candidates.slice(0, count)
-    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped: owned.length - candidates.length, lost: 0 }
+    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0 }
     const namespace = this.#recordsByKeyId.get(keyId)?.className ?? keyId
     let next = 0
 
@@ -1425,18 +1416,18 @@ export class DurableObjectHost {
 
   // Asks a member to move objects away, see moveObjects(): this member directly, another one through its gateway. For
   // the rebalancer, in this thread or in lavoratore-caposquadra. Returns { moved, refused, failed, lost }.
-  async requestMoves ({ from, keyId, count, to, owner = null }) {
+  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true }) {
     if (from === this.#memberId) {
-      return this.moveObjects({ keyId, count, to, owner })
+      return this.moveObjects({ keyId, count, to, owner, evacuation })
     }
 
     const member = await this.#registry.getMember(from)
 
     if (!member) {
-      return { requested: count, moved: 0, refused: count, failed: 0, skipped: 0, lost: 0 }
+      return { requested: count, moved: 0, refused: count, failed: 0, skipped: 0, kept: 0, lost: 0 }
     }
 
-    return this.#cluster.moveObjects(member, keyId, count, to, owner)
+    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation)
   }
 
   // The objects active in this thread, with their activity, see moveObjects()
