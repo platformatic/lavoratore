@@ -197,7 +197,8 @@ namespace in two passes, sharing `maxMovesPerRound` across all namespaces:
    `mean * (1 - tolerance)`, most loaded to least loaded.
 
 Namespaces without another eligible host stay where they are. The policy chooses counts, not individual objects.
-A policy based on load needs more than this interface: see [Rebalancing by load](#rebalancing-by-load).
+The `load` policy adds a pass by load between the two, and its moves carry the load to give: see
+[Rebalancing by load](rebalance-by-load.md).
 
 ### Scheduler
 
@@ -388,42 +389,7 @@ left:
 - **Automated end-to-end tests against a cluster**: replacement and scale-up after an approval, lost promotion
   messages, and replacement pods during a retirement. So far a new version, scale-up and scale-down were run by
   hand on the local cluster of lavoratore-demo.
-- **Rebalancing by load**, described below.
-
-### Rebalancing by load
-
-The `even` policy counts the objects bound to each member, per namespace, from its owned set. That is the only
-input of the rebalancer today, and it is not the load of the member:
-
-- An object counts as one whatever it does. An object nobody called for days, bound to the member but not in
-  memory, weighs as much as one serving a hundred calls a second, and a database of 1 GiB as much as one of 12 KiB.
-- An autoscaler such as ICC adds pods because CPU, memory or event loop utilization is high. The new pods then
-  receive their share of the objects by count, which may not include the objects causing the load: the busy pods
-  can stay busy after the scale-up.
-- Placement and rebalancing disagree. `least-loaded` places a new object by the objects in memory of each member,
-  active and hibernated, while the rebalancer evens out the objects bound to it. A burst of new objects goes to the
-  one member with the fewest in memory, and the rebalancer spreads them afterwards, by count. On the cluster of
-  lavoratore-demo, 60 counters created in a row all went to two pods.
-- The source chooses which objects to move by activity, inactive first, then idle, then busy. That keeps the moves
-  cheap, and it also means the objects which load a member are the last to leave it.
-
-What a policy based on load needs, none of which exists yet:
-
-1. **A measure of the load of a member**, in its record, besides the count of its objects in memory: for example
-   the CPU time of its events (`lavoratore_do_event_cpu_seconds`), its call rate (`lavoratore_do_calls_total`), the
-   memory of the process or the event loop utilization of its workers, over a window long enough not to chase
-   spikes. lavoratore-caposquadra already reads the metrics of the Watt instance for the heartbeat.
-2. **A measure of the load of an object**, so that the source moves the objects which matter. The source knows the
-   calls in flight, the open WebSockets and the last use of each active object, but keeps no rate, CPU time or
-   size per object. Accounting per object has a cost, and should be bounded to the active objects.
-3. **A `plan` which uses them.** The policy interface receives the members with their counts and returns
-   `{ from, to, keyId, count }`: a policy by load has to say which objects, or how much load, to move, not only how
-   many, so the interface and `moveObjects` change with it. It must keep the evacuation of the draining members
-   and of the older deployments as its first pass, since that one is about correctness, not balance.
-4. **Stability.** Moving a busy object closes its WebSockets and restores it from the replica, so a move by load
-   costs more than one by count, and its effect shows only after the window. The cooldown, the tolerance and the
-   limit of moves per round apply, and a busy object should move only when the gain is clear.
-5. **The same measure for placement**, so that `least-loaded` and the rebalancer aim at the same target.
-
-Database size is a separate concern from traffic: it bounds the disk of a member and the time of a restore, and
-can be a second constraint of the same policy rather than its own.
+- **Rebalancing by load, further.** The `load` policy evens out the CPU time of the events of the objects, see
+  [Rebalancing by load](rebalance-by-load.md). That note lists what it leaves open: the placement of new objects,
+  which still counts the objects in memory, the size of the databases, and a measure of how busy a member is
+  which sees more than the events of its objects.
