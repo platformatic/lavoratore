@@ -41,11 +41,13 @@ test('the objects of a Watt instance are listed with their load, and the load is
 
   strictEqual((await fetch(`${url}/objects/counter/idle/increment`)).status, 200)
 
-  // One object is called for longer than the least time a sample covers, the other is left alone
+  // One object is called for longer than the least time a sample covers, the other is left alone. Each call uses the
+  // CPU for tens of milliseconds: the CPU time of a thread is read in steps of about 16 milliseconds on Windows, where
+  // events of a few microseconds, such as an increment, can all read as none.
   const until = Date.now() + kLoadMinSample + 500
 
   while (Date.now() < until) {
-    strictEqual((await fetch(`${url}/objects/counter/busy/increment`)).status, 200)
+    strictEqual((await fetch(`${url}/objects/counter/busy/burn?ms=40`)).status, 200)
   }
 
   const loads = await list()

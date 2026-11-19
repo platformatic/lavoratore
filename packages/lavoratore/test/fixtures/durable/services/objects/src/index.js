@@ -31,6 +31,17 @@ export class Counter extends DurableObject {
     return { value: this.ctx.storage.kv.get('value') ?? 0, activation: this.activation }
   }
 
+  // Uses the CPU for some milliseconds
+  burn (ms) {
+    const until = Date.now() + ms
+
+    while (Date.now() < until) {
+      // Busy
+    }
+
+    return { name: this.ctx.id.name }
+  }
+
   formatter (prefix) {
     return new Formatter(prefix)
   }
@@ -140,6 +151,8 @@ export default {
         switch (action) {
           case 'increment':
             return Response.json(await stub.increment())
+          case 'burn':
+            return Response.json(await stub.burn(Number(url.searchParams.get('ms') ?? 40)))
           // The same object, addressed by its ID rather than by its name
           case 'increment-by-id':
             return Response.json(await env.COUNTER.get(env.COUNTER.idFromString(env.COUNTER.idFromName(name).toString())).increment())
