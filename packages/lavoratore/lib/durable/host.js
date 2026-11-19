@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
 import { Rebalancer } from './balance/rebalancer.js'
+import { isMovable, selectObjects } from './balance/select.js'
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
@@ -191,8 +192,8 @@ class HostGateway extends RpcTarget {
     return this.#host.pendingMember()
   }
 
-  moveObjects (keyId, count, to, owner) {
-    return this.#host.moveObjects({ keyId, count, to, owner })
+  moveObjects (keyId, count, to, owner, evacuation) {
+    return this.#host.moveObjects({ keyId, count, to, owner, evacuation })
   }
 }
 
@@ -386,7 +387,7 @@ export class DurableObjectHost {
       messaging.handle(kDrainMessage, message => this.requestDrain(message ?? {}))
       messaging.handle(kPendingMessage, () => this.#pendingHere())
       messaging.handle(kMoveObjectsMessage, message => this.requestMoves(message))
-      messaging.handle(kInstancesMessage, () => this.#instancesHere())
+      messaging.handle(kInstancesMessage, ({ objectKey }) => this.#instancesHere(objectKey))
       messaging.handle(kPromoteMessage, message => this.promote(message ?? {}))
       messaging.handle(kResumeMessage, () => this.resumeMember())
       messaging.handle(kStopDrainMessage, () => this.#stopDrain())
@@ -1353,7 +1354,7 @@ export class DurableObjectHost {
   // being moved or evicted, are left alone. The rebalancer names itself as the owner of the rebalancing claim: no move
   // starts once it lost the claim, since another member plans from the current distribution then, and the moves not
   // started are counted as lost. Returns { requested, moved, refused, failed, skipped, lost }.
-  async moveObjects ({ keyId, count, to, owner = null }) {
+  async moveObjects ({ keyId, count, to, owner = null, evacuation = true }) {
     if (!this.#cluster) {
       throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
     }
@@ -1366,26 +1367,12 @@ export class DurableObjectHost {
     const owned = (await this.#registry.listOwned(memberId)).filter(objectKey => objectKey.split('/')[1] === keyId)
     const activity = await this.#instancesMember()
     const recent = await this.#registry.recentlyMoved(owned)
-    const candidates = owned.filter(objectKey => !recent.has(objectKey) && !activity.get(objectKey)?.moving)
-
-    const rank = objectKey => {
-      const active = activity.get(objectKey)
-
-      if (!active) {
-        return [0, 0]
-      }
-
-      return [active.inflight === 0 && active.webSockets === 0 ? 1 : 2, active.lastUsed]
-    }
-
-    candidates.sort((a, b) => {
-      const [rankA, usedA] = rank(a)
-      const [rankB, usedB] = rank(b)
-      return rankA - rankB || usedA - usedB || a.localeCompare(b)
-    })
-
-    const selected = candidates.slice(0, count)
-    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped: owned.length - candidates.length, lost: 0 }
+    // A request without the flag comes from a rebalancer which predates it, and moves the objects as it always did
+    const limits = { evacuation: evacuation !== false, activeObjects: this.#config.placement.rebalance.activeObjects }
+    const { selected, skipped, kept } = selectObjects({ owned, activity, recent, count, ...limits })
+    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0 }
+    // Whether the objects in memory can be left in place: then their activity is read again as each move begins
+    const limited = !limits.evacuation && limits.activeObjects !== 'move'
     const namespace = this.#recordsByKeyId.get(keyId)?.className ?? keyId
     let next = 0
 
@@ -1403,9 +1390,28 @@ export class DurableObjectHost {
         }
 
         const objectKey = selected[index]
+        let current = activity
+
+        // The moves before this one took time, i.e. restores: an object chosen as inactive or idle can have been
+        // activated, or have accepted a WebSocket, meanwhile. It is checked again here, in the threads owning the
+        // objects, which narrows the window to the move itself: an object which wakes up after this point still moves.
+        if (limited) {
+          try {
+            current = await this.#instancesMember(objectKey)
+          } catch (err) {
+            this.#logger.warn({ err: ensureLoggableError(err), objectKey, to }, 'Cannot read the activity of the Durable Objects before a move.')
+            result.failed++
+            continue
+          }
+
+          if (!isMovable(current.get(objectKey), limits)) {
+            result.kept++
+            continue
+          }
+        }
 
         try {
-          const outcome = await this.#performMove(objectKey, namespace, { to, from: memberId, reason: 'rebalance', prepare: activity.has(objectKey) })
+          const outcome = await this.#performMove(objectKey, namespace, { to, from: memberId, reason: 'rebalance', prepare: current.has(objectKey) })
 
           if (outcome.outcome === 'moved') {
             result.moved++
@@ -1425,43 +1431,57 @@ export class DurableObjectHost {
 
   // Asks a member to move objects away, see moveObjects(): this member directly, another one through its gateway. For
   // the rebalancer, in this thread or in lavoratore-caposquadra. Returns { moved, refused, failed, lost }.
-  async requestMoves ({ from, keyId, count, to, owner = null }) {
+  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true }) {
     if (from === this.#memberId) {
-      return this.moveObjects({ keyId, count, to, owner })
+      return this.moveObjects({ keyId, count, to, owner, evacuation })
     }
 
     const member = await this.#registry.getMember(from)
 
     if (!member) {
-      return { requested: count, moved: 0, refused: count, failed: 0, skipped: 0, lost: 0 }
+      return { requested: count, moved: 0, refused: count, failed: 0, skipped: 0, kept: 0, lost: 0 }
     }
 
-    return this.#cluster.moveObjects(member, keyId, count, to, owner)
+    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation)
   }
 
-  // The objects active in this thread, with their activity, see moveObjects()
-  #instancesHere () {
-    const instances = []
+  #activityHere (objectKey) {
+    const instance = this.#instances.get(objectKey)
+    const record = this.#hibernations.get(objectKey)
+    if (instance) {
+      const webSockets = instance.webSockets + (record?.size ?? 0)
+      return { objectKey, inflight: instance.inflight, webSockets, lastUsed: instance.lastUsed, moving: instance.draining || instance.closing }
+    }
+    if (record?.hibernated) {
+      return { objectKey, inflight: 0, webSockets: record.size, lastUsed: 0, moving: false }
+    }
+    return null
+  }
 
-    for (const instance of this.#instances.values()) {
-      instances.push({ objectKey: instance.objectKey, inflight: instance.inflight, webSockets: instance.webSockets, lastUsed: instance.lastUsed, moving: instance.draining || instance.closing })
+  #instancesHere (objectKey) {
+    if (objectKey !== undefined) {
+      const entry = this.#activityHere(objectKey)
+      return entry ? [entry] : []
     }
 
-    for (const [objectKey, record] of this.#hibernations) {
-      if (record.hibernated && !this.#instances.has(objectKey)) {
-        instances.push({ objectKey, inflight: 0, webSockets: record.size, lastUsed: 0, moving: false })
+    const instances = []
+    for (const key of this.#instances.keys()) {
+      instances.push(this.#activityHere(key))
+    }
+    for (const [key, record] of this.#hibernations) {
+      if (record.hibernated && !this.#instances.has(key)) {
+        instances.push(this.#activityHere(key))
       }
     }
-
     return instances
   }
 
-  // The same, over the running threads of this member, as a Map by object key
-  async #instancesMember () {
+  // Query a single key when rechecking a move. Only the initial selection needs every object's activity.
+  async #instancesMember (objectKey) {
     const messaging = getMessaging()
     const activity = new Map()
 
-    for (const instance of this.#instancesHere()) {
+    for (const instance of this.#instancesHere(objectKey)) {
       activity.set(instance.objectKey, instance)
     }
 
@@ -1472,7 +1492,7 @@ export class DurableObjectHost {
 
       const affinity = affinityFor(messaging, this.#application, worker)
 
-      for (const instance of await messaging.send(this.#application, kInstancesMessage, {}, { affinity })) {
+      for (const instance of await messaging.send(this.#application, kInstancesMessage, { objectKey }, { affinity })) {
         activity.set(instance.objectKey, instance)
       }
     }

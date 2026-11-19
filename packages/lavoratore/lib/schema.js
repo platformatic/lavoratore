@@ -182,7 +182,13 @@ export const durableObjects = {
             tolerance: { description: 'The share of the mean number of objects per instance within which the instances are left alone.', type: 'number', minimum: 0, default: 0.2 },
             maxMovesPerRound: { description: 'The objects moved per round, for all the classes together.', type: 'integer', minimum: 1, default: 20 },
             minMembers: { description: 'The number of live instances below which nothing is rebalanced.', type: 'integer', minimum: 1, default: 2 },
-            cooldown: { description: 'Milliseconds after a move during which the object is not moved again by the rebalancer.', type: 'integer', minimum: 0, default: 300000 }
+            cooldown: { description: 'Milliseconds after a move during which the object is not moved again by the rebalancer.', type: 'integer', minimum: 0, default: 300000 },
+            activeObjects: {
+              description: 'During ordinary balancing, the default mode ("idle") skips objects with an event in flight or an open WebSocket. "keep" skips all objects in memory. "move" also allows busy objects to move. The source rechecks activity before each move. An object that becomes busy during handoff can still move. Evacuation ignores this setting.',
+              type: 'string',
+              enum: ['move', 'idle', 'keep'],
+              default: 'idle'
+            }
           },
           additionalProperties: false
         }

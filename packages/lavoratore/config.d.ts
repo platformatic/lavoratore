@@ -1363,6 +1363,10 @@ export interface PlatformaticLavoratoreConfig {
            * Milliseconds after a move during which the object is not moved again by the rebalancer.
            */
           cooldown?: number;
+          /**
+           * During ordinary balancing, the default mode ("idle") skips objects with an event in flight or an open WebSocket. "keep" skips all objects in memory. "move" also allows busy objects to move. The source rechecks activity before each move. An object that becomes busy during handoff can still move. Evacuation ignores this setting.
+           */
+          activeObjects?: "move" | "idle" | "keep";
         };
       };
       /**

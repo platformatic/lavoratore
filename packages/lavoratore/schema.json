@@ -3847,6 +3847,16 @@
                       "type": "integer",
                       "minimum": 0,
                       "default": 300000
+                    },
+                    "activeObjects": {
+                      "description": "During ordinary balancing, the default mode (\"idle\") skips objects with an event in flight or an open WebSocket. \"keep\" skips all objects in memory. \"move\" also allows busy objects to move. The source rechecks activity before each move. An object that becomes busy during handoff can still move. Evacuation ignores this setting.",
+                      "type": "string",
+                      "enum": [
+                        "move",
+                        "idle",
+                        "keep"
+                      ],
+                      "default": "idle"
                     }
                   },
                   "additionalProperties": false

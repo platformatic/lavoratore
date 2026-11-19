@@ -23,7 +23,8 @@
         "promoted": "{PLT_TESTS_PROMOTED}",
         "rebalance": {
           "enabled": "{PLT_TESTS_REBALANCE}",
-          "interval": "{PLT_TESTS_REBALANCE_INTERVAL}"
+          "interval": "{PLT_TESTS_REBALANCE_INTERVAL}",
+          "activeObjects": "{PLT_TESTS_REBALANCE_ACTIVE_OBJECTS}"
         }
       },
       "idleTimeout": "{PLT_TESTS_IDLE_TIMEOUT}"

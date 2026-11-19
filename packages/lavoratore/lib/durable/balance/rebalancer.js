@@ -43,6 +43,8 @@ export class Rebalancer {
   #registry
   #logger
   #options
+  // The rounds planned by this thread, which rotate the namespace the policy starts from
+  #rounds = 0
   #requestMoves
   #isLeader
   #plan
@@ -130,13 +132,13 @@ export class Rebalancer {
       return { status: 'claimed' }
     }
 
-    const moves = this.#plan(members, { tolerance, maxMovesPerRound })
+    const moves = this.#plan(members, { tolerance, maxMovesPerRound, round: this.#rounds++ })
 
     if (moves.length === 0) {
       return { status: 'balanced', members: members.length }
     }
 
-    const result = { status: 'moved', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0 }
+    const result = { status: 'moved', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0, kept: 0 }
 
     for (const move of moves) {
       result.planned += move.count
@@ -154,6 +156,9 @@ export class Rebalancer {
         result.moved += outcome.moved
         result.refused += outcome.refused
         result.failed += outcome.failed
+        // The active objects a source left in place, see placement.rebalance.activeObjects; a source which predates it
+        // reports none
+        result.kept += outcome.kept ?? 0
         lost ||= outcome.lost > 0
       } catch (err) {
         this.#logger.warn({ err: ensureLoggableError(err), ...move }, 'Cannot move Durable Objects between members.')

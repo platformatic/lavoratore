@@ -40,7 +40,8 @@ export async function openCatalogStore (config, { logger = silentLogger } = {}) 
     }
 
     const target = createTarget(replication.url)
-    await target.init()
+    // The commands which only read the catalog write nothing: an S3 store is probed by the first commit
+    await target.init({ verify: false })
 
     return {
       name: 'replica',
