@@ -387,25 +387,36 @@ export class S3Target {
       throw error
     }
 
+    // A failed completion may consume the upload, so each condition completes an upload of its own, of one part
+    const completion = async (header, condition) => {
+      const { UploadId } = await this.#client.send(new CreateMultipartUploadCommand(location))
+      const upload = { ...location, UploadId }
+
+      try {
+        const { ETag } = await this.#client.send(new UploadPartCommand({ ...upload, PartNumber: 1, Body: 'probe' }))
+        await expectRefusal(new CompleteMultipartUploadCommand({ ...upload, MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] }, ...condition }), header)
+      } finally {
+        await this.#client.send(new AbortMultipartUploadCommand(upload)).catch(() => {})
+      }
+    }
+
     try {
       await this.#client.send(new PutObjectCommand({ ...location, Body: 'probe', IfNoneMatch: '*' }))
       const conditions = [['If-None-Match', { IfNoneMatch: '*' }], ['If-Match', { IfMatch: unknownETag }]]
 
-      for (const [header, condition] of conditions) {
-        await expectRefusal(new PutObjectCommand({ ...location, Body: 'probe', ...condition }), header)
-      }
+      // The object exists now, and every check expects a refusal, which leaves it as it is: the checks do not depend on
+      // each other, and run together. They are all awaited, so that the probe is removed once none is in flight.
+      const checks = await Promise.allSettled([
+        ...conditions.map(([header, condition]) => expectRefusal(new PutObjectCommand({ ...location, Body: 'probe', ...condition }), header)),
+        ...conditions.map(([header, condition]) => completion(header, condition))
+      ])
 
-      // A failed completion may consume the upload. Use a fresh one-part upload for each condition.
-      for (const [header, condition] of conditions) {
-        const { UploadId } = await this.#client.send(new CreateMultipartUploadCommand(location))
-        const upload = { ...location, UploadId }
-        try {
-          const { ETag } = await this.#client.send(new UploadPartCommand({ ...upload, PartNumber: 1, Body: 'probe' }))
-          const part = { PartNumber: 1, ETag }
-          await expectRefusal(new CompleteMultipartUploadCommand({ ...upload, MultipartUpload: { Parts: [part] }, ...condition }), header)
-        } finally {
-          await this.#client.send(new AbortMultipartUploadCommand(upload)).catch(() => {})
-        }
+      // The verdict comes before a check which could not be made, and the first one in the order above is reported
+      const failures = checks.filter(check => check.status === 'rejected').map(check => check.reason)
+      const failure = failures.find(err => err.code === kConditionalWritesUnsupported) ?? failures[0]
+
+      if (failure) {
+        throw failure
       }
     } finally {
       // Best effort: a probe left behind is a few bytes under its own prefix

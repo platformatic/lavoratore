@@ -102,13 +102,16 @@ test('an S3 store which enforces conditional writes is accepted, and probed once
 
   // Both operations must refuse a second create and a stale overwrite.
   const probes = store.requests.filter(request => request.key.includes('/.lavoratore/probes/'))
-  deepStrictEqual(probes.filter(request => request.ifNoneMatch || request.ifMatch).map(request => [request.method, request.ifNoneMatch, request.ifMatch !== null]), [
-    ['PUT', '*', false],
-    ['PUT', '*', false],
-    ['PUT', null, true],
+  const conditional = probes.filter(request => request.ifNoneMatch || request.ifMatch).map(request => [request.method, request.ifNoneMatch, request.ifMatch !== null])
+
+  // The object is created first, then the four checks run together, in any order
+  deepStrictEqual(conditional[0], ['PUT', '*', false])
+  deepStrictEqual(conditional.slice(1).map(request => request.join()).sort(), [
     ['POST', '*', false],
-    ['POST', null, true]
-  ])
+    ['POST', null, true],
+    ['PUT', '*', false],
+    ['PUT', null, true]
+  ].map(request => request.join()).sort())
   strictEqual(store.uploads.size, 0)
   deepStrictEqual(keysOf(store), [])
 
