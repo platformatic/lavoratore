@@ -99,8 +99,8 @@ An object which holds a WebSocket never moves for the load under `idle`, and wit
 the policy has no effect: use `move` to rebalance such objects.
 
 **Stability.** The tolerance and the limit of moves per round apply. Members whose loads differ by less than
-`placement.rebalance.minLoad` (0.05 cores) are left alone. Each member exchanges load once per round, and a move
-moves at most four objects, since the load the source gives is an estimate until the objects moved. The cooldown
+`placement.rebalance.minLoad` (0.05 cores) are left alone. Each member exchanges load once per class in a round, so a member hosting
+several classes can take part in several moves of the same round, and a move moves at most four objects, since the load the source gives is an estimate until the objects moved. The cooldown
 keeps an object which just moved from being moved back while its load builds up again on its new member.
 
 **Versions.** A member which does not answer `loads()` has an unknown load and takes no part in the pass by load. A
