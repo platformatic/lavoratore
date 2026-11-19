@@ -1,4 +1,4 @@
-import { deepStrictEqual, strictEqual } from 'node:assert'
+import { deepStrictEqual, ok, strictEqual } from 'node:assert'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { drainObjects } from '../lib/durable/move.js'
@@ -25,14 +25,14 @@ function member (objectKeys) {
 test('a drain moves the objects of the member and reports drained', async () => {
   const { scan, pick, move, moves } = member(['app/ns/1-active', 'app/ns/2-idle'])
   const result = await drainObjects({ scan, pick, move, logger })
-  deepStrictEqual(result, { status: 'drained', moved: 1, rebound: 1, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
+  deepStrictEqual(result, { status: 'drained', moved: 1, rebound: 1, failed: 0, blocked: 0, restoring: 0, remaining: 0, held: 0, namespaces: [] })
   strictEqual(moves.length, 2)
 })
 
 test('a drain is blocked by the objects which no member can receive', async () => {
   const { scan, move } = member(['app/ns/1-active', 'app/other/2-idle'])
   const result = await drainObjects({ scan, pick: async objectKey => (objectKey.startsWith('app/ns/') ? 'other' : null), move, logger })
-  deepStrictEqual(result, { status: 'blocked', moved: 1, rebound: 0, failed: 0, blocked: 1, remaining: 1, held: 0, namespaces: ['other'] })
+  deepStrictEqual(result, { status: 'blocked', moved: 1, rebound: 0, failed: 0, blocked: 1, restoring: 0, remaining: 1, held: 0, namespaces: ['other'] })
 })
 
 test('a drain whose scan fails is partial, whatever it found', async () => {
@@ -88,4 +88,208 @@ test('the drain does not swallow a rejected pick', async () => {
   const { scan, move } = member(['app/ns/1-active'])
   const result = await drainObjects({ scan, pick: async () => { throw new Error('no strategy') }, move, logger })
   deepStrictEqual({ status: result.status, failed: result.failed, remaining: result.remaining }, { status: 'partial', failed: 1, remaining: 1 })
+})
+
+// A member whose objects go to targets which can refuse the ones they would have to restore at once
+function restoringMember (objectKeys, { targets = ['b', 'c'], full = new Set() } = {}) {
+  const placed = new Set(objectKeys)
+  const moves = []
+
+  return {
+    placed,
+    moves,
+    full,
+    scan: async () => Array.from(placed),
+    pick: async (objectKey, exclude = []) => targets.find(target => !exclude.includes(target)) ?? null,
+    move: async (objectKey, to, { forced = false } = {}) => {
+      moves.push({ objectKey, to, forced })
+
+      if (!forced && full.has(to)) {
+        return { outcome: 'refused', objectKey, to, reason: 'restoring', waiter: null }
+      }
+
+      placed.delete(objectKey)
+      return { outcome: 'moved', objectKey, to, evicted: !forced, prepared: !forced }
+    }
+  }
+}
+
+test('an object refused by a member which restores too much goes to another one, and stays when they all refuse', async () => {
+  const one = restoringMember(['app/ns/1'], { full: new Set(['b']) })
+  strictEqual((await drainObjects({ scan: one.scan, pick: one.pick, move: one.move, logger })).status, 'drained')
+  deepStrictEqual(one.moves.map(move => move.to), ['b', 'c'])
+
+  // Every member refuses: the object is still served by its member, and the drain says why it is not over
+  const all = restoringMember(['app/ns/1', 'app/ns/2'], { full: new Set(['b', 'c']) })
+  const result = await drainObjects({ scan: all.scan, pick: all.pick, move: all.move, logger })
+  deepStrictEqual(result, { status: 'blocked', moved: 0, rebound: 0, failed: 0, blocked: 2, restoring: 2, remaining: 2, held: 0, namespaces: ['ns'] })
+  strictEqual(all.placed.size, 2)
+
+  // A forced drain rebinds them, without asking
+  const forced = restoringMember(['app/ns/1', 'app/ns/2'], { full: new Set(['b', 'c']) })
+  const done = await drainObjects({ scan: forced.scan, pick: forced.pick, move: forced.move, logger, force: true })
+  deepStrictEqual([done.status, done.rebound], ['drained', 2])
+  ok(forced.moves.every(move => move.forced))
+})
+
+test('a member which stops rebinds what its targets refused from its cutoff, before its deadline', async () => {
+  const { scan, pick, move, moves, placed } = restoringMember(['app/ns/1', 'app/ns/2'], { full: new Set(['b', 'c']) })
+  const cutoff = Promise.withResolvers()
+  const started = Date.now()
+  setTimeout(() => cutoff.resolve(), 200)
+
+  const result = await drainObjects({ scan, pick, move, logger, deadline: started + 2000, cutoff: cutoff.promise })
+  const elapsed = Date.now() - started
+
+  deepStrictEqual([result.status, result.rebound, placed.size], ['drained', 2, 0])
+  ok(elapsed >= 190 && elapsed < 1500, `The drain took ${elapsed} milliseconds`)
+  // Until the cutoff the objects stayed, since their member still served them
+  deepStrictEqual(moves.filter(move => move.forced).map(move => move.objectKey).sort(), ['app/ns/1', 'app/ns/2'])
+
+  // A drain without a deadline does not wait for a cutoff which may never come
+  const running = restoringMember(['app/ns/1'], { full: new Set(['b', 'c']) })
+  strictEqual((await drainObjects({ scan: running.scan, pick: running.pick, move: running.move, logger, cutoff: new Promise(() => {}) })).status, 'blocked')
+})
+
+test('the last pass does not wait for the moves in progress, nor for the ones which did not rebind yet', async () => {
+  // The eight workers are all taken: seven by moves which wait for their restore past the deadline, one by a move
+  // which still waits to reserve. A ninth object has no worker to move it.
+  const waiting = Array.from({ length: 7 }, (_, i) => `app/ns/prepare-${i}`)
+  const placed = new Set([...waiting, 'app/ns/reserving', 'app/ns/ninth'])
+  const forced = []
+  const cutoff = Promise.withResolvers()
+  let stopped = null
+
+  const move = async (objectKey, to, { forced: isForced = false, isCutoff = null } = {}) => {
+    // As performMove(): an object which is not on the member anymore is not moved again
+    if (!placed.has(objectKey)) {
+      return { outcome: 'refused', objectKey, to, reason: 'moved' }
+    }
+
+    if (isForced) {
+      forced.push(objectKey)
+      placed.delete(objectKey)
+      return { outcome: 'moved', objectKey, to, evicted: false, prepared: false }
+    }
+
+    if (objectKey === 'app/ns/reserving') {
+      // The answer to its reservation comes after the cutoff: the move stops there, and did not rebind
+      await sleep(300)
+      stopped = isCutoff()
+      return { outcome: 'refused', objectKey, to, reason: 'cutoff' }
+    }
+
+    // Rebound, then waiting for its new member until after the deadline
+    placed.delete(objectKey)
+    await sleep(5000, null, { ref: false })
+    return { outcome: 'moved', objectKey, to, evicted: true, prepared: true }
+  }
+
+  const scan = async () => Array.from(placed)
+  setTimeout(() => cutoff.resolve(), 100)
+  const started = Date.now()
+  const result = await drainObjects({ scan, pick: async () => 'b', move, logger, concurrency: 8, deadline: started + 1000, cutoff: cutoff.promise })
+
+  // Both were rebound before the deadline, by the last pass
+  deepStrictEqual(forced.sort(), ['app/ns/ninth', 'app/ns/reserving'])
+  strictEqual(stopped, true)
+  strictEqual(placed.size, 0)
+  ok(Date.now() - started <= 1100)
+  strictEqual(result.status, 'partial')
+})
+
+test('a drain which is aborted starts no more moves', async () => {
+  // A member which stops aborts the drain it joined when its deadline comes: the drain had none of its own
+  const placed = new Set(Array.from({ length: 6 }, (_, i) => `app/ns/${i}`))
+  const controller = new AbortController()
+  const started = []
+
+  const move = async (objectKey, to) => {
+    started.push(objectKey)
+    await sleep(100)
+    placed.delete(objectKey)
+    return { outcome: 'moved', objectKey, to, evicted: true, prepared: true }
+  }
+
+  setTimeout(() => controller.abort(), 50)
+  const result = await drainObjects({ scan: async () => Array.from(placed), pick: async () => 'b', move, logger, concurrency: 2, signal: controller.signal })
+
+  // The two moves in progress complete, and the four others never start
+  strictEqual(result.status, 'partial')
+  strictEqual(started.length, 2)
+  await sleep(200)
+  strictEqual(started.length, 2)
+})
+
+test('a drain which is aborted while it chooses a member does not start the move', async () => {
+  for (const force of [false, true]) {
+    const controller = new AbortController()
+    const choosing = Promise.withResolvers()
+    const chosen = Promise.withResolvers()
+    const moves = []
+
+    const drain = drainObjects({
+      scan: async () => ['app/ns/1'],
+      pick: async () => {
+        choosing.resolve()
+        await chosen.promise
+        return 'b'
+      },
+      move: async (objectKey, to) => {
+        moves.push(objectKey)
+        return { outcome: 'moved', objectKey, to, evicted: true, prepared: true }
+      },
+      logger,
+      signal: controller.signal,
+      force
+    })
+
+    // The member is being chosen when the drain is aborted, and is found afterwards
+    await choosing.promise
+    controller.abort()
+    chosen.resolve()
+
+    strictEqual((await drain).status, 'partial')
+    deepStrictEqual(moves, [], `force: ${force}`)
+  }
+
+  // The last pass of a member which stops, too
+  const controller = new AbortController()
+  const cutoff = Promise.withResolvers()
+  const chosen = Promise.withResolvers()
+  const moves = []
+  let picks = 0
+
+  const drain = drainObjects({
+    scan: async () => ['app/ns/1'],
+    pick: async () => {
+      // The first pass finds its member, which refuses; the last pass is held while it chooses
+      if (++picks > 1) {
+        await chosen.promise
+      }
+
+      return 'b'
+    },
+    move: async (objectKey, to, { forced = false } = {}) => {
+      if (!forced) {
+        return { outcome: 'refused', objectKey, to, reason: 'restoring', waiter: null }
+      }
+
+      moves.push(objectKey)
+      return { outcome: 'moved', objectKey, to, evicted: false, prepared: false }
+    },
+    logger,
+    deadline: Date.now() + 5000,
+    signal: controller.signal,
+    cutoff: cutoff.promise
+  })
+
+  await sleep(50)
+  cutoff.resolve()
+  await sleep(50)
+  controller.abort()
+  chosen.resolve()
+
+  strictEqual((await drain).status, 'partial')
+  deepStrictEqual(moves, [])
 })

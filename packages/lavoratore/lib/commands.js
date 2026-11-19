@@ -14,7 +14,8 @@ const refusals = {
   dead: to => `the member "${to}" is not live`,
   draining: to => `the member "${to}" is draining`,
   unpromoted: to => `the member "${to}" is not promoted`,
-  unhosted: to => `the member "${to}" does not host its class`
+  unhosted: to => `the member "${to}" does not host its class`,
+  restoring: to => `the member "${to}" restores too much already to restore it at once: try again, or move it with --no-prepare`
 }
 
 function describeRefusal (reason, to) {
@@ -245,9 +246,12 @@ async function move (logger, configFile, args, { application, parseArgs, logFata
         case 'drained':
           logger.info(`Drained the member "${from}" of the application "${application.id}"${where}: ${result.moved} Durable Objects moved, ${result.rebound} rebound, and it receives no new ones.`)
           break
-        case 'blocked':
-          logFatalError(logger, `The member "${from}" of the application "${application.id}" is draining, but ${result.remaining} Durable Objects of the classes ${result.namespaces.join(', ')} have no other member to go to${where}: ${result.moved} moved, ${result.rebound} rebound.`)
+        case 'blocked': {
+          // The members which restore too much already, see docs/design/restore-limit.md
+          const restoring = result.restoring > 0 ? ` (${result.restoring} because the other members restore too much already: run the command again, or with --no-prepare)` : ''
+          logFatalError(logger, `The member "${from}" of the application "${application.id}" is draining, but ${result.remaining} Durable Objects of the classes ${result.namespaces.join(', ')} have no other member to go to${where}${restoring}: ${result.moved} moved, ${result.rebound} rebound.`)
           break
+        }
         default:
           logFatalError(logger, `The member "${from}" of the application "${application.id}" is draining, but ${result.remaining} Durable Objects are left on it: ${result.moved} moved, ${result.rebound} rebound, ${result.failed} failed, ${result.blocked} without a member to go to${where}. Run the command again.`)
       }

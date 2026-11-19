@@ -113,7 +113,7 @@ test('a member drained on request receives no new Durable Objects until it resta
 
   // The request is served by any thread of the member, which moves the objects of all its threads
   const result = await getJSON(a, '/drain')
-  deepStrictEqual(result, { status: 'drained', moved: 3, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
+  deepStrictEqual(result, { status: 'drained', moved: 3, rebound: 0, failed: 0, blocked: 0, restoring: 0, remaining: 0, held: 0, namespaces: [] })
   strictEqual((await registry.getMember(a.memberId)).draining, true)
 
   for (const object of own) {
@@ -128,12 +128,12 @@ test('a member drained on request receives no new Durable Objects until it resta
   deepStrictEqual(await getJSON(b, `/move/${own[0].name}?to=${a.memberId}`), { outcome: 'refused', objectKey: objectKeyOf(own[0].id), to: a.memberId, reason: 'draining' })
 
   // Draining again finds nothing to do
-  deepStrictEqual(await getJSON(a, '/drain'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
+  deepStrictEqual(await getJSON(a, '/drain'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, restoring: 0, remaining: 0, held: 0, namespaces: [] })
 
   // A poller, such as ICC, does not wait: it gets the result of the last drain of the thread it reached, or "draining"
   // while one runs. Every thread answers, so the first answers of a member can still be "draining".
-  deepStrictEqual(await getJSON(a, '/drain?wait=false'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
-  deepStrictEqual(await getJSON(a, '/drain?wait=false'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] })
+  deepStrictEqual(await getJSON(a, '/drain?wait=false'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, restoring: 0, remaining: 0, held: 0, namespaces: [] })
+  deepStrictEqual(await getJSON(a, '/drain?wait=false'), { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, restoring: 0, remaining: 0, held: 0, namespaces: [] })
 
   // The member restarted with its identity receives objects again
   await a.close()
@@ -325,7 +325,7 @@ test('a drain is blocked when no other member can receive the Durable Objects', 
   }
 
   const result = await getJSON(a, '/drain')
-  deepStrictEqual(result, { status: 'blocked', moved: 0, rebound: 0, failed: 0, blocked: 2, remaining: 2, held: 0, namespaces: [counterKeyId] })
+  deepStrictEqual(result, { status: 'blocked', moved: 0, rebound: 0, failed: 0, blocked: 2, restoring: 0, remaining: 2, held: 0, namespaces: [counterKeyId] })
   strictEqual((await registry.getMember(a.memberId)).draining, true)
 
   // The objects keep being served by the member, but new ones have no member to go to until another one joins

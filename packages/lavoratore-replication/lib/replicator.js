@@ -3,6 +3,7 @@ import { databaseUri } from '@platformatic/sqlite-js-stream-paged-vfs'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { RestoreBudget } from './budget.js'
 import { noopMetrics } from './metrics.js'
 import { createTarget, kGenerationSuperseded } from './targets.js'
 
@@ -71,10 +72,13 @@ export class Replicator {
   #metrics
   #createTarget
   #warnedUnavailable
+  #budget
 
   // retention is a boolean, or undefined to enforce it only where deletions are fenced (Postgres, not S3)
   // createTarget is replaceable, for the tests which interleave operations
-  constructor ({ snapshotTxids = 1000, snapshotInterval = 86400000, retention, pagedRestore = {}, logger, metrics = noopMetrics, createTarget: create = createTarget }) {
+  // maxRestoreBytes limits the restores the moves of objects to this Watt instance ask for, see RestoreBudget: without
+  // it they are counted and not limited. budget is replaceable, for the tests.
+  constructor ({ snapshotTxids = 1000, snapshotInterval = 86400000, retention, pagedRestore = {}, maxRestoreBytes = null, budget = null, logger, metrics = noopMetrics, createTarget: create = createTarget }) {
     this.#targets = new Map()
     this.#databases = new Map()
     this.#chains = new Map()
@@ -88,13 +92,43 @@ export class Replicator {
     this.#metrics = metrics
     this.#createTarget = create
     this.#warnedUnavailable = false
+    this.#budget = budget ?? new RestoreBudget({ limit: maxRestoreBytes })
+    this.#metrics.budget?.(() => this.#budget.stats())
+  }
+
+  // The restores a move asks this Watt instance for are reserved first, see RestoreBudget
+  reserve ({ prefix, bytes = null, wait = false, waiter = null, attempt = null }) {
+    return this.#budget.reserve({ objectKey: prefix, bytes, wait, waiter, attempt })
+  }
+
+  renewReservation ({ id }) {
+    return this.#budget.renew(id)
+  }
+
+  cancelReservation ({ id }) {
+    return this.#budget.cancel(id)
   }
 
   // Prepares a database for its new owner, restoring it from the replica unless the local copy is current: at the
   // position of the replica, and activated under the last generation registered on it. Returns whether the database
   // was restored, whether page by page, the URI the owner must open it with (that of the paged VFS when restored page
   // by page, or null for the path) and the TXID of the replica.
-  activate ({ path, url, prefix, token }) {
+  //
+  // The activation is counted in the budget of the restores before anything is read, as one of unknown size, unless
+  // it carries the reservation of a move, which gave its size: with a reservation which expired, it fails. It is
+  // counted until its restore ends, the one in the background included, or until it is known that nothing is restored.
+  activate ({ path, url, prefix, token, reservation = null }) {
+    let restore
+
+    try {
+      restore = this.#budget.begin({ objectKey: prefix, reservation })
+    } catch (err) {
+      return Promise.reject(err)
+    }
+
+    // A restore page by page goes on after the activation
+    let filling = false
+
     return this.#run(path, async previous => {
       if (previous) {
         previous.replica.close()
@@ -143,13 +177,31 @@ export class Replicator {
       } else if (!existsSync(path) || (await replica.localPos()) !== remote || registered === null || activated !== registered) {
         // A database a paged restore did not complete has no local position, so it is restored again
         replica.close()
-        ;({ filled } = await this.#restore(replica, path))
+        let size
+        ;({ filled, size } = await this.#restore(replica, path))
         restored = true
+
+        // The restore goes on in the background from here: it is counted until it ends, whatever becomes of the
+        // activation
+        if (filled !== null) {
+          filling = true
+          restore.setSize(size)
+          filled.promise.then(() => {}, () => {}).finally(() => restore.end())
+        }
       }
 
-      // The folder of a new database does not exist yet
-      await mkdir(dirname(path), { recursive: true })
-      await writeFile(generationPath(path), String(token))
+      try {
+        // The folder of a new database does not exist yet
+        await mkdir(dirname(path), { recursive: true })
+        await writeFile(generationPath(path), String(token))
+      } catch (err) {
+        // Nobody will open the database: the restore in the background is stopped, as when a database is released
+        if (filled !== null) {
+          replica.close()
+        }
+
+        throw err
+      }
 
       this.#databases.set(path, {
         replica,
@@ -180,6 +232,22 @@ export class Replicator {
       }
 
       return { restored, paged: filled !== null, uri: filled !== null ? databaseUri(path) : null, txid: remote.toString() }
+    }).then(result => {
+      if (!filling) {
+        restore.end()
+      }
+
+      return result
+    }, err => {
+      // The owner raises its token and activates again: the room made for its restore is kept until then. A restore
+      // which goes on in the background ends its count itself.
+      if (err.code === kGenerationSuperseded) {
+        restore.unclaim()
+      } else if (!filling) {
+        restore.end()
+      }
+
+      throw err
     })
   }
 
@@ -348,7 +416,7 @@ export class Replicator {
     if (!enabled) {
       await replica.restore({ outputPath: path })
       this.#metrics.restored(false, start)
-      return { filled: null }
+      return { filled: null, size: null }
     }
 
     const result = await replica.restorePaged({ ...options, onMiss: (pgno, pages, milliseconds) => this.#metrics.pageMissed(milliseconds) })
@@ -359,7 +427,7 @@ export class Replicator {
       this.#logger?.warn({ err: result.unavailable }, 'Large Durable Object databases are restored fully, as the paged VFS cannot be used.')
     }
 
-    return { filled: result.paged ? { promise: result.filled, start } : null }
+    return { filled: result.paged ? { promise: result.filled, start } : null, size: result.size }
   }
 
   #snapshotDue (database, txid) {

@@ -73,7 +73,7 @@ test('a round asks the sources for the moves the policy plans', async () => {
     }
   })
 
-  deepStrictEqual(await rebalancer.round(), { status: 'moved', members: 2, planned: 4, moved: 3, refused: 1, failed: 0, kept: 0 })
+  deepStrictEqual(await rebalancer.round(), { status: 'moved', members: 2, planned: 4, moved: 3, refused: 1, failed: 0, kept: 0, deferred: 0 })
   // The moves say whether they evacuate a member or balance two, for placement.rebalance.activeObjects
   deepStrictEqual(requests, [{ from: 'a', to: 'b', keyId: 'ns', count: 4, evacuation: false, owner: requests[0].owner }])
   strictEqual(typeof requests[0].owner, 'string')
@@ -81,11 +81,11 @@ test('a round asks the sources for the moves the policy plans', async () => {
 
   // The active objects a source left in place are counted, and a source which predates the count reports none
   const keeping = new Rebalancer({ registry, logger, options, requestMoves: async move => ({ moved: 1, refused: 0, failed: 0, kept: move.count - 1, lost: 0 }) })
-  deepStrictEqual(await keeping.round(), { status: 'moved', members: 2, planned: 4, moved: 1, refused: 0, failed: 0, kept: 3 })
+  deepStrictEqual(await keeping.round(), { status: 'moved', members: 2, planned: 4, moved: 1, refused: 0, failed: 0, kept: 3, deferred: 0 })
 
   // A source which cannot be asked counts its moves as failed
   const failing = new Rebalancer({ registry, logger, options, requestMoves: async () => { throw new Error('boom') } })
-  deepStrictEqual(await failing.round(), { status: 'moved', members: 2, planned: 4, moved: 0, refused: 0, failed: 4, kept: 0 })
+  deepStrictEqual(await failing.round(), { status: 'moved', members: 2, planned: 4, moved: 0, refused: 0, failed: 4, kept: 0, deferred: 0 })
 })
 
 test('a namespace with protected objects does not consume every round', async () => {
@@ -111,7 +111,7 @@ test('a round which loses its claim stops asking for moves', async () => {
   const requests = []
   const rebalancer = new Rebalancer({ registry, logger, options, requestMoves: async move => { requests.push(move); return { moved: move.count, refused: 0, failed: 0, lost: 0 } } })
 
-  deepStrictEqual(await rebalancer.round(), { status: 'lost', members: 2, planned: 8, moved: 4, refused: 0, failed: 0, kept: 0 })
+  deepStrictEqual(await rebalancer.round(), { status: 'lost', members: 2, planned: 8, moved: 4, refused: 0, failed: 0, kept: 0, deferred: 0 })
   strictEqual(requests.length, 1)
   strictEqual(typeof requests[0].owner, 'string')
 })
@@ -123,7 +123,7 @@ test('the claim is renewed while a source moves its objects, and a round stops w
   const requests = []
   const kept = new Rebalancer({ registry: slow, logger, options: { ...options, interval: 300 }, requestMoves: async move => { requests.push(move); await sleep(500); return { moved: move.count, refused: 0, failed: 0, lost: 0 } } })
 
-  deepStrictEqual(await kept.round(), { status: 'moved', members: 2, planned: 8, moved: 8, refused: 0, failed: 0, kept: 0 })
+  deepStrictEqual(await kept.round(), { status: 'moved', members: 2, planned: 8, moved: 8, refused: 0, failed: 0, kept: 0, deferred: 0 })
   strictEqual(requests.length, 2)
   ok(slow.renewals >= 6, `The claim was renewed ${slow.renewals} times only`)
 
@@ -132,12 +132,12 @@ test('the claim is renewed while a source moves its objects, and a round stops w
   requests.length = 0
   const stopped = new Rebalancer({ registry: lost, logger, options: { ...options, interval: 300 }, requestMoves: async move => { requests.push(move); await sleep(500); return { moved: move.count, refused: 0, failed: 0, lost: 0 } } })
 
-  deepStrictEqual(await stopped.round(), { status: 'lost', members: 2, planned: 4, moved: 4, refused: 0, failed: 0, kept: 0 })
+  deepStrictEqual(await stopped.round(), { status: 'lost', members: 2, planned: 4, moved: 4, refused: 0, failed: 0, kept: 0, deferred: 0 })
   strictEqual(requests.length, 1)
 
   // A source which found the claim lost reports the moves it did not make: the round stops too
   const reported = new Rebalancer({ registry: fakeRegistry(members), logger, options, requestMoves: async move => ({ moved: 1, refused: 0, failed: 0, lost: move.count - 1 }) })
-  deepStrictEqual(await reported.round(), { status: 'lost', members: 2, planned: 4, moved: 1, refused: 0, failed: 0, kept: 0 })
+  deepStrictEqual(await reported.round(), { status: 'lost', members: 2, planned: 4, moved: 1, refused: 0, failed: 0, kept: 0, deferred: 0 })
 })
 
 test('a round is skipped by followers, without the index, with few members, when another member rebalances, and when nothing is to move', async () => {
@@ -199,7 +199,7 @@ test('with the "load" policy a round asks the members for their load, and leaves
   deepStrictEqual({ ...requests[0], load: undefined, maxLoad: undefined, owner: undefined }, { from: 'a', to: 'b', keyId: 'ns', count: 4, evacuation: false, load: undefined, maxLoad: undefined, owner: undefined })
   ok(requests[0].maxLoad >= requests[0].load)
   ok(Math.abs(requests[0].load - 0.4) < 1e-9, `${requests[0].load}`)
-  deepStrictEqual({ ...result, plannedLoad: undefined }, { status: 'moved', members: 3, planned: 4, moved: 1, refused: 0, failed: 0, kept: 1, plannedLoad: undefined, movedLoad: 0.3 })
+  deepStrictEqual({ ...result, plannedLoad: undefined }, { status: 'moved', members: 3, planned: 4, moved: 1, refused: 0, failed: 0, kept: 1, deferred: 0, plannedLoad: undefined, movedLoad: 0.3 })
 
   // The policy cannot run without a way to ask
   throws(() => new Rebalancer({ registry, logger, options: { ...options, policy: 'load' }, requestMoves: async () => {} }), TypeError)
@@ -327,4 +327,35 @@ test('a member which does not report its load in time has none, and the claim is
     requestMoves: async () => { throw new Error('No move is expected') }
   })
   strictEqual((await lost.round()).status, 'lost')
+})
+
+test('a member which received the objects of an evacuation in place of the planned one is given no load in the round', async () => {
+  // d is draining with one object, which the policy sends to b, the member with the fewest; a has all the load
+  const members = { a: { objects: { ns: 6 } }, b: { objects: { ns: 1 } }, c: { objects: { ns: 6 } }, d: { objects: { ns: 1 }, draining: true } }
+  const loads = { a: { ns: 0.8 }, b: { ns: 0 }, c: { ns: 0 }, d: { ns: 0 } }
+  const run = async others => {
+    const requests = []
+    const rebalancer = new Rebalancer({
+      registry: fakeRegistry(members),
+      logger,
+      options: { ...options, policy: 'load', minLoad: 0.05 },
+      requestLoads: async ({ from }) => loads[from],
+      requestMoves: async move => {
+        requests.push([move.from, move.to, move.evacuation, move.load > 0])
+        return { moved: move.count, refused: 0, failed: 0, kept: 0, lost: 0, load: move.load, ...(move.evacuation && others ? { others } : {}) }
+      }
+    })
+
+    await rebalancer.round()
+    return requests
+  }
+
+  // The evacuation goes to b as planned, and the load of a to c, the idle member which received nothing
+  const planned = await run(null)
+  deepStrictEqual(planned.slice(0, 2), [['d', 'b', true, false], ['a', 'c', false, true]])
+
+  // b would not restore the object, which went to c instead: c is not sent the load of a on top of it
+  const alternate = await run(['c'])
+  deepStrictEqual(alternate[0], ['d', 'b', true, false])
+  strictEqual(alternate.some(([, to, , byLoad]) => byLoad && to === 'c'), false)
 })

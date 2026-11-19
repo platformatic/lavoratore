@@ -36,12 +36,13 @@ export class ReplicationCapability extends BaseCapability {
 
     await super._start({ listen: false })
 
-    const { snapshotTxids, snapshotInterval, retention, pagedRestore } = this.config.replication
+    const { snapshotTxids, snapshotInterval, retention, pagedRestore, maxRestoreBytes } = this.config.replication
     const replicator = new Replicator({
       snapshotTxids,
       snapshotInterval,
       retention,
       pagedRestore,
+      maxRestoreBytes: maxRestoreBytes > 0 ? maxRestoreBytes : null,
       logger: this.logger,
       metrics: createMetrics(getPrometheus({ throwOnMissing: false }))
     })
@@ -69,6 +70,10 @@ export class ReplicationCapability extends BaseCapability {
 
     getMessaging().handle({
       activate: handle(message => replicator.activate(message)),
+      // The restores the moves of objects to this Watt instance ask for, see RestoreBudget
+      reserve: handle(message => replicator.reserve(message)),
+      renewReservation: handle(message => replicator.renewReservation(message)),
+      cancelReservation: handle(message => replicator.cancelReservation(message)),
       sync: handle(counted(message => replicator.sync(message))),
       release: handle(counted(message => replicator.release(message))),
       deleteNamespace: handle(message => replicator.deleteNamespace(message)),

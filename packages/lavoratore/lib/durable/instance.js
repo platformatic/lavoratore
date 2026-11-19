@@ -156,6 +156,15 @@ export const kLoadMinSample = 1000
 
 // The load after a sample: cpuMicros microseconds of CPU time used over elapsed milliseconds, i.e. a rate in cores,
 // weighted by the share of the window the sample covers
+// The size of the database of an open storage, null when it is not available
+export function databaseSizeOf (storage, closed = false) {
+  try {
+    return storage && !storage.failure && !closed ? storage.databaseSize : null
+  } catch {
+    return null
+  }
+}
+
 export function averageLoad (load, cpuMicros, elapsed) {
   const rate = cpuMicros / 1000 / elapsed
   return load + (rate - load) * (1 - Math.exp(-elapsed / kLoadWindow))
@@ -304,11 +313,14 @@ export class Instance {
   }
 
   get databaseSize () {
-    try {
-      return this.#storage && !this.#storage.failure && !this.#closed ? this.#storage.databaseSize : 0
-    } catch {
-      return 0
-    }
+    return this.knownDatabaseSize ?? 0
+  }
+
+  // The size of the database, or null when it cannot be told: the database is not open yet, i.e. the object is being
+  // activated, is closed, or failed. Whoever needs the size, i.e. to reserve the restore of the object on another
+  // member, must not take it for an empty database.
+  get knownDatabaseSize () {
+    return databaseSizeOf(this.#storage, this.#closed)
   }
 
   // Opens the storage and runs the constructor. The input gate is closed until the constructor and any

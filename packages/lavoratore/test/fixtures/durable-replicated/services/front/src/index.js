@@ -55,10 +55,32 @@ export default {
       }
     }
 
+    // The budget of the restores of this Watt instance, asked as a member which moves an object here does: for the
+    // tests which fill it
+    if (kind === 'restores') {
+      const messaging = globalThis.platformatic.messaging
+
+      try {
+        if (action === 'cancel') {
+          return Response.json(await messaging.send('lavoratore-replication', 'cancelReservation', { id: name }))
+        }
+
+        const bytes = url.searchParams.has('bytes') ? Number(url.searchParams.get('bytes')) : null
+        return Response.json(await messaging.send('lavoratore-replication', 'reserve', { prefix: `test/${name}`, bytes, wait: false, waiter: null }))
+      } catch (err) {
+        return Response.json({ code: err.code, message: err.message }, { status: 400 })
+      }
+    }
+
     // Drains this member, as the tools of the Watt instance do
     if (kind === 'drain') {
       try {
         const message = url.searchParams.has('wait') ? { wait: url.searchParams.get('wait') !== 'false' } : {}
+
+        if (url.searchParams.get('force') === 'true') {
+          message.force = true
+        }
+
         return Response.json(await globalThis.platformatic.messaging.send('objects', 'plt:lavoratore:drain', message))
       } catch (err) {
         return Response.json({ code: err.code, message: err.message }, { status: 400 })

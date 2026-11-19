@@ -5,7 +5,7 @@ import { deepStrictEqual, ok, rejects, strictEqual, throws } from 'node:assert'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -14,6 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { Worker } from 'node:worker_threads'
 import postgres from 'postgres'
 import { createMetrics, parseReplicaUrl, Replicator } from '../index.js'
+import { kReservationExpired, RestoreBudget } from '../lib/budget.js'
 import { createTarget } from '../lib/targets.js'
 import { backends } from './backends.js'
 
@@ -519,6 +520,72 @@ for (const backend of backends) {
     await replicator.sync({ path: small.path })
     await replicator.release({ path: small.path })
     deepStrictEqual(await replicator.activate({ path: third.path, url, prefix: `${prefix}-small`, token: 2 }), { restored: true, paged: false, uri: null, txid: '1' })
+  })
+
+  test(`the restores are counted by the budget until they end, the ones in the background included (${name})`, { skip }, async t => {
+    const holding = holdingTarget()
+    const budget = new RestoreBudget({ limit: 64 * 1024 * 1024 })
+    const { replicator, open, url, prefix } = await setup(t, backend, { budget, pagedRestore: { minSize: 0 }, createTarget: holding.createTarget })
+    const empty = { reserved: 0, move: 0, demand: 0, unknown: 0, waiting: false }
+
+    // Nothing to restore: the activation is counted while the replica is read, and not after
+    const first = open('first')
+    const pending = replicator.activate({ path: first.path, url, prefix, token: 1 })
+    strictEqual(budget.stats().unknown, 1)
+    strictEqual(replicator.reserve({ prefix: 'other', bytes: 1 }).refused, true)
+    await pending
+    deepStrictEqual(budget.stats(), empty)
+
+    fillLarge(first.db, 6000)
+    await replicator.sync({ path: first.path })
+    await replicator.release({ path: first.path })
+
+    // The restore of a move: reserved by its source, claimed by the activation, counted until its last page
+    const { reservation } = replicator.reserve({ prefix, bytes: 20 * 1024 * 1024 })
+    ok(reservation)
+    strictEqual(budget.stats().reserved, 20 * 1024 * 1024)
+
+    holding.hold()
+    const second = { path: join(first.path, '..', 'second.sqlite') }
+    strictEqual((await replicator.activate({ path: second.path, url, prefix, token: 2, reservation })).paged, true)
+    deepStrictEqual({ ...budget.stats(), move: budget.stats().move > 0 }, { ...empty, move: true })
+    strictEqual(replicator.reserve({ prefix: 'other', bytes: 60 * 1024 * 1024 }).refused, true)
+
+    holding.release()
+    await waitFor(() => budget.stats().move === 0)
+    deepStrictEqual(budget.stats(), empty)
+    await replicator.release({ path: second.path })
+
+    // An activation whose reservation is gone restores nothing
+    const third = { path: join(first.path, '..', 'third.sqlite') }
+    await rejects(replicator.activate({ path: third.path, url, prefix, token: 3, reservation }), { code: kReservationExpired })
+    ok(!existsSync(third.path))
+    deepStrictEqual(budget.stats(), empty)
+
+    // A restore on demand takes the size the replica tells, and is counted until its last page too
+    holding.hold()
+    strictEqual((await replicator.activate({ path: third.path, url, prefix, token: 3 })).paged, true)
+    const { demand, unknown } = budget.stats()
+    ok(demand > 1024 * 1024 && unknown === 0, `${demand} ${unknown}`)
+    holding.release()
+    await waitFor(() => budget.stats().demand === 0)
+
+    // A failed activation is not counted anymore
+    await rejects(replicator.activate({ path: join(first.path, '..', 'fourth.sqlite'), url, prefix, token: 1 }))
+    deepStrictEqual(budget.stats(), empty)
+
+    // An activation which fails once its restore in the background started: the restore is stopped, as nobody will
+    // open the database, and is counted until it is
+    await replicator.release({ path: third.path })
+    const fifth = { path: join(first.path, '..', 'fifth.sqlite') }
+    await mkdir(`${fifth.path}-generation`)
+    holding.hold()
+    await rejects(replicator.activate({ path: fifth.path, url, prefix, token: 4 }), { code: 'EISDIR' })
+    await waitFor(() => budget.stats().demand === 0)
+    deepStrictEqual(budget.stats(), empty)
+    holding.release()
+    await sleep(300)
+    ok(existsSync(join(`${fifth.path}-litestream`, 'paged')), 'The restore went on after the activation failed')
   })
 
   test(`a database released during a paged restore is restored again by its next activation (${name})`, { skip }, async t => {

@@ -1,4 +1,5 @@
 import { ensureLoggableError } from '@platformatic/foundation'
+import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { ClusterNode } from './cluster.js'
@@ -18,14 +19,39 @@ import { namespacesInterval, ValkeyRegistry } from './valkey.js'
 // found it there before, and it moved meanwhile. A moved object is marked as such for cooldown milliseconds, so that the
 // rebalancer leaves it alone, whoever moved it.
 //
+//
+// With prepare the target restores the object at once, so the move reserves the restore first, before it changes
+// anything, see docs/design/restore-limit.md: reserve(target, { bytes, wait, waiter, attempt }) asks the target, with
+// the size of the database when the source knows it and an ID of this move, and answers { reservation }, the ID
+// activate(target, reservation) then carries, or { refused: true, waiter }. A refused move leaves the object where it
+// is. With wait, a move which needs the target to restore nothing else leaves a waiter there, whose ID is returned, and
+// given back as waiter by the next attempt. cancel(target, id) gives up a reservation the move did not use. isCutoff()
+// tells that the mover gave up reserving meanwhile, i.e. its member is about to stop: a move which finds it so after
+// its reservation stops there. A target without a limit, or which runs a version without the reservations, answers
+// with no reservation, and the move is made as before. A target which does not answer is another matter: whether it
+// has room is not known, so nothing changes, and the move is refused as "unreachable".
+//
 // Returns { outcome, ... }, where outcome is "moved", "unchanged" (the object was on the target already) or "refused"
 // with a reason: "unplaced" (the object was never placed, or its member is dead), "moved" (it moved meanwhile),
 // "dead", "draining", "unpromoted" or "unhosted" (the target is not live, is draining, is not promoted, or does not host
-// the namespace).
-export async function performMove ({ registry, objectKey, to, from: expected = null, prepare = true, reason, cooldown = 0, logger, evict, activate, rebound = null }) {
-  const refused = why => {
+// the namespace), "restoring" (the target restores too much already, with the waiter left there, if any), "unreachable"
+// or "cutoff".
+export async function performMove ({ registry, objectKey, to, from: expected = null, prepare = true, reason, cooldown = 0, logger, evict, activate, rebound = null, bytes = null, wait = false, waiter = null, reserve = null, cancel = null, isCutoff = null }) {
+  const refused = (why, extra = {}) => {
     logger.info({ objectKey, to, reason, refused: why }, 'A Durable Object was not moved.')
-    return { outcome: 'refused', objectKey, to, reason: why }
+    return { outcome: 'refused', objectKey, to, reason: why, ...extra }
+  }
+
+  let target = null
+
+  const release = async reservation => {
+    if (reservation !== null && cancel) {
+      try {
+        await cancel(target, reservation)
+      } catch (err) {
+        logger.debug({ err: ensureLoggableError(err), objectKey, member: to }, 'Cannot cancel the reservation of a restore: it expires.')
+      }
+    }
   }
 
   const from = await registry.getDestination(objectKey)
@@ -42,15 +68,40 @@ export async function performMove ({ registry, objectKey, to, from: expected = n
     return { outcome: 'unchanged', objectKey, member: to }
   }
 
-  const target = await registry.getMember(to)
+  target = await registry.getMember(to)
 
   if (!target) {
     return refused('dead')
   }
 
+  let reservation = null
+
+  if (prepare && reserve) {
+    let answer = null
+
+    try {
+      answer = await reserve(target, { bytes, wait, waiter, attempt: randomUUID() })
+    } catch (err) {
+      logger.warn({ err: ensureLoggableError(err), objectKey, member: to }, 'Cannot reserve the restore of a Durable Object on its new member: it is not moved.')
+      return refused('unreachable')
+    }
+
+    if (answer?.refused) {
+      return refused('restoring', { waiter: answer.waiter ?? null })
+    }
+
+    reservation = answer?.reservation ?? null
+
+    if (isCutoff?.()) {
+      await release(reservation)
+      return refused('cutoff')
+    }
+  }
+
   const { outcome, token } = await registry.rebindDestination(objectKey, from.memberId, to)
 
   if (outcome !== 'rebound') {
+    await release(reservation)
     return refused(outcome)
   }
 
@@ -81,7 +132,7 @@ export async function performMove ({ registry, objectKey, to, from: expected = n
 
   if (prepare) {
     try {
-      const preparation = await activate(target)
+      const preparation = await activate(target, reservation)
       prepared = preparation.prepared
 
       if (!prepared) {
@@ -103,29 +154,66 @@ function keyIdOf (objectKey) {
 
 // Moves the objects placed on a member away from it, to drain the member: when it stops, on request (see
 // DurableObjectHost.drainMember()) or by the command. scan() lists the keys of the objects placed on the member,
-// pick(objectKey) chooses the member to move one to, or null when none can receive it, and move(objectKey, to) moves
-// it, see performMove(). Each pass scans and moves the objects, concurrently up to the limit; the next pass catches the
-// objects placed on the member meanwhile, and retries the moves which failed; settle() is awaited before it, i.e. until
-// every member sees that the member is draining and places nothing on it. held() counts the leases the member still
-// holds, which its other threads release once the evictions of the objects moved away complete: the drain waits for
-// them, up to holdTimeout. Past the deadline, the drain returns at once: the moves in flight complete on their own. A
-// scan or a count which fails makes the drain partial, whatever it found.
+// pick(objectKey, exclude) chooses the member to move one to, leaving out the given ones, or null when none can
+// receive it, and move(objectKey, to, { forced, isCutoff }) moves it, see performMove(). Each pass scans and moves the
+// objects, concurrently up to the limit; the next pass catches the objects placed on the member meanwhile, and retries
+// the moves which failed; settle() is awaited before it, i.e. until every member sees that the member is draining and
+// places nothing on it. held() counts the leases the member still holds, which its other threads release once the
+// evictions of the objects moved away complete: the drain waits for them, up to holdTimeout. Past the deadline, the
+// drain returns at once: the moves in flight complete on their own. A scan or a count which fails makes the drain
+// partial, whatever it found.
+//
+// A member which restores too much already refuses an object which it would have to restore at once, see
+// performMove(): the other members are tried, and the object stays when they all refuse, which the member can afford
+// while it runs. A member which stops cannot: cutoff is a promise which resolves when it gives up, some time before the
+// deadline. From then on the moves are forced, i.e. they rebind the objects without restoring them on their new
+// member, and a last pass starts on its own, over what the scan finds on the member at that time: it does not wait for
+// the moves in progress, which can all be waiting for a restore until the deadline. With force the moves are forced
+// from the start.
 //
 // Returns the counts and the status: "drained" when no object is left on the member and no lease is held, "blocked"
-// when some objects have no member to go to, "partial" when moves failed, leases are still held, or the deadline passed
-// with objects left. The blocked objects are reported by namespace key.
-export async function drainObjects ({ scan, pick, move, logger, settle = null, held = null, holdTimeout = 10000, concurrency = 8, passes = 2, deadline = Infinity, signal = null }) {
-  const result = { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, remaining: 0, held: 0, namespaces: [] }
+// when some objects have no member to go to, or only members which restore too much (restoring counts those), "partial"
+// when moves failed, leases are still held, or the deadline passed with objects left. The blocked objects are reported
+// by namespace key.
+export async function drainObjects ({ scan, pick, move, logger, settle = null, held = null, holdTimeout = 10000, concurrency = 8, passes = 2, deadline = Infinity, signal = null, cutoff = null, force = false }) {
+  const result = { status: 'drained', moved: 0, rebound: 0, failed: 0, blocked: 0, restoring: 0, remaining: 0, held: 0, namespaces: [] }
   let expired = false
   let broken = false
+  let cut = force
+  let last = null
+  let done = false
   // An aborted drain stops as an expired one: no new move starts, and the result is partial
   const isExpired = () => expired || signal?.aborted === true
+  const isCut = () => cut
 
   const timeout = deadline === Infinity ? new Promise(() => {}) : sleep(Math.max(deadline - Date.now(), 0), null, { ref: false }).then(() => { expired = true })
   const bounded = promise => Promise.race([promise, timeout])
+  const lastPass = () => {
+    last ??= forcedPass({ scan, pick, move, logger, concurrency, result, isExpired })
+    return last
+  }
+
+  cutoff?.then(() => {
+    cut = true
+
+    if (!done && !isExpired()) {
+      // Reported by the drain, which awaits it below
+      lastPass().catch(() => {})
+    }
+  })
 
   try {
-    await bounded(drainPasses({ scan, pick, move, logger, settle, concurrency, passes, result, isExpired }))
+    await bounded(drainPasses({ scan, pick, move, logger, settle, concurrency, passes, result, isExpired, isCut }))
+
+    // A member which stops waits for its cutoff when objects are left only because their members restore too much,
+    // then rebinds them. The last pass, once started, is awaited whoever started it.
+    if (!isExpired() && cutoff && !cut && deadline !== Infinity && result.restoring > 0) {
+      await bounded(cutoff)
+    }
+
+    if (!isExpired() && cutoff && cut && !force) {
+      await bounded(lastPass())
+    }
 
     if (!isExpired()) {
       result.remaining = (await bounded(scan()))?.length ?? result.remaining
@@ -150,6 +238,8 @@ export async function drainObjects ({ scan, pick, move, logger, settle = null, h
     logger.warn({ err: ensureLoggableError(err) }, 'Cannot complete the drain of this member.')
     result.failed++
     broken = true
+  } finally {
+    done = true
   }
 
   if (isExpired() || broken) {
@@ -165,7 +255,10 @@ export async function drainObjects ({ scan, pick, move, logger, settle = null, h
   return result
 }
 
-async function drainPasses ({ scan, pick, move, logger, settle, concurrency, passes, result, isExpired }) {
+// The members tried for an object when the first one restores too much already
+const kAlternateTargets = 3
+
+async function drainPasses ({ scan, pick, move, logger, settle, concurrency, passes, result, isExpired, isCut }) {
   let settled = false
 
   for (let pass = 0; pass < passes && !isExpired(); pass++) {
@@ -183,6 +276,7 @@ async function drainPasses ({ scan, pick, move, logger, settle, concurrency, pas
     }
 
     const blocked = new Set()
+    const restoring = new Set()
     let failed = 0
     let next = 0
 
@@ -191,20 +285,43 @@ async function drainPasses ({ scan, pick, move, logger, settle, concurrency, pas
         const objectKey = objectKeys[next++]
 
         try {
-          const to = await pick(objectKey)
+          const tried = []
+          let outcome = null
+          let stopped = false
 
-          if (!to) {
-            blocked.add(objectKey)
-            continue
+          // The other members are tried when one restores too much already, until the member gives up reserving
+          do {
+            const to = await pick(objectKey, tried)
+
+            if (!to) {
+              break
+            }
+
+            // The drain expired, or was aborted, while the member was chosen: the move does not start
+            if (isExpired()) {
+              stopped = true
+              break
+            }
+
+            tried.push(to)
+            // Only the first member tried is left a waiter: the others are asked whether they have room now
+            outcome = await move(objectKey, to, { forced: isCut(), isCutoff: isCut, alternate: tried.length > 1 })
+          } while (outcome.outcome === 'refused' && outcome.reason === 'restoring' && tried.length < kAlternateTargets && !isCut() && !isExpired())
+
+          if (stopped) {
+            break
           }
 
-          const outcome = await move(objectKey, to)
-
-          if (outcome.outcome === 'moved') {
+          if (outcome === null) {
+            blocked.add(objectKey)
+          } else if (outcome.outcome === 'moved') {
             result[outcome.evicted ? 'moved' : 'rebound']++
-          } else if (outcome.outcome === 'refused' && outcome.reason !== 'moved' && outcome.reason !== 'unplaced') {
+          } else if (outcome.outcome === 'refused' && outcome.reason === 'restoring') {
+            restoring.add(objectKey)
+          } else if (outcome.outcome === 'refused' && outcome.reason !== 'moved' && outcome.reason !== 'unplaced' && outcome.reason !== 'cutoff') {
             // The target became ineligible: another one is picked by the next pass. Objects moved or released by
-            // someone else meanwhile are not on the member anymore.
+            // someone else meanwhile are not on the member anymore, and those whose move stopped at the cutoff are
+            // left to the last pass.
             failed++
           }
         } catch (err) {
@@ -217,11 +334,12 @@ async function drainPasses ({ scan, pick, move, logger, settle, concurrency, pas
     await Promise.all(Array.from({ length: Math.min(concurrency, objectKeys.length) }, worker))
 
     result.failed = failed
-    result.blocked = blocked.size
-    result.namespaces = Array.from(new Set(Array.from(blocked, keyIdOf))).sort()
+    result.restoring = restoring.size
+    result.blocked = blocked.size + restoring.size
+    result.namespaces = Array.from(new Set(Array.from([...blocked, ...restoring], keyIdOf))).sort()
 
     // Only blocked objects are left: another pass would block on them again
-    if (failed === 0 && objectKeys.length === blocked.size) {
+    if (failed === 0 && objectKeys.length === blocked.size + restoring.size) {
       break
     }
   }
@@ -230,6 +348,38 @@ async function drainPasses ({ scan, pick, move, logger, settle, concurrency, pas
   if (!settled && !isExpired()) {
     await settle?.()
   }
+}
+
+// The last pass of the drain of a member which gives up reserving, see drainObjects(): what is still placed on the
+// member is rebound, with workers of its own
+async function forcedPass ({ scan, pick, move, logger, concurrency, result, isExpired }) {
+  const objectKeys = await scan()
+  let next = 0
+
+  const worker = async () => {
+    while (next < objectKeys.length && !isExpired()) {
+      const objectKey = objectKeys[next++]
+
+      try {
+        const to = await pick(objectKey, [])
+
+        // No member to go to, or the drain expired while one was chosen
+        if (!to || isExpired()) {
+          continue
+        }
+
+        const outcome = await move(objectKey, to, { forced: true, isCutoff: null })
+
+        if (outcome.outcome === 'moved') {
+          result[outcome.evicted ? 'moved' : 'rebound']++
+        }
+      } catch (err) {
+        logger.warn({ err: ensureLoggableError(err), objectKey }, 'Cannot move a Durable Object away from this member.')
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, objectKeys.length) }, worker))
 }
 
 // Moves Durable Objects from outside the Watt instances of the application, for
@@ -318,8 +468,10 @@ export class Mover {
 
   // Drains a member, see drainObjects(): the member is marked as draining first, so that it receives no new objects,
   // and stays so. The objects go to the given member, or to members chosen by the strategy. Active objects are
-  // activated on their new member; the others are rebound only, and their next event restores them there.
-  async drain (memberId, { to = null, prepare = true } = {}) {
+  // activated on their new member; the others are rebound only, and their next event restores them there. An active
+  // object stays when the members it can go to restore too much already, see drainObjects(), unless the drain is
+  // forced, or made without prepare.
+  async drain (memberId, { to = null, prepare = true, force = false } = {}) {
     await this.#registry.setMemberDraining(memberId, true)
 
     return drainObjects({
@@ -328,8 +480,16 @@ export class Mover {
       held: () => this.#held(memberId),
       holdTimeout: this.#leaseTtl,
       scan: () => this.placedOn(memberId),
-      pick: async objectKey => to ?? (await this.pickTarget(objectKey, memberId))?.memberId ?? null,
-      move: async (objectKey, target) => this.moveObject(objectKey, target, { prepare: prepare && (await this.#registry.getLease(objectKey)) !== null, from: memberId })
+      force,
+      // A member given to the command is the only one tried
+      pick: async (objectKey, exclude = []) => {
+        if (to !== null) {
+          return exclude.includes(to) ? null : to
+        }
+
+        return (await this.#registry.pickMember(objectKey, [memberId], { refused: exclude }))?.memberId ?? null
+      },
+      move: async (objectKey, target, { forced = false } = {}) => this.moveObject(objectKey, target, { prepare: prepare && !forced && (await this.#registry.getLease(objectKey)) !== null, from: memberId })
     })
   }
 
@@ -346,7 +506,9 @@ export class Mover {
     return leases + (await this.#cluster.pending(member))
   }
 
-  // from is the member the object was found on, see performMove()
+  // from is the member the object was found on, see performMove(). With prepare the restore is reserved on the target
+  // first, with a size which is not known from here: the move is refused, with the reason "restoring", when the target
+  // restores anything else.
   moveObject (objectKey, to, { prepare = true, from = null } = {}) {
     return performMove({
       registry: this.#registry,
@@ -358,7 +520,9 @@ export class Mover {
       cooldown: this.#cooldown,
       logger: this.#logger,
       evict: (from, token) => this.#cluster.evict(from, objectKey, token),
-      activate: target => this.#cluster.prepare(target, objectKey)
+      activate: (target, reservation) => this.#cluster.prepare(target, objectKey, reservation),
+      reserve: (target, { bytes, wait, waiter, attempt }) => this.#cluster.reserveRestore(target, objectKey, bytes, wait, waiter, attempt),
+      cancel: (target, id) => this.#cluster.cancelReservation(target, id)
     })
   }
 
