@@ -13,7 +13,8 @@ export const noopMetrics = {
   overloaded: noop,
   moved: noop,
   setInstancesProvider: noop,
-  setHibernatedProvider: noop
+  setHibernatedProvider: noop,
+  setMemoryProvider: noop
 }
 
 export function createMetrics (prometheus) {
@@ -24,6 +25,7 @@ export function createMetrics (prometheus) {
   const { client, registry } = prometheus
   let getInstances = () => []
   let getHibernated = () => []
+  let getMemory = () => ({ ratio: null, cap: null })
 
   // Metrics are registered once per thread, even if the application is restarted in the same thread
   const metric = (Type, options) => registry.getSingleMetric(options.name) ?? new Type({ ...options, registers: [registry] })
@@ -37,6 +39,35 @@ export function createMetrics (prometheus) {
 
       for (const instance of getInstances()) {
         this.inc({ namespace: instance.record.className })
+      }
+    }
+  })
+
+  metric(client.Gauge, {
+    name: 'lavoratore_do_memory_utilization',
+    help: 'Memory of the Watt instance as a fraction of the limit of its container, as last read by this thread. Missing without a limit.',
+    collect () {
+      const { ratio } = getMemory()
+
+      // A gauge without labels is reset to 0, which is a value: the sample is removed when there is none
+      if (ratio === null) {
+        this.remove()
+      } else {
+        this.set(ratio)
+      }
+    }
+  })
+
+  metric(client.Gauge, {
+    name: 'lavoratore_do_objects_cap',
+    help: 'Durable Objects this thread may keep in memory: the number configured, or the lower one set under memory pressure. Missing when nothing bounds them.',
+    collect () {
+      const { cap } = getMemory()
+
+      if (cap === null) {
+        this.remove()
+      } else {
+        this.set(cap)
       }
     }
   })
@@ -202,6 +233,9 @@ export function createMetrics (prometheus) {
     },
     setInstancesProvider (provider) {
       getInstances = provider
+    },
+    setMemoryProvider (provider) {
+      getMemory = provider
     }
   }
 }

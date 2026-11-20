@@ -198,6 +198,10 @@ export class Instance {
   #idleWaiters
   #waitUntil
   #idleTimer
+  // The events the host found this instance for which did not complete, see pin()
+  #pins = 0
+  // Whether the activation completed, see markStarted()
+  #started = false
   #failure
   #closed
   #sockets
@@ -402,7 +406,7 @@ export class Instance {
   async dispatch (fn, measure = true) {
     this.#inflight++
     this.lastUsed = Date.now()
-    clearTimeout(this.#idleTimer)
+    this.#stopIdleTimer()
 
     try {
       const waiting = this.#enqueue()
@@ -636,7 +640,7 @@ export class Instance {
       })
 
     this.#waitUntil.add(tracked)
-    clearTimeout(this.#idleTimer)
+    this.#stopIdleTimer()
   }
 
   abort (reason) {
@@ -679,7 +683,7 @@ export class Instance {
     }
 
     this.#sockets.add(ws)
-    clearTimeout(this.#idleTimer)
+    this.#stopIdleTimer()
 
     ws[kOnClosed](() => {
       this.#sockets.delete(ws)
@@ -702,7 +706,7 @@ export class Instance {
       return this.#closed
     }
 
-    clearTimeout(this.#idleTimer)
+    this.#stopIdleTimer()
 
     for (const ws of this.#sockets) {
       ws[kClose](resetCode, resetReason, true)
@@ -820,6 +824,40 @@ export class Instance {
     }
   }
 
+  #stopIdleTimer () {
+    clearTimeout(this.#idleTimer)
+    this.#idleTimer = null
+  }
+
+  // Whether the instance is idle, i.e. is waiting for its idle timeout: it is activated, no event runs or waits, the
+  // host is not about to give it one, no promise given to ctx.waitUntil() is pending, no alarm runs, and no WebSocket
+  // accepted without hibernation is open. Such an instance can be evicted before its timeout, to make room.
+  get evictable () {
+    return this.#idleTimer !== null && this.#pins === 0 && this.#started && !this.#closed && !this.draining
+  }
+
+  // The host found this instance for an event, which it is about to give it: from the lookup to the end of the event
+  // the instance is not idle, whatever it awaits in between, i.e. its activation. Every pin() has its unpin().
+  pin () {
+    this.#pins++
+    this.#stopIdleTimer()
+  }
+
+  // The event is over, or there was none to run, i.e. an alarm which was moved since: the instance can be idle again
+  unpin () {
+    this.#pins--
+
+    if (this.#pins === 0) {
+      this.#checkIdle()
+    }
+  }
+
+  // The activation completed, with the constructor of the class and what it blocked the events on: before that the
+  // instance is never idle, even when a promise its constructor gave to ctx.waitUntil() settles
+  markStarted () {
+    this.#started = true
+  }
+
   // Starts the idle timeout of an instance which was activated with no event to run, i.e. prepared by a move: the
   // timeout otherwise starts when an event completes, and an instance which receives none would never be evicted
   startIdleTimeout () {
@@ -838,7 +876,7 @@ export class Instance {
       resolve()
     }
 
-    if (this.#waitUntil.size > 0 || this.alarmRunning || this.#closed) {
+    if (this.#waitUntil.size > 0 || this.alarmRunning || this.#closed || this.#pins > 0 || !this.#started) {
       return
     }
 
@@ -852,7 +890,7 @@ export class Instance {
       return
     }
 
-    clearTimeout(this.#idleTimer)
+    this.#stopIdleTimer()
     this.#idleTimer = setTimeout(() => this.#onIdle(this), this.#idleTimeout).unref()
   }
 }

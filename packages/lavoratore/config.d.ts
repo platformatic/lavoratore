@@ -1437,6 +1437,23 @@ export interface PlatformaticLavoratoreConfig {
        */
       idleTimeout?: number;
       /**
+       * The Durable Objects each thread keeps in memory. Past them the idle objects used least recently are evicted, as after "idleTimeout", and when every object is busy the activation of one more fails as overloaded.
+       */
+      memory?: {
+        /**
+         * Objects in memory of each thread. Default: no cap.
+         */
+        maxObjects?: number | null;
+        /**
+         * Fraction of the memory limit of the container above which the Watt instance is under memory pressure: each thread then keeps a tenth fewer objects than it holds, and again while its memory keeps growing. null disables it, and so does a container without a memory limit.
+         */
+        pressure?: number | null;
+        /**
+         * Milliseconds between two reads of the memory.
+         */
+        checkInterval?: number;
+      };
+      /**
        * The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID and can be forged.
        */
       secret?: string;

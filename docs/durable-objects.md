@@ -288,6 +288,32 @@ Objects have the limits of SQLite-backed Durable Objects on Cloudflare, so an ap
 
 CPU time per event, 30 seconds on Cloudflare, is not limited: a worker thread cannot stop an event without stopping every other object it runs.
 
+## The objects in memory
+
+An object in memory costs a few hundred kilobytes before it stores anything, most of them for its SQLite database and outside the heap of JavaScript, and its data on top: see [the design note](design/memory-limits.md) for the figures. Objects leave memory after `idleTimeout` without events. A Watt instance which receives events for more objects than fit in its memory within that time would run out of it, and be stopped with all its objects. Two settings of `durableObjects.memory` bound the objects each thread keeps:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `maxObjects` | none | Objects in memory of each thread. |
+| `pressure` | `0.8` | Fraction of the memory limit of the container above which the Watt instance is under memory pressure. |
+
+- Past the cap, the idle objects used least recently are evicted, as after `idleTimeout`, and only those which that timeout would evict: with no event running or waiting, no promise given to `ctx.waitUntil()` pending, and no WebSocket accepted without hibernation open. An object which was just activated is not evicted before its first event. Their state is on disk, and in the replica when there is one, so the next event of each one activates it again. An object whose hibernatable WebSockets are open hibernates, and its sockets stay open.
+- Under memory pressure each thread keeps a tenth fewer objects than it holds. The memory an object gives back is not returned to the system, it is used by the next object: so the memory does not come down, and the cap is what keeps it from growing. While it still grows, i.e. the objects which stay are larger, the cap is lowered by one more tenth. It is lifted when the memory comes down under the threshold.
+- The memory is the resident set of the process of the Watt instance, compared with the limit of its container. Without a limit, i.e. outside a container, only `maxObjects` applies.
+- When too few objects in memory are idle and the thread holds as many as it may, the activation of one more fails with an overload error, see [limits](#limits): one more object would take the Watt instance down with all of them. These errors are counted by `lavoratore_do_overloaded_total` with the reason `memory`, which tells that the application needs more Watt instances, or more memory.
+
+```json
+{
+  "lavoratore": {
+    "durableObjects": {
+      "memory": { "maxObjects": 2000, "pressure": 0.8 }
+    }
+  }
+}
+```
+
+The cap is by thread: a Watt instance with four workers and `maxObjects: 2000` keeps 8000 objects at most.
+
 ## Replication
 
 With `storage.replica`, every object is replicated to Postgres or S3 with [sqlite-js-stream](https://github.com/platformatic/sqlite-js-stream), and the storage folder only caches the databases, so it can be an `emptyDir`:
@@ -741,7 +767,9 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_storage_bytes{namespace}` | gauge |
 | `lavoratore_do_cpu_load{namespace}` | gauge: CPU time of the events of the active objects per unit of time, in cores, averaged over a minute |
 | `lavoratore_do_activations_total{namespace}` | counter |
-| `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `shutdown`, `rebalance`, `moved`, `lease_lost`, `abort`, `error`) |
+| `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `capacity`, `pressure`, `shutdown`, `rebalance`, `moved`, `lease_lost`, `abort`, `error`) |
+| `lavoratore_do_memory_utilization` | gauge: memory of the Watt instance as a fraction of the limit of its container, missing without a limit |
+| `lavoratore_do_objects_cap` | gauge: objects a thread may keep in memory, missing when nothing bounds them |
 | `lavoratore_do_moves_total{namespace,reason,outcome}` | counter: moves between Watt instances, by reason (`command`, `drain`, `rebalance`) and outcome (`moved`, `refused`, `failed`) |
 | `lavoratore_do_move_seconds{reason}` | histogram: from the rebinding of the placement to the activation on the new Watt instance |
 | `lavoratore_do_calls_total{namespace,result}` | counter |
@@ -752,7 +780,7 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_replication_seconds{namespace}` | histogram |
 | `lavoratore_do_restores_total{namespace,mode}` | counter (`full`, `paged`) |
 | `lavoratore_do_event_cpu_seconds{namespace}` | histogram |
-| `lavoratore_do_overloaded_total{namespace,reason}` | counter (`queued_events`, `queue_time`) |
+| `lavoratore_do_overloaded_total{namespace,reason}` | counter (`queued_events`, `queue_time`, `memory`) |
 | `lavoratore_do_replication_queue_seconds` | histogram, reported by the replication application: time a sync waits in its thread before it starts |
 | `lavoratore_do_restore_seconds{mode}` | histogram, reported by the replication application: time until a restored database can be opened (`full`, `paged`) |
 | `lavoratore_do_page_miss_seconds` | histogram, reported by the replication application: time a query of an object restored page by page waited for a page |

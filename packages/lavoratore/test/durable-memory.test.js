@@ -1,0 +1,287 @@
+import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { request } from 'undici'
+import { resolveLimits } from '../lib/durable/config.js'
+import { Instance } from '../lib/durable/instance.js'
+import { MemoryGovernor } from '../lib/durable/memory.js'
+import { createMetrics } from '../lib/durable/metrics.js'
+import { createRuntime } from './helper.js'
+
+// The Prometheus client of Watt, which Lavoratore gets from the runtime and does not depend on itself
+const client = createRequire(createRequire(import.meta.url).resolve('@platformatic/runtime'))('@platformatic/prom-client')
+
+test('the cap on the objects is the lower of the number configured and the one set under memory pressure', () => {
+  const memory = { used: 0, limit: 1000 }
+  const governor = new MemoryGovernor({ pressure: 0.8, read: () => memory })
+
+  // Nothing bounds the objects under the threshold
+  memory.used = 700
+  strictEqual(governor.check(100), null)
+  strictEqual(governor.ratio, 0.7)
+  strictEqual(governor.underPressure, false)
+
+  // Above it the thread keeps a tenth fewer objects than it holds
+  memory.used = 850
+  strictEqual(governor.check(100), 90)
+  strictEqual(governor.underPressure, true)
+
+  // The memory given back by the objects evicted is not returned to the system: while it does not grow, the cap stays
+  strictEqual(governor.check(90), 90)
+  memory.used = 860
+  strictEqual(governor.check(90), 90)
+
+  // It grows all the same, i.e. the objects left got larger: a tenth fewer again, of the objects the cap allows
+  memory.used = 880
+  strictEqual(governor.check(95), 81)
+
+  // Never below none
+  const full = new MemoryGovernor({ pressure: 0.8, read: () => ({ used: 990, limit: 1000 }) })
+  strictEqual(full.check(3), 2)
+  strictEqual(full.check(0), 2)
+
+  // The cap is lifted when the memory comes down under the threshold, with a margin
+  memory.used = 790
+  strictEqual(governor.check(81), 81)
+  memory.used = 700
+  strictEqual(governor.check(81), null)
+  strictEqual(governor.underPressure, false)
+
+  // A low threshold can be left too: the margin is at most half of it
+  const low = new MemoryGovernor({ pressure: 0.01, read: () => memory })
+  memory.used = 20
+  strictEqual(low.check(10), 9)
+  memory.used = 6
+  strictEqual(low.check(9), 9)
+  memory.used = 4
+  strictEqual(low.check(9), null)
+
+  // With a number configured the lower one applies
+  const capped = new MemoryGovernor({ maxObjects: 50, pressure: 0.8, read: () => memory })
+  strictEqual(capped.check(40), 50)
+  memory.used = 900
+  strictEqual(capped.check(40), 36)
+  strictEqual(capped.check(100), 36)
+  memory.used = 100
+  strictEqual(capped.check(100), 50)
+})
+
+test('the memory is not looked at without a limit, or when the pressure is disabled', () => {
+  let reads = 0
+  const unlimited = new MemoryGovernor({ maxObjects: 10, read: () => { reads++; return { used: 10 ** 12, limit: null } } })
+  strictEqual(unlimited.check(1000), 10)
+  strictEqual(unlimited.ratio, null)
+  strictEqual(reads, 1)
+
+  const disabled = new MemoryGovernor({ pressure: null, read: () => { throw new Error('read') } })
+  strictEqual(disabled.check(1000), null)
+  strictEqual(disabled.cap, null)
+})
+
+test('the gauges of the memory have no sample when there is nothing to report', async () => {
+  const registry = new client.Registry()
+  const metrics = createMetrics({ client, registry })
+  const sample = async name => (await registry.getSingleMetric(name).get()).values
+
+  // No limit and no cap: no sample, which is not a cap of none, nor a memory which is empty
+  deepStrictEqual(await sample('lavoratore_do_objects_cap'), [])
+  deepStrictEqual(await sample('lavoratore_do_memory_utilization'), [])
+
+  metrics.setMemoryProvider(() => ({ ratio: 0.5, cap: 0 }))
+  deepStrictEqual((await sample('lavoratore_do_objects_cap')).map(({ value }) => value), [0])
+  deepStrictEqual((await sample('lavoratore_do_memory_utilization')).map(({ value }) => value), [0.5])
+
+  metrics.setMemoryProvider(() => ({ ratio: null, cap: null }))
+  deepStrictEqual(await sample('lavoratore_do_objects_cap'), [])
+  deepStrictEqual(await sample('lavoratore_do_memory_utilization'), [])
+})
+
+test('an object can be evicted to make room only when its idle timeout would evict it', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'lavoratore-memory-'))
+  let release
+  const background = new Promise(resolve => { release = resolve })
+
+  class Busy {
+    constructor (ctx) {
+      this.ctx = ctx
+    }
+
+    touch () {
+      return 'ok'
+    }
+
+    later () {
+      this.ctx.waitUntil(background)
+      return 'ok'
+    }
+
+    hold (promise) {
+      return promise
+    }
+  }
+
+  const instance = new Instance({
+    record: { className: 'Busy', sql: true },
+    objectKey: 'app/ns/id',
+    id: { toString: () => 'id' },
+    Class: Busy,
+    env: {},
+    exports: {},
+    idleTimeout: 60000,
+    logger: { warn () {}, error () {}, debug () {} },
+    onIdle () {},
+    onReset () {},
+    onAlarmChange () {},
+    renewLease () {},
+    limits: resolveLimits(),
+    metrics: createMetrics(null)
+  })
+
+  t.after(async () => {
+    await instance.close(() => {})
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 })
+  })
+
+  instance.leaseValidUntil = Infinity
+  // As the host does: the instance is pinned when it is found for an event, until the event is over
+  instance.pin()
+  instance.ready = instance.start(join(dir, 'object.sqlite'), 1)
+
+  // Being activated: not to evict, even when a promise the constructor gave to ctx.waitUntil() settles meanwhile
+  strictEqual(instance.evictable, false)
+  instance.startIdleTimeout()
+  strictEqual(instance.evictable, false)
+  await instance.ready
+  instance.markStarted()
+
+  // Activated, with its first event still to come
+  strictEqual(instance.evictable, false)
+  instance.startIdleTimeout()
+  strictEqual(instance.evictable, false)
+
+  // Idle once the event is over
+  await instance.call('touch', [])
+  strictEqual(instance.evictable, false)
+  instance.unpin()
+  strictEqual(instance.evictable, true)
+
+  // Found again for an event: not idle from the lookup on, before the event starts
+  instance.pin()
+  strictEqual(instance.evictable, false)
+  // No event ran after all, i.e. an alarm which was moved since: idle again, and not held in memory for ever
+  instance.unpin()
+  strictEqual(instance.evictable, true)
+
+  // Not while an event runs, nor while a promise given to ctx.waitUntil() is pending
+  let finish
+  const running = instance.call('hold', [new Promise(resolve => { finish = resolve })])
+  await sleep(10)
+  strictEqual(instance.evictable, false)
+  finish()
+  await running
+  strictEqual(instance.evictable, true)
+
+  await instance.call('later', [])
+  strictEqual(instance.evictable, false)
+  release()
+  await sleep(10)
+  strictEqual(instance.evictable, true)
+
+  // One which is drained is on its way out already
+  instance.draining = true
+  strictEqual(instance.evictable, false)
+})
+
+async function createMemoryRuntime (t, maxObjects) {
+  const storage = await mkdtemp(join(tmpdir(), 'lavoratore-memory-'))
+  process.env.PLT_TESTS_DO_STORAGE = storage
+  process.env.PLT_TESTS_MAX_OBJECTS = String(maxObjects)
+
+  const result = await createRuntime(t, 'durable-memory')
+  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
+  return result
+}
+
+async function call (url, path) {
+  const { statusCode, body } = await request(url + path)
+  return { statusCode, ...(await body.json()) }
+}
+
+test('the idle objects used least recently are evicted when a thread holds as many as it may', async t => {
+  const { url } = await createMemoryRuntime(t, 5)
+  const first = {}
+
+  for (const name of ['a', 'b', 'c', 'd', 'e']) {
+    first[name] = (await call(url, `/${name}/touch`)).activation
+    await sleep(5)
+  }
+
+  // All five are in memory: the same activations answer
+  strictEqual((await call(url, '/a/touch')).activation, first.a)
+  await sleep(5)
+
+  // A sixth one: b is now the one used least recently, and leaves memory for it
+  strictEqual((await call(url, '/f/touch')).statusCode, 200)
+  strictEqual((await call(url, '/a/touch')).activation, first.a)
+
+  // Its state is on disk: it is activated again by its next event, with its value, and another one leaves
+  const again = await call(url, '/b/touch')
+  notStrictEqual(again.activation, first.b)
+  strictEqual(again.value, 2)
+  notStrictEqual((await call(url, '/c/touch')).activation, first.c)
+})
+
+test('the activation of one more object fails as overloaded when every object in memory is busy', async t => {
+  const { url } = await createMemoryRuntime(t, 2)
+
+  const busy = [call(url, '/a/hold?ms=1500'), call(url, '/b/hold?ms=1500')]
+  await sleep(300)
+
+  // Neither can be evicted: a third one would take the thread past its cap
+  const refused = await call(url, '/c/touch')
+  strictEqual(refused.statusCode, 503)
+  strictEqual(refused.overloaded, true)
+  ok(refused.error.includes('holds as many Durable Objects as it can'), refused.error)
+
+  // The objects in memory keep answering
+  strictEqual((await call(url, '/a/touch')).statusCode, 200)
+  deepStrictEqual((await Promise.all(busy)).map(answer => answer.statusCode), [200, 200])
+
+  // Once they are idle there is room again
+  strictEqual((await call(url, '/c/touch')).statusCode, 200)
+})
+
+test('an object evicted to make room can be used again at once, over and over', async t => {
+  const { url } = await createMemoryRuntime(t, 1)
+
+  // With room for one object, each call evicts the other one, whose lease is still being released when it is called
+  // again
+  for (let i = 1; i <= 40; i++) {
+    const [a, b] = [await call(url, '/a/touch'), await call(url, '/b/touch')]
+    strictEqual(a.statusCode, 200, JSON.stringify(a))
+    strictEqual(b.statusCode, 200, JSON.stringify(b))
+    deepStrictEqual([a.value, b.value], [i, i])
+  }
+})
+
+test('calls sent together to an object in memory and to new ones all answer, with no write lost', async t => {
+  // Room for two objects. Each round calls a, and a new object, together: whichever reaches the host first, both are
+  // admitted, since the objects of the round before are idle and can leave. So every call answers, whether a was kept
+  // in memory or evicted and activated again, and a never loses a write: one found in memory for its call is not
+  // evicted for the other call before its handler runs, and one evicted is read back from disk.
+  const { url } = await createMemoryRuntime(t, 2)
+  let value = (await call(url, '/a/touch')).value
+
+  for (let i = 0; i < 40; i++) {
+    const [a, other] = await Promise.all([call(url, '/a/touch'), call(url, `/new-${i}/touch`)])
+
+    strictEqual(a.statusCode, 200, JSON.stringify(a))
+    strictEqual(a.value, ++value)
+    strictEqual(other.statusCode, 200, JSON.stringify(other))
+    strictEqual(other.value, 1)
+  }
+})
