@@ -9,6 +9,7 @@ import { threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
 import { Rebalancer } from './balance/rebalancer.js'
 import { isCold, isMovable, selectByLoad, selectObjects } from './balance/select.js'
+import { kUtilizationInterval, kUtilizationStaleIntervals, memberUtilization, UtilizationSampler } from './utilization.js'
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
@@ -22,7 +23,7 @@ import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
-import { namespacesInterval, ValkeyRegistry } from './valkey.js'
+import { memberFeatures, namespacesInterval, ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
@@ -31,6 +32,8 @@ const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
 const kWaiterRenewal = 5000
 // The other members tried for an object which its member cannot keep, when the first one restores too much already
 const kAlternateTargets = 3
+// A thread asked for its event loop utilization answers within this time, or is taken for one which cannot tell
+const kUtilizationTimeout = 2000
 const kWaiterIdleRounds = 3
 const kWaiterIdleMin = 60000
 
@@ -48,6 +51,10 @@ export const kMoveObjectsMessage = 'plt:lavoratore:durable-objects:move-objects'
 export const kMemberLoadsMessage = 'plt:lavoratore:durable-objects:member-loads'
 // The load of the objects of a thread, by namespace key, see DurableObjectHost.loadsMember()
 export const kLoadsMessage = 'plt:lavoratore:durable-objects:loads'
+// The event loop utilization of a thread, see UtilizationSampler.report(), and the one of the member, which any thread
+// answers for lavoratore-caposquadra, see DurableObjectHost.utilizationMember()
+export const kUtilizationMessage = 'plt:lavoratore:durable-objects:utilization'
+export const kMemberUtilizationMessage = 'plt:lavoratore:durable-objects:member-utilization'
 // The objects active in a thread, with their activity, for the choice of the objects to move
 export const kInstancesMessage = 'plt:lavoratore:durable-objects:instances'
 // Promotes a staged deployment: from then on the member receives objects
@@ -196,8 +203,8 @@ class HostGateway extends RpcTarget {
     return this.#host.evictObject(objectKey, token)
   }
 
-  prepare (objectKey, reservation) {
-    return this.#host.prepareObject(objectKey, reservation ?? null)
+  prepare (objectKey, reservation, load) {
+    return this.#host.prepareObject(objectKey, reservation ?? null, load ?? null)
   }
 
   reserveRestore (objectKey, bytes, wait, waiter, attempt) {
@@ -216,8 +223,8 @@ class HostGateway extends RpcTarget {
     return this.#host.pendingMember()
   }
 
-  moveObjects (keyId, count, to, owner, evacuation, load, maxLoad) {
-    return this.#host.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad })
+  moveObjects (keyId, count, to, owner, evacuation, load, maxLoad, inactive) {
+    return this.#host.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive })
   }
 
   loads () {
@@ -274,6 +281,9 @@ export class DurableObjectHost {
   #draining
   #moving
   #waiters
+  #sampler
+  #utilization
+  #utilizationTimer
   #drainCutoff
   #waiterTimer
   #stopping
@@ -321,6 +331,9 @@ export class DurableObjectHost {
     this.#draining = null
     this.#moving = 0
     this.#waiters = new Map()
+    this.#sampler = new UtilizationSampler()
+    this.#utilization = { value: null, at: 0 }
+    this.#utilizationTimer = null
     this.#drainCutoff = null
     this.#waiterTimer = null
     this.#stopping = false
@@ -379,7 +392,8 @@ export class DurableObjectHost {
         application: this.#application,
         strategy: placement.strategy,
         commandTimeout,
-        logger: this.#logger
+        logger: this.#logger,
+        busyUtilization: placement.rebalance.busyUtilization
       })
     }
 
@@ -402,6 +416,8 @@ export class DurableObjectHost {
         // Objects are spread evenly across the threads, so this estimates the load of the member. lavoratore-caposquadra
         // sums the active instances of all the threads instead.
         getLoad: () => (this.#instances.size + this.hibernated.length) * Math.max(getMessaging().getWorkers(this.#application).length, 1),
+        // The event loop utilization of the busiest thread of the member, as this thread last gathered it
+        getUtilization: () => this.#publishedUtilization(),
         getAdvertisement: () => this.#advertisement(),
         join: placement.caposquadra ? () => joinCaposquadra(this.#config, this.#advertisement()) : null
       })
@@ -423,6 +439,22 @@ export class DurableObjectHost {
       messaging.handle(kMoveObjectsMessage, message => this.requestMoves(message))
       messaging.handle(kMemberLoadsMessage, message => this.requestLoads(message ?? {}))
       messaging.handle(kLoadsMessage, () => this.#loadsHere())
+      messaging.handle(kUtilizationMessage, () => this.#sampler.report())
+      messaging.handle(kMemberUtilizationMessage, () => this.utilizationMember())
+      this.#sampler.start()
+
+      // A thread which refreshes the record of the member itself gathers the utilization of the threads before each
+      // heartbeat could need it, without ever making a heartbeat wait: see #publishedUtilization()
+      if (!placement.caposquadra) {
+        const gather = () => {
+          this.utilizationMember().then(value => {
+            this.#utilization = { value, at: Date.now() }
+          }, () => {})
+        }
+
+        this.#utilizationTimer = setInterval(gather, kUtilizationInterval)
+        this.#utilizationTimer.unref()
+      }
       messaging.handle(kInstancesMessage, ({ objectKey }) => this.#instancesHere(objectKey))
       messaging.handle(kPromoteMessage, message => this.promote(message ?? {}))
       messaging.handle(kResumeMessage, () => this.resumeMember())
@@ -696,7 +728,8 @@ export class DurableObjectHost {
 
   // What the member advertises with its record, see ValkeyRegistry.setMemberNamespaces()
   #advertisement () {
-    return { namespaces: this.#hostedNamespaces(), deployment: this.#deploymentInfo }
+    // The features are those of this version of Lavoratore, which is the one which serves the requests of the others
+    return { namespaces: this.#hostedNamespaces(), deployment: this.#deploymentInfo, features: memberFeatures }
   }
 
   // Whether the objects are placed across members, i.e. the placement is "coordinator": only then is there something
@@ -1260,6 +1293,9 @@ export class DurableObjectHost {
       this.#logger.debug('This thread stops while the Watt instance keeps running: its Durable Objects stay on this member.')
     }
 
+    this.#sampler.stop()
+    clearInterval(this.#utilizationTimer)
+
     // The objects which waited to move to another member do not move anymore
     clearInterval(this.#waiterTimer)
     this.#waiterTimer = null
@@ -1441,7 +1477,9 @@ export class DurableObjectHost {
   // thread remembers and keeps alive, see #rememberWaiter(). An object has one waiter: a move with wait to another
   // member gives up the one it had, and a move without wait, which only asks another member whether it has room now,
   // leaves it where it is.
-  async #performMove (objectKey, namespace, { to, from = null, reason, prepare, local = false, bytes = null, wait = false, isCutoff = null }) {
+  //
+  // load is the load of the object, when it has one, which goes with it: see Instance.seedLoad().
+  async #performMove (objectKey, namespace, { to, from = null, reason, prepare, local = false, bytes = null, wait = false, isCutoff = null, load = null }) {
     const start = process.hrtime.bigint()
     let result
 
@@ -1479,7 +1517,7 @@ export class DurableObjectHost {
 
           return this.#cluster.isSelf(source) ? this.#router.evict(this.#application, objectKey, token) : this.#cluster.evict(source, objectKey, token)
         },
-        activate: (target, reservation) => reaching(target, () => this.#router.prepare(this.#application, objectKey, reservation), () => this.#cluster.prepare(target, objectKey, reservation)),
+        activate: (target, reservation) => reaching(target, () => this.#router.prepare(this.#application, objectKey, reservation, load), () => this.#cluster.prepare(target, objectKey, reservation, load)),
         bytes,
         wait: wait || here !== null,
         waiter: here?.id ?? null,
@@ -1522,7 +1560,7 @@ export class DurableObjectHost {
   // being moved or evicted, are left alone. The rebalancer names itself as the owner of the rebalancing claim: no move
   // starts once it lost the claim, since another member plans from the current distribution then, and the moves not
   // started are counted as lost. Returns { requested, moved, refused, failed, skipped, lost }.
-  async moveObjects ({ keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null }) {
+  async moveObjects ({ keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false }) {
     if (!this.#cluster) {
       throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
     }
@@ -1543,11 +1581,14 @@ export class DurableObjectHost {
     // none, so only the objects without load are moved, see selectObjects().
     const byLoad = !limits.evacuation && typeof load === 'number' && load > 0
     const cold = !limits.evacuation && load === 0
-    const { selected, skipped, kept } = byLoad
+    // A move to a member which is busy, or whose utilization is not known, gives only the objects which are not in
+    // memory, see docs/design/busy-members.md: inMemory counts those which stay for being in memory
+    const onlyInactive = inactive === true && !limits.evacuation && !byLoad
+    const { selected, skipped, kept, inMemory = 0 } = byLoad
       ? selectByLoad({ owned, activity, recent, count, load, maxLoad: maxLoad ?? load, activeObjects: limits.activeObjects })
-      : selectObjects({ owned, activity, recent, count, ...limits, cold })
+      : selectObjects({ owned, activity, recent, count, ...limits, cold, inactive: onlyInactive })
     // deferred counts the objects which stay because their new member restores too much already, see performMove()
-    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0, deferred: 0, ...(byLoad ? { load: 0 } : {}) }
+    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0, deferred: 0, ...(byLoad ? { load: 0 } : {}), ...(onlyInactive ? { inMemory } : {}) }
     // The members other than the one asked which received objects, see below: the rebalancer planned without them
     const others = new Set()
     // Whether the objects in memory can be left in place: then their activity is read again as each move begins
@@ -1574,7 +1615,8 @@ export class DurableObjectHost {
         // The moves before this one took time, i.e. restores: an object chosen as inactive or idle can have been
         // activated, or have accepted a WebSocket, meanwhile. It is checked again here, in the threads owning the
         // objects, which narrows the window to the move itself: an object which wakes up after this point still moves.
-        if (limited) {
+        // The activity is read once, in the threads which own the objects, for the checks which follow
+        if (limited || onlyInactive) {
           try {
             current = await this.#instancesMember(objectKey)
           } catch (err) {
@@ -1582,15 +1624,23 @@ export class DurableObjectHost {
             result.failed++
             continue
           }
+        }
 
-          if (!isMovable(current.get(objectKey), limits)) {
-            result.kept++
-            continue
-          }
+        // An object chosen for not being in memory which was activated meanwhile stays: moving it now would activate it
+        // on a member which is to receive no work. It is what the restriction of its target prevented, whatever the
+        // object is doing, so it is counted here and not as an object kept for being in use.
+        if (onlyInactive && current.has(objectKey)) {
+          result.inMemory++
+          continue
+        }
+
+        if (limited && !isMovable(current.get(objectKey), limits)) {
+          result.kept++
+          continue
         }
 
         // An object chosen for having no load which was called meanwhile stays too
-        if (cold) {
+        if (cold && !onlyInactive) {
           try {
             current = limited ? current : await this.#instancesMember(objectKey)
           } catch (err) {
@@ -1606,7 +1656,7 @@ export class DurableObjectHost {
         }
 
         try {
-          const move = { from: memberId, reason: 'rebalance', prepare: current.has(objectKey), bytes: current.get(objectKey)?.bytes ?? null, wait: true }
+          const move = { from: memberId, reason: 'rebalance', prepare: current.has(objectKey), bytes: current.get(objectKey)?.bytes ?? null, wait: true, load: current.get(objectKey)?.load ?? null }
           // A member which is emptied goes first to the member its object waits on, if it can still take it
           const waiting = limits.evacuation ? this.#waiters.get(objectKey)?.to ?? null : null
           const preferred = waiting !== null && waiting !== to ? (await this.#registry.pickMember(objectKey, [memberId], { prefer: waiting }))?.memberId ?? null : null
@@ -1620,18 +1670,34 @@ export class DurableObjectHost {
           // room now: a waiter left on each in turn would give up the one before it, and never get its turn. The
           // members are those of the deployment the object should go to, see ValkeyRegistry.pickMember(): refused by all
           // of them, it does not go to an older one.
+          //
+          // The members which are not restricted, i.e. neither busy nor of unknown utilization, are tried first, then
+          // the restricted ones, see ValkeyRegistry.pickMember(). When every attempt went to a member which is not
+          // restricted, and they all refused, the object is offered once more, to a restricted one.
           if (limits.evacuation) {
             const refused = [first]
+            const refusedForRestores = () => outcome.outcome === 'refused' && outcome.reason === 'restoring'
+            let free = (await this.#registry.isMemberRestricted(first)) ? 0 : 1
 
-            while (outcome.outcome === 'refused' && outcome.reason === 'restoring' && refused.length < kAlternateTargets) {
-              const other = (await this.#registry.pickMember(objectKey, [memberId], { refused }))?.memberId ?? null
+            const attempt = async options => {
+              const other = await this.#registry.pickMember(objectKey, [memberId], { refused, ...options })
 
               if (other === null) {
-                break
+                return false
               }
 
-              refused.push(other)
-              outcome = await this.#performMove(objectKey, namespace, { to: other, ...move, wait: false })
+              refused.push(other.memberId)
+              free += other.restricted ? 0 : 1
+              outcome = await this.#performMove(objectKey, namespace, { to: other.memberId, ...move, wait: false })
+              return true
+            }
+
+            while (refusedForRestores() && refused.length < kAlternateTargets && (await attempt({}))) {
+              // Another one
+            }
+
+            if (refusedForRestores() && refused.length === kAlternateTargets && free === kAlternateTargets) {
+              await attempt({ restrictedOnly: true })
             }
           }
 
@@ -1668,9 +1734,9 @@ export class DurableObjectHost {
 
   // Asks a member to move objects away, see moveObjects(): this member directly, another one through its gateway. For
   // the rebalancer, in this thread or in lavoratore-caposquadra. Returns { moved, refused, failed, lost }.
-  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null }) {
+  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false }) {
     if (from === this.#memberId) {
-      return this.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad })
+      return this.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive })
     }
 
     const member = await this.#registry.getMember(from)
@@ -1679,7 +1745,7 @@ export class DurableObjectHost {
       return { requested: count, moved: 0, refused: count, failed: 0, skipped: 0, kept: 0, lost: 0 }
     }
 
-    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation, load, maxLoad)
+    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation, load, maxLoad, inactive)
   }
 
   // The load of the objects in memory in this thread, by namespace key: { [keyId]: cores }, see Instance.sampleLoad()
@@ -1692,6 +1758,41 @@ export class DurableObjectHost {
     }
 
     return loads
+  }
+
+  // The event loop utilization of this member: the one of its busiest thread, or null when it cannot be told, see
+  // memberUtilization(). Each thread is asked for its own, and a thread which does not answer in time, i.e. it is
+  // blocked, makes it unknown: that thread could be the saturated one.
+  async utilizationMember () {
+    const messaging = getMessaging()
+
+    // All at once: several threads which do not answer cost one timeout, not one each
+    const ask = async worker => {
+      const affinity = affinityFor(messaging, this.#application, worker)
+      let timer
+      const late = new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), kUtilizationTimeout)
+        timer.unref()
+      })
+
+      try {
+        return await Promise.race([messaging.send(this.#application, kUtilizationMessage, {}, { affinity }), late])
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    const others = messaging.getWorkers(this.#application).filter(worker => worker.thread !== threadId)
+    return memberUtilization([this.#sampler.report(), ...(await Promise.all(others.map(ask)))])
+  }
+
+  // What this thread writes in the record of the member with a heartbeat: the utilization it last gathered, unless that
+  // is too old, i.e. gathering it is stuck. The heartbeat itself never waits for the threads: a thread which does not
+  // answer must not let the record expire, which would hand the objects of the member to the others.
+  #publishedUtilization () {
+    return Date.now() - this.#utilization.at <= kUtilizationInterval * kUtilizationStaleIntervals ? this.#utilization.value : null
   }
 
   // The same, summed over the running threads of this member
@@ -2045,7 +2146,10 @@ export class DurableObjectHost {
       force,
       // The members which refused the object are left out once the deployment it goes to is chosen, and the member it
       // waits on comes first
-      pick: async (objectKey, exclude = []) => (await this.#registry.pickMember(objectKey, [memberId], { refused: exclude, prefer: this.#waiters.get(objectKey)?.to ?? null }))?.memberId ?? null,
+      pick: async (objectKey, exclude = [], { restrictedOnly = false } = {}) => {
+        const member = await this.#registry.pickMember(objectKey, [memberId], { refused: exclude, prefer: this.#waiters.get(objectKey)?.to ?? null, restrictedOnly })
+        return member === null ? null : { to: member.memberId, restricted: member.restricted }
+      },
       move: async (objectKey, to, { forced = false, isCutoff = null, alternate = false } = {}) => {
         const keyId = objectKey.split('/')[1]
         // Active objects are known to this thread when it moves its own, and by their lease otherwise
@@ -2058,16 +2162,23 @@ export class DurableObjectHost {
 
         // The size of its database, for the restore its new member is asked for: the thread which holds the object
         // knows it, and a hibernated object has none
-        if (prepare) {
-          bytes = this.#instances.get(objectKey)?.knownDatabaseSize ?? null
+        // And its load, which goes with it, see Instance.seedLoad()
+        let load = null
 
-          if (bytes === null && !own) {
-            bytes = (await this.#instancesMember(objectKey).catch(() => null))?.get(objectKey)?.bytes ?? null
+        if (prepare) {
+          const instance = this.#instances.get(objectKey)
+          bytes = instance?.knownDatabaseSize ?? null
+          load = instance?.sampleLoad() ?? null
+
+          if (instance === undefined && !own) {
+            const activity = (await this.#instancesMember(objectKey).catch(() => null))?.get(objectKey)
+            bytes = activity?.bytes ?? null
+            load = activity?.load ?? null
           }
         }
 
         // Only the first member tried is left a waiter
-        return this.#performMove(objectKey, this.#recordsByKeyId.get(keyId)?.className ?? keyId, { to, from: memberId, reason: 'drain', prepare, local: own, bytes, wait: !alternate, isCutoff })
+        return this.#performMove(objectKey, this.#recordsByKeyId.get(keyId)?.className ?? keyId, { to, from: memberId, reason: 'drain', prepare, local: own, bytes, wait: !alternate, isCutoff, load })
       }
     })
 
@@ -2157,7 +2268,10 @@ export class DurableObjectHost {
   //
   // reservation is the one the move made for the restore, see reserveRestore(): when it expired, the object is not
   // activated, since the room for its restore might have been given away.
-  async prepareObject (objectKey, reservation = null) {
+  //
+  // load is the load the object had on the member it comes from, the CPU time of its events in cores: its average
+  // starts from it here, see Instance.seedLoad().
+  async prepareObject (objectKey, reservation = null, load = null) {
     if (this.#closing) {
       return { prepared: false, reason: 'closing' }
     }
@@ -2188,6 +2302,7 @@ export class DurableObjectHost {
 
     try {
       await instance.ready
+      instance.seedLoad(load)
       // No event follows the activation: the object is evicted if none comes
       instance.startIdleTimeout()
       return { prepared: true }

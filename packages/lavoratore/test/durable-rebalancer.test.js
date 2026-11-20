@@ -24,7 +24,8 @@ function fakeRegistry (members, { indexed = true, claimed = false, renewable = I
     },
     async getMember (memberId) {
       const { objects, ...record } = members[memberId]
-      return { memberId, address: `ws://${memberId}`, namespaces: null, draining: false, promoted: true, deployment: null, features: ['owned-index'], ...record }
+      // A member which is not busy, unless told: utilization is the event loop utilization of its busiest thread
+      return { memberId, address: `ws://${memberId}`, namespaces: null, draining: false, promoted: true, deployment: null, features: ['owned-index', 'inactive-moves'], utilization: 0.1, ...record }
     },
     async listOwned (memberId) {
       return owned[memberId]
@@ -55,8 +56,8 @@ test('describeMembers reads the records and the objects of the live members', as
   const registry = fakeRegistry({ a: { objects: { ns: 2, other: 1 }, draining: true }, b: { objects: {} } })
 
   deepStrictEqual(await describeMembers(registry), [
-    { memberId: 'a', address: 'ws://a', load: 0, draining: true, promoted: true, namespaces: null, deployment: null, objects: { ns: 2, other: 1 } },
-    { memberId: 'b', address: 'ws://b', load: 0, draining: false, promoted: true, namespaces: null, deployment: null, objects: {} }
+    { memberId: 'a', address: 'ws://a', load: 0, draining: true, promoted: true, namespaces: null, deployment: null, utilization: 0.1, features: ['owned-index', 'inactive-moves'], objects: { ns: 2, other: 1 } },
+    { memberId: 'b', address: 'ws://b', load: 0, draining: false, promoted: true, namespaces: null, deployment: null, utilization: 0.1, features: ['owned-index', 'inactive-moves'], objects: {} }
   ])
 })
 
@@ -199,7 +200,7 @@ test('with the "load" policy a round asks the members for their load, and leaves
   deepStrictEqual({ ...requests[0], load: undefined, maxLoad: undefined, owner: undefined }, { from: 'a', to: 'b', keyId: 'ns', count: 4, evacuation: false, load: undefined, maxLoad: undefined, owner: undefined })
   ok(requests[0].maxLoad >= requests[0].load)
   ok(Math.abs(requests[0].load - 0.4) < 1e-9, `${requests[0].load}`)
-  deepStrictEqual({ ...result, plannedLoad: undefined }, { status: 'moved', members: 3, planned: 4, moved: 1, refused: 0, failed: 0, kept: 1, deferred: 0, plannedLoad: undefined, movedLoad: 0.3 })
+  deepStrictEqual({ ...result, plannedLoad: undefined }, { status: 'moved', members: 3, planned: 4, moved: 1, refused: 0, failed: 0, kept: 1, deferred: 0, plannedLoad: undefined, movedLoad: 0.3, unplanned: { load: 0, count: 0 }, inMemory: 0, utilization: { a: 0.1, b: 0.1, c: 0.1 } })
 
   // The policy cannot run without a way to ask
   throws(() => new Rebalancer({ registry, logger, options: { ...options, policy: 'load' }, requestMoves: async () => {} }), TypeError)
@@ -358,4 +359,40 @@ test('a member which received the objects of an evacuation in place of the plann
   const alternate = await run(['c'])
   deepStrictEqual(alternate[0], ['d', 'b', true, false])
   strictEqual(alternate.some(([, to, , byLoad]) => byLoad && to === 'c'), false)
+})
+
+test('a round reports what the busy members changed', async () => {
+  // a has all the load, b is busy by its event loop, and holds far fewer objects
+  const members = { a: { objects: { ns: 20 } }, b: { objects: { ns: 2 }, utilization: 0.9 } }
+  const requests = []
+  const rebalancer = new Rebalancer({
+    registry: fakeRegistry(members),
+    logger,
+    options: { ...options, policy: 'load', minLoad: 0.05, busyUtilization: 0.8 },
+    requestLoads: async ({ from }) => ({ ns: from === 'a' ? 0.8 : 0 }),
+    requestMoves: async move => {
+      requests.push({ load: move.load, inactive: move.inactive === true, count: move.count })
+      // Asked for the objects which are not in memory, a has one
+      return { moved: 1, refused: 0, failed: 0, kept: 0, lost: 0, inMemory: move.count - 1 }
+    }
+  })
+
+  const result = await rebalancer.round()
+
+  // No load goes to b, and by count it is sent only the objects which are not in memory
+  deepStrictEqual(requests, [{ load: 0, inactive: true, count: 7 }])
+  deepStrictEqual(result.unplanned, { load: 1, count: 0 })
+  strictEqual(result.inMemory, 6)
+  deepStrictEqual(result.utilization, { a: 0.1, b: 0.9 })
+
+  // Nothing to move by count either: the round is balanced, and still says that a member was too busy to receive
+  const even = new Rebalancer({
+    registry: fakeRegistry({ a: { objects: { ns: 5 } }, b: { objects: { ns: 5 }, utilization: 0.9 } }),
+    logger,
+    options: { ...options, policy: 'load', minLoad: 0.05 },
+    requestLoads: async ({ from }) => ({ ns: from === 'a' ? 0.8 : 0 }),
+    requestMoves: async () => { throw new Error('No move is expected') }
+  })
+  // With the utilization of each member, which tells a saturated member from one whose threads did not report
+  deepStrictEqual(await even.round(), { status: 'balanced', members: 2, unplanned: { load: 1, count: 0 }, utilization: { a: 0.1, b: 0.9 } })
 })

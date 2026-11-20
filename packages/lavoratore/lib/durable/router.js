@@ -80,8 +80,8 @@ export class DurableObjectRouter {
     return this.#call(application, idOf(objectKey), false, gateway => gateway.evict(objectKey, token))
   }
 
-  prepare (application, objectKey, reservation = null) {
-    return this.#call(application, idOf(objectKey), false, gateway => gateway.prepare(objectKey, reservation))
+  prepare (application, objectKey, reservation = null, load = null) {
+    return this.#call(application, idOf(objectKey), false, gateway => gateway.prepare(objectKey, reservation, load))
   }
 
   // The restores this member is asked for, counted by its replication application, which any thread reaches
@@ -103,8 +103,8 @@ export class DurableObjectRouter {
   }
 
   // Moves objects of a namespace away from this member, chosen by any of its threads (see DurableObjectHost.moveObjects())
-  moveObjects (application, keyId, count, to, owner, evacuation, load, maxLoad) {
-    return this.#call(application, 'move-objects', false, gateway => gateway.moveObjects(keyId, count, to, owner, evacuation, load, maxLoad))
+  moveObjects (application, keyId, count, to, owner, evacuation, load, maxLoad, inactive) {
+    return this.#call(application, 'move-objects', false, gateway => gateway.moveObjects(keyId, count, to, owner, evacuation, load, maxLoad, inactive))
   }
 
   // The load of the objects of this member by namespace, summed by any of its threads (see DurableObjectHost.loadsMember())

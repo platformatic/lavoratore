@@ -137,7 +137,9 @@ function resolveRebalance (rebalance = {}, replicated) {
     minMembers: rebalance.minMembers ?? 2,
     cooldown: rebalance.cooldown ?? 300000,
     activeObjects: rebalance.activeObjects ?? 'idle',
-    minLoad: rebalance.minLoad ?? 0.05
+    minLoad: rebalance.minLoad ?? 0.05,
+    // The event loop utilization above which a member is busy, see docs/design/busy-members.md
+    busyUtilization: rebalance.busyUtilization ?? 0.8
   }
 }
 

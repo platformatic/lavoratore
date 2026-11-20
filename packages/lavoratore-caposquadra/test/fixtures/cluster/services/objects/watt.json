@@ -11,7 +11,7 @@
         "address": "ws://127.0.0.1:{PLT_TESTS_DO_PORT}",
         "listen": { "host": "127.0.0.1", "port": "{PLT_TESTS_DO_PORT}" },
         "strategy": "round-robin",
-        "ttl": 10,
+        "ttl": "{PLT_TESTS_TTL}",
         "leaseTtl": 5000
       },
       "idleTimeout": 60000

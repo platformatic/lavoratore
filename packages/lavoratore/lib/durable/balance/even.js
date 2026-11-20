@@ -107,7 +107,11 @@ export function createPlan (members, { maxMovesPerRound, round }) {
 
 // Pass 1, for every namespace before any balance: the members which are not targets give everything away, the most
 // loaded first. A member which has to be emptied does not wait for the balance of another namespace.
-export function planEvacuation (state) {
+//
+// avoid, for the "load" policy, is the set of the members which are restricted, i.e. busy or of unknown utilization,
+// see docs/design/busy-members.md: the objects go to the other targets, and to all of them when every one is
+// restricted, since they have to go somewhere.
+export function planEvacuation (state, { avoid = null } = {}) {
   for (const { keyId, targets, targetIds, loads } of state.namespaces) {
     if (state.budget === 0) {
       break
@@ -116,9 +120,12 @@ export function planEvacuation (state) {
     const sources = state.members.filter(member => !targetIds.has(member.memberId) && loads.get(member.memberId) > 0).sort(byLoad(loads, false))
 
     for (const source of sources) {
+      const open = avoid === null ? targets : targets.filter(target => !avoid.has(target.memberId))
+      const receivers = open.length > 0 ? open : targets
+
       // Without a target, the objects stay where they are: the drain of the member reports them as blocked
-      while (state.budget > 0 && loads.get(source.memberId) > 0 && targets.length > 0) {
-        const target = targets.slice().sort(byLoad(loads, true))[0]
+      while (state.budget > 0 && loads.get(source.memberId) > 0 && receivers.length > 0) {
+        const target = receivers.slice().sort(byLoad(loads, true))[0]
         loads.set(source.memberId, loads.get(source.memberId) - 1)
         loads.set(target.memberId, loads.get(target.memberId) + 1)
         state.move(source.memberId, target.memberId, keyId, 'evacuation')
@@ -129,7 +136,12 @@ export function planEvacuation (state) {
 
 // Pass 2: the targets even out their objects, counting what the first pass gives them. With cold, for the "load"
 // policy, the moves carry a load of zero: their sources give only the objects without load.
-export function planBalance (state, tolerance, { cold = false } = {}) {
+//
+// restricted, for the "load" policy too, is the set of the members which are restricted: an object without load can
+// still be work, so a move to one of them is inactive, i.e. its source gives only the objects which are not in memory,
+// whose move changes their placement and nothing else. A source which cannot do that, see canGiveInactive(member), is
+// not asked: the namespace is left for a round in which its member is not restricted, and report.count counts it.
+export function planBalance (state, tolerance, { cold = false, restricted = null, canGiveInactive = () => true, report = null } = {}) {
   for (const { keyId, targets, loads } of state.namespaces) {
     if (state.budget === 0) {
       break
@@ -154,12 +166,26 @@ export function planBalance (state, tolerance, { cold = false } = {}) {
         break
       }
 
+      const inactive = restricted !== null && restricted.has(least.memberId)
+
+      if (inactive && !canGiveInactive(most)) {
+        if (report) {
+          report.count++
+        }
+
+        break
+      }
+
       loads.set(most.memberId, loads.get(most.memberId) - 1)
       loads.set(least.memberId, loads.get(least.memberId) + 1)
       const move = state.move(most.memberId, least.memberId, keyId, 'balance')
 
       if (cold) {
         move.load = 0
+      }
+
+      if (inactive) {
+        move.inactive = true
       }
     }
   }

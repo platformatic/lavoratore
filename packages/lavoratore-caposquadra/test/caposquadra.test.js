@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { Redis } from 'iovalkey'
 import { ValkeyRegistry } from '../../lavoratore/lib/durable/valkey.js'
 import { createCluster, getJSON, valkeyUrl, waitFor } from '../../lavoratore/test/cluster.js'
+import { advertisementOf } from '../lib/caposquadra.js'
 import { fixturesDir, linkPackage } from './helper.js'
 
 // Members listen on the same port from all their threads, which requires SO_REUSEPORT
@@ -45,6 +46,34 @@ test('lavoratore-caposquadra refreshes the records of the applications, with the
   // The record is refreshed every ttl / 3 (ttl is 10 seconds)
   const load = await waitFor(async () => ((await record('objects', member)).load === '5' ? '5' : null), 10000)
   strictEqual(load, '5')
+})
+
+test('lavoratore-caposquadra writes the features the application gives, and publishes its utilization', { skip }, async t => {
+  const { cluster, record } = await setup(t)
+  // With a TTL of a minute the heartbeats are 20 seconds apart, more than the 15 seconds for which what was gathered
+  // is published: gathered by the heartbeats, the utilization would be too old at each of them, and never published
+  const member = await cluster.start({ ttl: 60 })
+
+  // The features are those of the application, which joined with them, not the ones of this package
+  deepStrictEqual(JSON.parse((await record('objects', member)).features), ['owned-index', 'inactive-moves'])
+
+  // The threads of the application have no history at first: it is not known. Once they have, a figure is published
+  // by the heartbeat which follows.
+  strictEqual((await record('objects', member)).utilization ?? '', '')
+  const utilization = await waitFor(async () => {
+    const { utilization } = await record('objects', member)
+    return utilization !== undefined && utilization !== '' ? Number(utilization) : null
+  }, 70000)
+
+  // The wait returns what it last saw when it runs out of time, i.e. nothing
+  strictEqual(typeof utilization, 'number', 'The utilization was never published')
+  ok(utilization >= 0 && utilization < 0.8, `The idle application publishes ${utilization}`)
+})
+
+test('an application which gives no features has those of the version before', () => {
+  // As written by a lavoratore-caposquadra newer than the application: the record must not claim what it cannot do
+  deepStrictEqual(advertisementOf({ namespaces: ['ns'], deployment: null }), { namespaces: ['ns'], deployment: null })
+  deepStrictEqual(advertisementOf({ namespaces: ['ns'], deployment: null, features: ['owned-index', 'inactive-moves'] }), { namespaces: ['ns'], deployment: null, features: ['owned-index', 'inactive-moves'] })
 })
 
 test('lavoratore-caposquadra delivers the alarms of every application once', { skip }, async t => {

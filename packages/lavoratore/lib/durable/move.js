@@ -154,8 +154,10 @@ function keyIdOf (objectKey) {
 
 // Moves the objects placed on a member away from it, to drain the member: when it stops, on request (see
 // DurableObjectHost.drainMember()) or by the command. scan() lists the keys of the objects placed on the member,
-// pick(objectKey, exclude) chooses the member to move one to, leaving out the given ones, or null when none can
-// receive it, and move(objectKey, to, { forced, isCutoff }) moves it, see performMove(). Each pass scans and moves the
+// pick(objectKey, exclude, { restrictedOnly }) chooses the member to move one to, leaving out the given ones, or null
+// when none can receive it, and move(objectKey, to, { forced, isCutoff }) moves it, see performMove(). pick() returns
+// the ID of the member, or { to, restricted } to tell whether the member is restricted, i.e. busy or of unknown
+// utilization: it gives those which are not first, and with restrictedOnly only a restricted one. Each pass scans and moves the
 // objects, concurrently up to the limit; the next pass catches the objects placed on the member meanwhile, and retries
 // the moves which failed; settle() is awaited before it, i.e. until every member sees that the member is draining and
 // places nothing on it. held() counts the leases the member still holds, which its other threads release once the
@@ -255,6 +257,11 @@ export async function drainObjects ({ scan, pick, move, logger, settle = null, h
   return result
 }
 
+// What pick() chose, see drainObjects(): the ID of a member, given as such or as { to, restricted }, or null
+function targetOf (picked) {
+  return typeof picked === 'object' && picked !== null ? (picked.to ?? null) : (picked ?? null)
+}
+
 // The members tried for an object when the first one restores too much already
 const kAlternateTargets = 3
 
@@ -288,25 +295,42 @@ async function drainPasses ({ scan, pick, move, logger, settle, concurrency, pas
           const tried = []
           let outcome = null
           let stopped = false
+          // The members tried which are not restricted, i.e. neither busy nor of unknown utilization
+          let free = 0
+          const refusedForRestores = () => outcome.outcome === 'refused' && outcome.reason === 'restoring' && !isCut() && !isExpired()
 
-          // The other members are tried when one restores too much already, until the member gives up reserving
-          do {
-            const to = await pick(objectKey, tried)
+          const attempt = async options => {
+            const picked = await pick(objectKey, tried, options)
+            const to = targetOf(picked)
 
             if (!to) {
-              break
+              return false
             }
 
             // The drain expired, or was aborted, while the member was chosen: the move does not start
             if (isExpired()) {
               stopped = true
-              break
+              return false
             }
 
             tried.push(to)
+            free += picked?.restricted === true ? 0 : 1
             // Only the first member tried is left a waiter: the others are asked whether they have room now
             outcome = await move(objectKey, to, { forced: isCut(), isCutoff: isCut, alternate: tried.length > 1 })
-          } while (outcome.outcome === 'refused' && outcome.reason === 'restoring' && tried.length < kAlternateTargets && !isCut() && !isExpired())
+            return true
+          }
+
+          // The other members are tried when one restores too much already, until the member gives up reserving: those
+          // which are not restricted first, then the restricted ones, see pick()
+          while (tried.length < kAlternateTargets && (await attempt({})) && refusedForRestores()) {
+            // Another one
+          }
+
+          // One more, in a single case: every attempt went to a member which is not restricted, and they all refused.
+          // The object is then offered to a restricted one, which may have room: see docs/design/busy-members.md.
+          if (!stopped && outcome !== null && tried.length === kAlternateTargets && free === kAlternateTargets && refusedForRestores()) {
+            await attempt({ restrictedOnly: true })
+          }
 
           if (stopped) {
             break
@@ -361,7 +385,7 @@ async function forcedPass ({ scan, pick, move, logger, concurrency, result, isEx
       const objectKey = objectKeys[next++]
 
       try {
-        const to = await pick(objectKey, [])
+        const to = targetOf(await pick(objectKey, []))
 
         // No member to go to, or the drain expired while one was chosen
         if (!to || isExpired()) {
@@ -408,7 +432,8 @@ export class Mover {
       warn: (context, message = context) => logger.warn(context?.err ? `${message} ${context.err.message}` : message)
     }
 
-    this.#registry = new ValkeyRegistry({ url: placement.redis, keyPrefix: placement.keyPrefix, application, strategy: placement.strategy, commandTimeout: 10000, logger })
+    // With the threshold of the application, so that the command avoids the members a drain of the application avoids
+    this.#registry = new ValkeyRegistry({ url: placement.redis, keyPrefix: placement.keyPrefix, application, strategy: placement.strategy, commandTimeout: 10000, logger, busyUtilization: placement.rebalance?.busyUtilization })
     this.#cluster = new ClusterNode({
       application,
       placement: { memberId: `wattpm-${hostname()}-${process.pid}`, connectTimeout: placement.connectTimeout },
@@ -482,12 +507,13 @@ export class Mover {
       scan: () => this.placedOn(memberId),
       force,
       // A member given to the command is the only one tried
-      pick: async (objectKey, exclude = []) => {
+      pick: async (objectKey, exclude = [], { restrictedOnly = false } = {}) => {
         if (to !== null) {
-          return exclude.includes(to) ? null : to
+          return exclude.includes(to) || restrictedOnly ? null : to
         }
 
-        return (await this.#registry.pickMember(objectKey, [memberId], { refused: exclude }))?.memberId ?? null
+        const member = await this.#registry.pickMember(objectKey, [memberId], { refused: exclude, restrictedOnly })
+        return member === null ? null : { to: member.memberId, restricted: member.restricted }
       },
       move: async (objectKey, target, { forced = false } = {}) => this.moveObject(objectKey, target, { prepare: prepare && !forced && (await this.#registry.getLease(objectKey)) !== null, from: memberId })
     })

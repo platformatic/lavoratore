@@ -1,11 +1,17 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { kAlarmMessage, kMemberLoadsMessage, kMoveObjectsMessage, kPlacementMessage, Rebalancer, ValkeyRegistry } from '@platformatic/lavoratore/durable'
+import { kAlarmMessage, kMemberLoadsMessage, kMemberUtilizationMessage, kMoveObjectsMessage, kPlacementMessage, Rebalancer, ValkeyRegistry } from '@platformatic/lavoratore/durable'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 
 const liveStatuses = new Set(['starting', 'started'])
 // Hibernated objects hold their lease, so they count as load too
 const loadMetrics = new Set(['lavoratore_do_active_instances', 'lavoratore_do_hibernated_instances'])
+// The application gathers the event loop utilization of its threads within this time: each has 2 seconds to answer
+const utilizationTimeout = 5000
+// It is gathered as often as the threads sample it
+const utilizationInterval = 5000
+// What was gathered is published for this long: three sampling intervals of the threads
+const utilizationMaxAge = 15000
 const alarmMaxPollInterval = 1000
 const rejoinAttempts = 20
 const rejoinDelay = 250
@@ -38,6 +44,11 @@ function cached (fn) {
 // Every application keeps its own Valkey key prefix and strategy, so it has its own member, but the members of all the
 // applications are refreshed from this thread, share one Valkey connection per URL, and report the active instances
 // of all the workers of their application.
+// What an application advertises with its record: the features only when it gives them
+export function advertisementOf ({ namespaces = null, deployment = null, features = null }) {
+  return { namespaces, deployment, ...(Array.isArray(features) ? { features } : {}) }
+}
+
 export class Caposquadra {
   #id
   #management
@@ -120,10 +131,14 @@ export class Caposquadra {
   // Registers the member of an application, and resolves once its record is written. All the workers of the
   // application join with the same options, and join again when what they advertise (the namespaces they host, their
   // deployment) changes.
-  async join ({ namespaces = null, deployment = null, ...options }) {
+  //
+  // features are those of the version of Lavoratore the application runs, which is not the one of this package: they
+  // are written in its record as it gives them. An application which gives none predates them, see
+  // ValkeyRegistry.setMemberNamespaces().
+  async join ({ namespaces = null, deployment = null, features = null, ...options }) {
     const { application } = options
     const existing = this.#squads.get(application)
-    const advertisement = { namespaces, deployment }
+    const advertisement = advertisementOf({ namespaces, deployment, features })
 
     if (existing) {
       if (!isDeepStrictEqual(existing.options, options)) {
@@ -141,10 +156,12 @@ export class Caposquadra {
 
     const { redis, keyPrefix, strategy, memberId, address, ttl, rebalance = null, promoted = true } = options
     const registry = new ValkeyRegistry({ redis: this.#connect(redis), keyPrefix, application, strategy })
-    const squad = { options, advertisement, registry, load: 0, ready: null, heartbeatTimer: null, alarmTimer: null, rebalancer: null }
+    // utilization is the event loop utilization of the busiest thread of the application, null when not known
+    const squad = { options, advertisement, registry, load: 0, utilization: null, utilizationAt: 0, collecting: false, ready: null, heartbeatTimer: null, utilizationTimer: null, alarmTimer: null, rebalancer: null }
 
     // Whether the member is promoted is written with its record, see ValkeyRegistry.heartbeat()
-    registry.member({ memberId, address, ttl, getLoad: () => squad.load, promoted })
+    // What was last gathered, unless it is too old: then it is not known
+    registry.member({ memberId, address, ttl, getLoad: () => squad.load, promoted, getUtilization: () => (Date.now() - squad.utilizationAt <= utilizationMaxAge ? squad.utilization : null) })
     this.#squads.set(application, squad)
 
     // The first record is written right away, with no load, so the Watt instance can receive objects as soon as the
@@ -154,6 +171,11 @@ export class Caposquadra {
 
     const interval = Math.max(Math.floor((ttl * 1000) / 3), 500)
     squad.heartbeatTimer = setInterval(() => this.#refresh(squad, true), interval).unref()
+    // The utilization is gathered on a timer of its own, as often as the threads sample it, and a heartbeat publishes
+    // what was last gathered. It is not gathered by the heartbeats: they must not wait for the threads, which can be
+    // blocked, and with a long TTL they are further apart than what was gathered stays fresh.
+    squad.utilizationTimer = setInterval(() => this.#collectUtilization(squad), utilizationInterval).unref()
+    this.#collectUtilization(squad)
     this.#scheduleAlarms(squad, 0)
 
     // The objects of the application are rebalanced from here, instead of from its workers: the moves are asked to the
@@ -178,6 +200,7 @@ export class Caposquadra {
 
     for (const squad of this.#squads.values()) {
       clearInterval(squad.heartbeatTimer)
+      clearInterval(squad.utilizationTimer)
       clearTimeout(squad.alarmTimer)
       squad.rebalancer?.stop()
     }
@@ -226,6 +249,43 @@ export class Caposquadra {
       await squad.registry.heartbeat()
     } catch (err) {
       this.#logger.debug({ err: ensureLoggableError(err), application }, 'Cannot refresh the member record of an application.')
+    }
+  }
+
+  // Gathers the utilization of an application for its next heartbeats, one request at a time
+  #collectUtilization (squad) {
+    if (squad.collecting) {
+      return
+    }
+
+    squad.collecting = true
+
+    this.#getUtilization(squad.options.application).then(utilization => {
+      squad.utilization = utilization
+      squad.utilizationAt = Date.now()
+    }).finally(() => {
+      squad.collecting = false
+    })
+  }
+
+  // The event loop utilization of the busiest thread of the application, which one of its threads gathers from the
+  // others, see DurableObjectHost.utilizationMember(): null when it is not known, or when the application does not
+  // answer in time.
+  async #getUtilization (application) {
+    let timer
+    const late = new Promise(resolve => {
+      timer = setTimeout(() => resolve(null), utilizationTimeout)
+      timer.unref()
+    })
+
+    try {
+      const utilization = await Promise.race([this.#messaging.send(application, kMemberUtilizationMessage, {}), late])
+      return typeof utilization === 'number' ? utilization : null
+    } catch {
+      // An application which runs a version of Lavoratore without it
+      return null
+    } finally {
+      clearTimeout(timer)
     }
   }
 
