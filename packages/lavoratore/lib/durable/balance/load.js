@@ -30,9 +30,10 @@
 // the moves by count of the same members which follow, and it stops once maxMovesPerRound objects moved. A source
 // which keeps its busy objects thus leaves the moves of the round to the objects nobody uses, and one which gives them
 // is not asked for the same objects twice.
+import { isRestricted } from '../utilization.js'
 import { createPlan, defaults as evenDefaults, planBalance, planEvacuation, validate } from './even.js'
 
-export const defaults = { ...evenDefaults, minLoad: 0.05, maxObjectsPerLoadMove: 4 }
+export const defaults = { ...evenDefaults, minLoad: 0.05, maxObjectsPerLoadMove: 4, busyUtilization: 0.8 }
 
 // The policy needs the load of each member, which the rebalancer asks them for
 export const usesLoads = true
@@ -50,7 +51,7 @@ function totalLoads (members) {
   return totals
 }
 
-function planLoad (state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesPerRound, evacuated }) {
+function planLoad (state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesPerRound, evacuated, restricted, busy, report }) {
   const totals = totalLoads(state.members)
   // A move planned is not a move made: a source can keep its objects, i.e. those holding WebSockets, and then neither
   // its load went down nor the one of its target went up. So a member is judged as a target by the most its load can
@@ -80,7 +81,9 @@ function planLoad (state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesP
     const mean = total / known.length
     const high = mean * (1 + tolerance)
     const low = mean * (1 - tolerance)
-    const descending = (a, b) => loads.get(b.memberId) - loads.get(a.memberId) || a.memberId.localeCompare(b.memberId)
+    // Among the members which give, the busy ones are served first, see docs/design/busy-members.md: the moves of a
+    // round go to them when there are not enough for all
+    const descending = (a, b) => Number(busy.has(b.memberId)) - Number(busy.has(a.memberId)) || loads.get(b.memberId) - loads.get(a.memberId) || a.memberId.localeCompare(b.memberId)
     const ascending = (a, b) => loads.get(a.memberId) - loads.get(b.memberId) || received.get(a.memberId) - received.get(b.memberId) || a.memberId.localeCompare(b.memberId)
 
     // Each member exchanges once per round and namespace: the load a source gives is an estimate until it moved the
@@ -99,8 +102,15 @@ function planLoad (state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesP
         continue
       }
 
-      // The least loaded members for this namespace come first
-      const receivers = known.filter(member => member !== source && !paired.has(member.memberId) && !evacuated.has(member.memberId) && loads.get(member.memberId) < low).sort(ascending)
+      // The least loaded members for this namespace come first. A member which is restricted, i.e. busy by its event
+      // loop or of unknown utilization, receives no object for its load, whatever the loads of its objects say: they
+      // do not see all the work of its threads.
+      const qualifying = known.filter(member => member !== source && !paired.has(member.memberId) && !evacuated.has(member.memberId) && loads.get(member.memberId) < low)
+      const receivers = qualifying.filter(member => !restricted.has(member.memberId)).sort(ascending)
+
+      if (qualifying.length > 0 && receivers.length === 0) {
+        report.load++
+      }
 
       for (const target of receivers) {
         const to = loads.get(target.memberId)
@@ -141,21 +151,36 @@ function planLoad (state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesP
   }
 }
 
+// report, when given, is filled with what was not planned: { load, count }, the moves by load whose only targets were
+// restricted, and the moves by count to a restricted member from a source which cannot give only the objects which are
+// not in memory.
 export function plan (members, options = {}) {
-  const { tolerance, maxMovesPerRound, round, minLoad, maxObjectsPerLoadMove } = { ...defaults, ...options }
+  const { tolerance, maxMovesPerRound, round, minLoad, maxObjectsPerLoadMove, busyUtilization, report = { load: 0, count: 0 } } = { ...defaults, ...options }
   validate({ tolerance, maxMovesPerRound, round }, 'load')
 
   if (!(minLoad >= 0) || !(Number.isInteger(maxObjectsPerLoadMove) && maxObjectsPerLoadMove > 0)) {
     throw new TypeError('The minLoad of the "load" policy must be a non-negative number, and maxObjectsPerLoadMove a positive integer.')
   }
 
+  if (!(busyUtilization >= 0 && busyUtilization <= 1)) {
+    throw new TypeError('The busyUtilization of the "load" policy must be a number between 0 and 1.')
+  }
+
+  report.load = 0
+  report.count = 0
+
+  // The members which are busy, by the event loop utilization of their busiest thread, and those which are restricted:
+  // the busy ones and those whose utilization is not known
+  const busy = new Set(members.filter(member => typeof member.utilization === 'number' && member.utilization > busyUtilization).map(member => member.memberId))
+  const restricted = new Set(members.filter(member => isRestricted(member.utilization, busyUtilization)).map(member => member.memberId))
+
   const state = createPlan(members, { maxMovesPerRound, round })
-  planEvacuation(state)
+  planEvacuation(state, { avoid: restricted })
   // The members which receive the objects of an evacuation receive their load too, which nobody knows yet: they are
   // given no more load in this round
   const evacuated = new Set(state.moves().filter(move => move.evacuation).map(move => move.to))
-  planLoad(state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesPerRound, evacuated })
-  planBalance(state, tolerance, { cold: true })
+  planLoad(state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesPerRound, evacuated, restricted, busy, report })
+  planBalance(state, tolerance, { cold: true, restricted, canGiveInactive: member => member.features?.includes('inactive-moves') === true, report })
 
   return state.moves()
 }

@@ -30,6 +30,10 @@ export async function describeMembers (registry) {
       promoted: record.promoted,
       namespaces: record.namespaces,
       deployment: record.deployment,
+      // What the "load" policy needs to tell the busy members, see docs/design/busy-members.md: the event loop
+      // utilization of the busiest thread of the member, null when not known, and the features of its version
+      utilization: record.utilization ?? null,
+      features: record.features ?? [],
       objects: Object.fromEntries(await registry.ownedCounts(memberId))
     })
   }
@@ -126,7 +130,7 @@ export class Rebalancer {
   // it, since that member plans from the current distribution, and the source stops too, since it checks the claim
   // before each move. Such a round reports "lost".
   async round () {
-    const { interval, minMembers, tolerance, maxMovesPerRound, minLoad } = this.#options
+    const { interval, minMembers, tolerance, maxMovesPerRound, minLoad, busyUtilization } = this.#options
 
     if (!this.#isLeader()) {
       return { status: 'follower' }
@@ -163,9 +167,21 @@ export class Rebalancer {
       }
     }
 
-    const moves = this.#plan(members, { tolerance, maxMovesPerRound, round: this.#rounds++, ...(minLoad === undefined ? {} : { minLoad }) })
+    // What the policy did not plan because of the members which are busy, see docs/design/busy-members.md
+    const report = { load: 0, count: 0 }
+    const moves = this.#plan(members, { tolerance, maxMovesPerRound, round: this.#rounds++, report, ...(minLoad === undefined ? {} : { minLoad }), ...(busyUtilization === undefined ? {} : { busyUtilization }) })
 
     if (moves.length === 0) {
+      // Nothing to move, or nothing which could be: with every member busy and nothing adding others, the policy plans
+      // no move by load, and says so here
+      if (report.load + report.count > 0) {
+        // With the utilization of each member, null when not known: it tells a member which is saturated from one whose
+        // threads did not report
+        const utilization = Object.fromEntries(members.map(member => [member.memberId, member.utilization ?? null]))
+        this.#logger.info({ members: members.length, unplanned: report, utilization }, 'The Durable Objects were not rebalanced: the members which should receive them are busy, or their utilization is not known.')
+        return { status: 'balanced', members: members.length, unplanned: { ...report }, utilization }
+      }
+
       return { status: 'balanced', members: members.length }
     }
 
@@ -175,6 +191,13 @@ export class Rebalancer {
       // The load asked to the sources, and the load of the objects they moved for it
       result.plannedLoad = 0
       result.movedLoad = 0
+      // What the busy members changed, see docs/design/busy-members.md: the moves the policy did not plan, by load to
+      // a member which is restricted and by count from a source which cannot give only the objects which are not in
+      // memory; the objects the sources did not give to a restricted member for being in memory; and the event loop
+      // utilization of each member, null when not known
+      result.unplanned = { ...report }
+      result.inMemory = 0
+      result.utilization = Object.fromEntries(members.map(member => [member.memberId, member.utilization ?? null]))
     }
 
     // The moves of the round are counted as they are made: a source asked for some of its load moves fewer objects than
@@ -239,6 +262,10 @@ export class Rebalancer {
         result.kept += outcome.kept ?? 0
         // The objects which stay because their new member restores too much already: the next round tries again
         result.deferred += outcome.deferred ?? 0
+
+        if (this.#usesLoads) {
+          result.inMemory += outcome.inMemory ?? 0
+        }
 
         for (const memberId of outcome.others ?? []) {
           evacuated.add(memberId)

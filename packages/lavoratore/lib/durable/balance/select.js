@@ -62,8 +62,17 @@ export function isCold (active) {
   return !active || (active.load ?? 0) <= kColdLoad
 }
 
-export function selectObjects ({ owned, activity, recent, count, evacuation = true, activeObjects = 'idle', cold = false }) {
+//
+// With inactive, only the objects which are not in memory are chosen: it is what a member which is busy receives, see
+// docs/design/busy-members.md, since moving such an object changes its placement and nothing else. inMemory then
+// counts the objects which would have been chosen and stay for being in memory.
+export function selectObjects ({ owned, activity, recent, count, evacuation = true, activeObjects = 'idle', cold = false, inactive = false }) {
   const candidates = owned.filter(objectKey => !recent.has(objectKey) && !activity.get(objectKey)?.moving && (!cold || isCold(activity.get(objectKey))))
+
+  if (inactive) {
+    const selected = candidates.filter(objectKey => !activity.has(objectKey)).sort((a, b) => a.localeCompare(b)).slice(0, count)
+    return { selected, skipped: owned.length - candidates.length, kept: 0, inMemory: Math.min(count, candidates.length) - selected.length }
+  }
 
   candidates.sort((a, b) => {
     return rankOf(activity, a) - rankOf(activity, b) || (activity.get(a)?.lastUsed ?? 0) - (activity.get(b)?.lastUsed ?? 0) || a.localeCompare(b)

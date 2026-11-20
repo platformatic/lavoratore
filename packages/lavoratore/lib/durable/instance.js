@@ -509,6 +509,15 @@ export class Instance {
     return this.#load
   }
 
+  // Starts the average of the load from the one the object had on the member it moved from. An object which moves
+  // would otherwise start from nothing: its new member would look idle for a minute, and be sent more load, round
+  // after round, for objects it already has.
+  seedLoad (load) {
+    if (typeof load === 'number' && load > this.#load) {
+      this.#load = load
+    }
+  }
+
   // Events wait for the activation and for the input gate. New events are rejected once too many are waiting, or once
   // the oldest one has waited too long.
   #enqueue () {

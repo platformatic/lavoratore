@@ -1368,6 +1368,10 @@ export interface PlatformaticLavoratoreConfig {
            */
           minLoad?: number;
           /**
+           * The event loop utilization of its busiest thread above which a Watt instance is busy: a busy instance, or one whose utilization is not known, receives no Durable Object in use from the rebalancer and is avoided by the drains.
+           */
+          busyUtilization?: number;
+          /**
            * During ordinary balancing, the default mode ("idle") skips objects with an event in flight or an open WebSocket. "keep" skips all objects in memory. "move" also allows busy objects to move. The source rechecks activity before each move. An object that becomes busy during handoff can still move. Evacuation ignores this setting.
            */
           activeObjects?: "move" | "idle" | "keep";

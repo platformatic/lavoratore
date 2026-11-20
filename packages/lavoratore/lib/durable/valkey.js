@@ -1,6 +1,7 @@
 import { ensureLoggableError } from '@platformatic/foundation'
 import { createStrategy, Member, Registry } from '@platformatic/coordinator'
 import { Redis } from 'iovalkey'
+import { isRestricted } from './utilization.js'
 
 // Every script runs atomically, so leases, fencing tokens, claims and destinations never race
 
@@ -269,7 +270,12 @@ export const namespacesInterval = 1000
 
 // The features of this version of Lavoratore, advertised with the record of the member so that the members can tell
 // whether every live member maintains the index of the objects of each member, see ValkeyRegistry.indexSupported()
-export const memberFeatures = ['owned-index']
+// "inactive-moves": a member asked to give objects to another gives only those which are not in memory when told to,
+// see DurableObjectHost.moveObjects()
+export const memberFeatures = ['owned-index', 'inactive-moves']
+// What an application which does not tell its features has: it was written before they were advertised by the
+// application itself
+const legacyFeatures = ['owned-index']
 
 // The claim of the build of the index is refreshed while the build runs, and expires if the builder dies
 const indexClaimTtl = 30000
@@ -322,13 +328,25 @@ const renewClaimScript = `
 // the eligible members, those of the newest deployment (the highest admission, see the catalog) are preferred, so that
 // new objects go where the objects of the older deployments move, see the rebalancer. The keys of the objects are
 // "<application>/<namespace key>/<id>".
+//
+// The members also publish the event loop utilization of their busiest thread, see utilization.js. A member which is
+// busy, or whose utilization is not known, is restricted: the objects which move, with avoidRestricted, go to the
+// members which are not, and to a restricted one only when there is no other. The placement of new objects does not
+// look at it.
 export class NamespaceStrategy {
   #strategy
   #members
+  #busyUtilization
 
-  constructor (strategy, members) {
+  constructor (strategy, members, busyUtilization = 0.8) {
     this.#strategy = typeof strategy === 'object' && strategy !== null ? strategy : createStrategy(strategy ?? 'least-loaded')
     this.#members = members
+    this.#busyUtilization = busyUtilization
+  }
+
+  // Whether a member is sent no work it would have to do at once: it is busy, or its utilization is not known
+  isRestricted (memberId) {
+    return isRestricted(this.#members.get(memberId)?.utilization, this.#busyUtilization)
   }
 
   // refused are members which would not take the object, i.e. they restore too much already, and prefer one to choose
@@ -338,8 +356,23 @@ export class NamespaceStrategy {
     const keyId = ctx.destinationId?.split('/')[1]
     const eligible = keyId === undefined ? candidates : newest(candidates.filter(candidate => this.#hosts(candidate.memberId, keyId)), this.#members)
     const open = ctx.refused?.length > 0 ? eligible.filter(candidate => !ctx.refused.includes(candidate.memberId)) : eligible
-    const preferred = ctx.prefer ? open.find(candidate => candidate.memberId === ctx.prefer) : undefined
-    return preferred ?? this.#strategy.pick(open, ctx)
+    const preferredOf = candidates => (ctx.prefer ? candidates.find(candidate => candidate.memberId === ctx.prefer) : undefined)
+
+    if (!ctx.avoidRestricted) {
+      return preferredOf(open) ?? this.#strategy.pick(open, ctx)
+    }
+
+    // The members which are not restricted come first, chosen by the strategy; then the restricted ones, from the
+    // lowest utilization, those whose utilization is not known last. With restrictedOnly, only the latter.
+    const free = ctx.restrictedOnly ? [] : open.filter(candidate => !this.isRestricted(candidate.memberId))
+
+    if (free.length > 0) {
+      return preferredOf(free) ?? this.#strategy.pick(free, ctx)
+    }
+
+    const utilizationOf = candidate => this.#members.get(candidate.memberId)?.utilization ?? Infinity
+    const restricted = open.filter(candidate => this.isRestricted(candidate.memberId)).sort((a, b) => utilizationOf(a) - utilizationOf(b) || a.memberId.localeCompare(b.memberId))
+    return preferredOf(restricted) ?? restricted[0] ?? null
   }
 
   #hosts (memberId, keyId) {
@@ -363,6 +396,11 @@ function newest (candidates, members) {
   }
 
   return candidates.filter(candidate => (members.get(candidate.memberId)?.admission ?? 0) === highest)
+}
+
+// The utilization of a member as its record has it: empty or missing when it is not known
+function parseUtilization (value) {
+  return value === null || value === undefined || value === '' ? null : Number(value)
 }
 
 // The process running this thread, as { pid, started }, the start time in milliseconds: it tells a restart of the Watt
@@ -393,8 +431,10 @@ export class ValkeyRegistry {
   #namespacesAt
   #namespacesLoading
   #strategy
+  #getUtilization
 
-  constructor ({ url, redis, keyPrefix, application, strategy, commandTimeout, logger }) {
+  // busyUtilization is the event loop utilization above which a member is busy, see NamespaceStrategy
+  constructor ({ url, redis, keyPrefix, application, strategy, commandTimeout, logger, busyUtilization = 0.8 }) {
     this.#prefix = `${keyPrefix}:${application}`
     this.#ownsRedis = !redis
     this.#redis = redis ?? ValkeyRegistry.connect(url, commandTimeout, logger)
@@ -426,7 +466,8 @@ export class ValkeyRegistry {
     this.#namespacesLoading = null
 
     // ClusterNode caches the owners, and only logs reassignments once
-    this.#strategy = new NamespaceStrategy(strategy, this.#members)
+    this.#strategy = new NamespaceStrategy(strategy, this.#members, busyUtilization)
+    this.#getUtilization = null
     // The coordinator maintains the owned sets with every binding, see indexDestinationScript
     this.#coordinator = new Registry({ redis: this.#redis, keyPrefix: this.#prefix, strategy: this.#strategy, cache: false, memberIndex: true })
   }
@@ -456,9 +497,13 @@ export class ValkeyRegistry {
   // registry holds whether the member is draining, see setMemberDraining(), and whether it is promoted, from the
   // configuration of its process until it is promoted, see setMemberPromoted(): the Member itself never writes the
   // draining flag, so that no thread writes a stale one.
-  member ({ memberId, address, ttl, getLoad, promoted = true }) {
+  //
+  // getUtilization() gives the event loop utilization of the busiest thread of the member, or null when it is not
+  // known, see memberUtilization(): it is published with every heartbeat.
+  member ({ memberId, address, ttl, getLoad, promoted = true, getUtilization = null }) {
     this.#member = new Member({ redis: this.#redis, keyPrefix: this.#prefix, memberId, address, ttl, getLoad, memberIndex: true })
     this.#promoted = promoted
+    this.#getUtilization = getUtilization
     return this.#member
   }
 
@@ -504,6 +549,13 @@ export class ValkeyRegistry {
     }
 
     await this.#member.heartbeat()
+
+    // After the heartbeat, which writes the record and its expiry: an empty value says that it is not known. The record
+    // is refreshed whatever the threads of the member could tell, see DurableObjectHost.
+    if (this.#getUtilization) {
+      const utilization = this.#getUtilization()
+      await this.#redis.hset(key, 'utilization', typeof utilization === 'number' ? String(utilization) : '')
+    }
   }
 
   // Called when a heartbeat finds that the member resumed, i.e. its marker is gone, while this thread knew a drain: the
@@ -674,12 +726,13 @@ export class ValkeyRegistry {
     return this.#coordinator.listLiveMembers()
   }
 
-  // The record of a live member, as { memberId, address, namespaces, draining, features, deployment, promoted }, where
+  // The record of a live member, as { memberId, address, namespaces, draining, features, deployment, promoted,
+  // utilization }, where utilization is the event loop utilization of its busiest thread, null when not known, and
   // namespaces is null when the member advertises none (every namespace), features lists those of its version of
   // Lavoratore (see memberFeatures), deployment is { id, admission } or null when the member advertises none, and
   // promoted is false for a member which receives no objects yet; or null when the member is not live
   async getMember (memberId) {
-    const [address, namespaces, draining, features, deployment, promoted] = await this.#redis.hmget(this.#memberKey(memberId), 'address', 'namespaces', 'draining', 'features', 'deployment', 'promoted')
+    const [address, namespaces, draining, features, deployment, promoted, utilization] = await this.#redis.hmget(this.#memberKey(memberId), 'address', 'namespaces', 'draining', 'features', 'deployment', 'promoted', 'utilization')
 
     if (address === null) {
       return null
@@ -692,7 +745,8 @@ export class ValkeyRegistry {
       draining: draining === '1',
       features: features === null ? [] : JSON.parse(features),
       deployment: deployment === null ? null : JSON.parse(deployment),
-      promoted: promoted !== '0'
+      promoted: promoted !== '0',
+      utilization: parseUtilization(utilization)
     }
   }
 
@@ -969,10 +1023,15 @@ export class ValkeyRegistry {
   // Picks the member a new object would be placed on, with the strategy, among the live members other than the excluded
   // ones: the members which do not host the namespace of the object, and the draining ones, are never picked. Returns
   // { memberId, address, load }, or null.
-  async pickMember (objectKey, exclude = [], { refused = [], prefer = null } = {}) {
+  //
+  // The object moves, so the members which are restricted, i.e. busy or of unknown utilization, are avoided, see
+  // NamespaceStrategy: the member returned says whether it is restricted. With restrictedOnly only such a member is
+  // returned.
+  async pickMember (objectKey, exclude = [], { refused = [], prefer = null, restrictedOnly = false } = {}) {
     await this.#loadNamespaces()
     const candidates = (await this.listLiveMembers()).filter(member => !exclude.includes(member.memberId))
-    return this.#strategy.pick(candidates, { destinationId: objectKey, refused, prefer }) ?? null
+    const member = this.#strategy.pick(candidates, { destinationId: objectKey, refused, prefer, restrictedOnly, avoidRestricted: true }) ?? null
+    return member === null ? null : { ...member, restricted: this.#strategy.isRestricted(member.memberId) }
   }
 
   // The process running a member, as { pid, started }, or null, see processIncarnation()
@@ -1089,9 +1148,13 @@ export class ValkeyRegistry {
   // makes the record live, so that the member is never eligible for namespaces it does not host; a record which expired
   // meanwhile is created without a TTL, and gets one from the heartbeat which follows. Whether the member is promoted is
   // state of the member, not of the thread, see setMemberPromoted().
-  async setMemberNamespaces (memberId, keyIds, { deployment = null } = {}) {
+  //
+  // The features are those of the application the record is for, which gives them with what it advertises: the record
+  // can be written by lavoratore-caposquadra, whose version of Lavoratore is not the one the application runs. An
+  // application which gives none predates them, and has those of that time.
+  async setMemberNamespaces (memberId, keyIds, { deployment = null, features = legacyFeatures } = {}) {
     const key = this.#memberKey(memberId)
-    const multi = this.#redis.multi().hset(key, 'namespaces', JSON.stringify(keyIds), 'features', JSON.stringify(memberFeatures))
+    const multi = this.#redis.multi().hset(key, 'namespaces', JSON.stringify(keyIds), 'features', JSON.stringify(features))
     await (deployment ? multi.hset(key, 'deployment', JSON.stringify(deployment)) : multi.hdel(key, 'deployment')).exec()
   }
 
@@ -1163,7 +1226,7 @@ export class ValkeyRegistry {
     const pipeline = this.#redis.pipeline()
 
     for (const memberId of memberIds) {
-      pipeline.hmget(this.#memberKey(memberId), 'namespaces', 'draining', 'deployment', 'promoted')
+      pipeline.hmget(this.#memberKey(memberId), 'namespaces', 'draining', 'deployment', 'promoted', 'utilization')
     }
 
     const results = await pipeline.exec()
@@ -1171,7 +1234,7 @@ export class ValkeyRegistry {
     this.#draining.clear()
 
     for (let i = 0; i < memberIds.length; i++) {
-      const [err, [value, draining, deployment, promoted]] = results[i]
+      const [err, [value, draining, deployment, promoted, utilization]] = results[i]
 
       if (err) {
         throw err
@@ -1184,9 +1247,16 @@ export class ValkeyRegistry {
       this.#members.set(memberIds[i], {
         hosted: draining === '1' ? new Set() : value === null ? null : new Set(JSON.parse(value)),
         promoted: promoted !== '0',
-        admission: deployment === null ? 0 : (JSON.parse(deployment).admission ?? 0)
+        admission: deployment === null ? 0 : (JSON.parse(deployment).admission ?? 0),
+        utilization: parseUtilization(utilization)
       })
     }
+  }
+
+  // Whether a member is restricted, i.e. busy or of unknown utilization, as the strategy knows it
+  async isMemberRestricted (memberId) {
+    await this.#loadNamespaces()
+    return this.#strategy.isRestricted(memberId)
   }
 
   // Whether a member is draining, as the strategy knows it, i.e. read at most namespacesInterval ago

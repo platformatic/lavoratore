@@ -59,8 +59,8 @@ class MemberGateway extends RpcTarget {
     return this.#node.handle(this.#session, router => router.evict(this.#node.application, objectKey, token))
   }
 
-  prepare (objectKey, reservation) {
-    return this.#node.handle(this.#session, router => router.prepare(this.#node.application, objectKey, reservation))
+  prepare (objectKey, reservation, load) {
+    return this.#node.handle(this.#session, router => router.prepare(this.#node.application, objectKey, reservation, load))
   }
 
   // The restores this member is asked for by the moves of objects to it, see DurableObjectHost.reserveRestore()
@@ -82,8 +82,8 @@ class MemberGateway extends RpcTarget {
   }
 
   // Asks this member to move objects of a namespace to another member, for the rebalancer, which holds the claim as owner
-  moveObjects (keyId, count, to, owner, evacuation, load, maxLoad) {
-    return this.#node.handle(this.#session, router => router.moveObjects(this.#node.application, keyId, count, to, owner, evacuation, load, maxLoad))
+  moveObjects (keyId, count, to, owner, evacuation, load, maxLoad, inactive) {
+    return this.#node.handle(this.#session, router => router.moveObjects(this.#node.application, keyId, count, to, owner, evacuation, load, maxLoad, inactive))
   }
 
   // The load of the objects of this member by namespace, for the rebalancer with the "load" policy
@@ -116,6 +116,7 @@ export class ClusterNode {
   #metrics
   #key
   #getLoad
+  #getUtilization
   #getAdvertisement
   #join
   #cache
@@ -131,7 +132,7 @@ export class ClusterNode {
 
   // getAdvertisement() returns what the member advertises with its record, { namespaces, deployment }, see
   // ValkeyRegistry.setMemberNamespaces()
-  constructor ({ application, placement, registry, router, logger, metrics, key, getLoad, getAdvertisement = null, join }) {
+  constructor ({ application, placement, registry, router, logger, metrics, key, getLoad, getUtilization = null, getAdvertisement = null, join }) {
     this.#application = application
     this.#placement = placement
     this.#registry = registry
@@ -140,6 +141,7 @@ export class ClusterNode {
     this.#metrics = metrics
     this.#key = key
     this.#getLoad = getLoad
+    this.#getUtilization = getUtilization
     this.#getAdvertisement = getAdvertisement
     this.#join = join
     this.#cache = new TTLCache({ ttl: 5000 })
@@ -192,7 +194,7 @@ export class ClusterNode {
     }
 
     const { memberId, address, ttl, promoted } = this.#placement
-    this.#member = this.#registry.member({ memberId, address, ttl, getLoad: this.#getLoad, promoted })
+    this.#member = this.#registry.member({ memberId, address, ttl, getLoad: this.#getLoad, promoted, getUtilization: this.#getUtilization })
 
     await this.#heartbeat()
     const interval = Math.max(Math.floor((this.#placement.ttl * 1000) / 3), 500)
@@ -259,8 +261,8 @@ export class ClusterNode {
     return this.#send(member, 'evict', gateway => gateway.evict(objectKey, token))
   }
 
-  prepare (member, objectKey, reservation = null) {
-    return this.#send(member, 'prepare', gateway => gateway.prepare(objectKey, reservation))
+  prepare (member, objectKey, reservation = null, load = null) {
+    return this.#send(member, 'prepare', gateway => gateway.prepare(objectKey, reservation, load))
   }
 
   // Reserves, on a member, the restore of an object which is about to move to it, and keeps or gives up what the
@@ -298,8 +300,8 @@ export class ClusterNode {
   }
 
   // Asks a member to move objects of a namespace to another member, for the rebalancer, which holds the claim as owner
-  moveObjects (member, keyId, count, to, owner, evacuation, load, maxLoad) {
-    return this.#send(member, 'moveObjects', gateway => gateway.moveObjects(keyId, count, to, owner, evacuation, load, maxLoad))
+  moveObjects (member, keyId, count, to, owner, evacuation, load, maxLoad, inactive) {
+    return this.#send(member, 'moveObjects', gateway => gateway.moveObjects(keyId, count, to, owner, evacuation, load, maxLoad, inactive))
   }
 
   // Asks a member for the load of its objects by namespace

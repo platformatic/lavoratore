@@ -109,17 +109,14 @@ source which predates the load ignores it and moves `count` objects as it always
 ## Not done
 
 - **Placement.** `least-loaded` still places a new object by the objects in memory of each member, from the load of
-  the member record. A burst of new objects still lands on one member, and is spread afterwards. Using the same
-  measure there means publishing it in the member record, which the coordinator reads. It is one of the questions of
-  PRD-2299.
-- **The size of the databases.** Every limit on the moves is a count, and a move costs the restore of a database on
-  its new member, whatever its size. A limit on the bytes being restored at once on a member, for the moves of every
-  kind, is PRD-2298, and comes first.
-- **How busy a member is.** The CPU time does not see the work after the first `await` of an event, nor the work
-  which is not done by Durable Objects: an object which spends its time in awaited work looks lighter than it is,
-  and a member can look idle while its workers are saturated. The policy judges a target by the sum of the loads of
-  its objects, which has the same blind spots. Keeping the CPU of each object to choose the objects, and using a
-  sustained high event loop utilization of the workers to tell the busy members, is PRD-2299.
+  the member record. A burst of new objects still lands on one member, and is spread afterwards.
+- **Which objects make a member busy.** The CPU time does not see the work after the first `await` of an event: an
+  object which spends its time in awaited work looks lighter than it is, and its member may give others.
+
+Two of the items which were here are done since: the size of the databases, see [the restore limit](restore-limit.md),
+and how busy a member is, see [the busy members](busy-members.md), which uses the event loop utilization of the
+threads to tell them.
+
 - **Load made of many small objects.** A member reports the sum of the loads of its objects, and an object at or
   below 0.001 cores is not a candidate of a move by load. A member whose load comes from very many such objects,
   say a thousand of 0.0009 cores, is asked for load every round and has nothing to give, while by count it is even.

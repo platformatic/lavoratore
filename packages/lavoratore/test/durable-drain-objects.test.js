@@ -293,3 +293,81 @@ test('a drain which is aborted while it chooses a member does not start the move
   strictEqual((await drain).status, 'partial')
   deepStrictEqual(moves, [])
 })
+
+// A member whose objects can go to the given members, in this order, some restricted and some refusing the restore
+function pickingMember ({ members, restricted = [], full = [] }) {
+  const moves = []
+
+  return {
+    moves,
+    scan: async () => (moves.some(move => move.moved) ? [] : ['app/ns/1']),
+    // Those which are not restricted first, as ValkeyRegistry.pickMember()
+    pick: async (objectKey, exclude = [], { restrictedOnly = false } = {}) => {
+      const open = members.filter(member => !exclude.includes(member))
+      const free = restrictedOnly ? [] : open.filter(member => !restricted.includes(member))
+      const to = free[0] ?? open.find(member => restricted.includes(member)) ?? null
+      return to === null ? null : { to, restricted: restricted.includes(to) }
+    },
+    move: async (objectKey, to) => {
+      const moved = !full.includes(to)
+      moves.push({ to, moved })
+      return moved ? { outcome: 'moved', objectKey, to, evicted: true, prepared: true } : { outcome: 'refused', objectKey, to, reason: 'restoring', waiter: null }
+    }
+  }
+}
+
+test('an object is offered to three members, those which are not restricted first, and to a fourth in one case', async () => {
+  const tried = async options => {
+    const { scan, pick, move, moves } = pickingMember(options)
+    await drainObjects({ scan, pick, move, logger, passes: 1 })
+    return moves.map(move => move.to)
+  }
+
+  // Three members which are not restricted refuse, and a busy one has room: it is the fourth
+  deepStrictEqual(await tried({ members: ['a', 'b', 'c', 'd'], restricted: ['d'], full: ['a', 'b', 'c'] }), ['a', 'b', 'c', 'd'])
+  // No busy member to offer it to: three attempts, as before
+  deepStrictEqual(await tried({ members: ['a', 'b', 'c', 'e'], full: ['a', 'b', 'c', 'e'] }), ['a', 'b', 'c'])
+
+  // Only restricted members: the second is tried when the first refuses, within the three attempts
+  deepStrictEqual(await tried({ members: ['a', 'b'], restricted: ['a', 'b'], full: ['a'] }), ['a', 'b'])
+  deepStrictEqual(await tried({ members: ['a', 'b', 'c', 'd'], restricted: ['a', 'b', 'c', 'd'], full: ['a', 'b', 'c', 'd'] }), ['a', 'b', 'c'])
+
+  // Two which are not restricted refuse, then a restricted one is the third: no fourth
+  deepStrictEqual(await tried({ members: ['a', 'b', 'c', 'd'], restricted: ['c', 'd'], full: ['a', 'b', 'c', 'd'] }), ['a', 'b', 'c'])
+
+  // The first one has room: nothing else is asked
+  deepStrictEqual(await tried({ members: ['a', 'b'], restricted: ['b'] }), ['a'])
+})
+
+test('the last pass of a member which stops moves to the member its picker names, restricted or not', async () => {
+  // The picker of a host tells whether the member is restricted: the pass which rebinds what is left takes its ID
+  const placed = new Set(['app/ns/1', 'app/ns/2'])
+  const moves = []
+  const cutoff = Promise.withResolvers()
+
+  const result = await new Promise(resolve => {
+    drainObjects({
+      scan: async () => Array.from(placed),
+      pick: async () => ({ to: 'b', restricted: true }),
+      move: async (objectKey, to, { forced = false } = {}) => {
+        moves.push({ to, forced })
+
+        if (!forced) {
+          return { outcome: 'refused', objectKey, to, reason: 'restoring', waiter: null }
+        }
+
+        placed.delete(objectKey)
+        return { outcome: 'moved', objectKey, to, evicted: false, prepared: false }
+      },
+      logger,
+      deadline: Date.now() + 3000,
+      cutoff: cutoff.promise
+    }).then(resolve)
+
+    setTimeout(() => cutoff.resolve(), 100)
+  })
+
+  deepStrictEqual([result.status, result.rebound, placed.size], ['drained', 2, 0])
+  // Every move, forced or not, was given the ID of the member
+  ok(moves.length >= 4 && moves.every(move => move.to === 'b'), JSON.stringify(moves))
+})

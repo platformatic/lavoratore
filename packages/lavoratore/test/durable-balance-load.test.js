@@ -3,8 +3,9 @@ import { test } from 'node:test'
 import { plan, usesLoads } from '../lib/durable/balance/load.js'
 import { isCold, selectByLoad, selectObjects } from '../lib/durable/balance/select.js'
 
-function member (memberId, objects, loads, { draining = false, promoted = true, admission = 1 } = {}) {
-  return { memberId, draining, promoted, namespaces: null, deployment: { id: `d${admission}`, admission }, objects, loads }
+// A member which is not busy, unless told: utilization is the event loop utilization of its busiest thread
+function member (memberId, objects, loads, { draining = false, promoted = true, admission = 1, utilization = 0.1, features = ['owned-index', 'inactive-moves'] } = {}) {
+  return { memberId, draining, promoted, namespaces: null, deployment: { id: `d${admission}`, admission }, objects, loads, utilization, features }
 }
 
 const near = (actual, expected) => Math.abs(actual - expected) < 1e-9
@@ -213,6 +214,98 @@ test('a member which receives the objects of an evacuation is given no load in t
   deepStrictEqual(moves.filter(move => move.evacuation).map(move => [move.from, move.to]), [['old', 'b']])
   // By its figures b is as idle as c, and comes first: the load of n2 goes to c
   deepStrictEqual(moves.filter(move => move.load > 0).map(move => [move.from, move.to, move.keyId]), [['a', 'c', 'n2']])
+})
+
+const byLoad = moves => moves.filter(move => move.load > 0).map(move => [move.from, move.to])
+
+test('a member which is busy by its event loop, or whose utilization is not known, receives no load', () => {
+  // By the loads of its objects b is idle, and its busiest thread is saturated by work they do not see
+  const loaded = member('a', { ns: 5 }, { ns: 0.8 })
+  const report = { load: 0, count: 0 }
+  deepStrictEqual(byLoad(plan([loaded, member('b', { ns: 5 }, { ns: 0 }, { utilization: 0.95 })], { report })), [])
+  deepStrictEqual(report, { load: 1, count: 0 })
+
+  // A thread of b just started, or b runs a version which does not publish it: it could be saturated
+  deepStrictEqual(byLoad(plan([loaded, member('b', { ns: 5 }, { ns: 0 }, { utilization: null })])), [])
+  deepStrictEqual(byLoad(plan([loaded, { ...member('b', { ns: 5 }, { ns: 0 }), utilization: undefined }])), [])
+
+  // At the threshold it is not busy, and with another member to go to the load goes there
+  deepStrictEqual(byLoad(plan([loaded, member('b', { ns: 5 }, { ns: 0 }, { utilization: 0.8 })])), [['a', 'b']])
+  deepStrictEqual(byLoad(plan([loaded, member('b', { ns: 5 }, { ns: 0 }, { utilization: 0.95 }), member('c', { ns: 5 }, { ns: 0 })], { report })), [['a', 'c']])
+  deepStrictEqual(report, { load: 0, count: 0 })
+
+  // The threshold is a setting
+  deepStrictEqual(byLoad(plan([loaded, member('b', { ns: 5 }, { ns: 0 }, { utilization: 0.6 })], { busyUtilization: 0.5 })), [])
+  throws(() => plan([], { busyUtilization: 1.5 }), TypeError)
+})
+
+test('a busy member still gives, and is served first among those which give', () => {
+  // A busy member, and one whose utilization is not known, can give
+  deepStrictEqual(byLoad(plan([member('a', { ns: 5 }, { ns: 0.8 }, { utilization: 0.95 }), member('b', { ns: 5 }, { ns: 0 })])), [['a', 'b']])
+  deepStrictEqual(byLoad(plan([member('a', { ns: 5 }, { ns: 0.8 }, { utilization: null }), member('b', { ns: 5 }, { ns: 0 })])), [['a', 'b']])
+
+  // Two members give, and the round has moves for one: the busy one, though the other has more load of the class
+  const members = [
+    member('a', { ns: 5 }, { ns: 0.9 }),
+    member('b', { ns: 5 }, { ns: 0.7 }, { utilization: 0.9 }),
+    member('c', { ns: 5 }, { ns: 0 }),
+    member('d', { ns: 5 }, { ns: 0 })
+  ]
+  deepStrictEqual(byLoad(plan(members, { maxMovesPerRound: 4 })).map(([from]) => from), ['b'])
+  deepStrictEqual(byLoad(plan(members)).map(([from]) => from), ['b', 'a'])
+
+  // The tolerance is the same for a busy member: within it, nothing moves
+  deepStrictEqual(byLoad(plan([member('a', { ns: 5 }, { ns: 0.55 }, { utilization: 0.95 }), member('b', { ns: 5 }, { ns: 0.45 })])), [])
+})
+
+test('a restricted member receives by count only the objects which are not in memory', () => {
+  // b has far fewer objects: by count it should receive some, and it is busy
+  const moves = plan([member('a', { ns: 20 }, { ns: 0 }), member('b', { ns: 2 }, { ns: 0 }, { utilization: 0.9 })])
+  deepStrictEqual(moves.map(move => [move.from, move.to, move.load, move.inactive === true]), [['a', 'b', 0, true]])
+
+  // To a member which is not restricted, the objects without load, in memory or not
+  const free = plan([member('a', { ns: 20 }, { ns: 0 }), member('b', { ns: 2 }, { ns: 0 })])
+  strictEqual(free[0].inactive, undefined)
+
+  // A source which cannot give only the objects which are not in memory is not asked, and the round says so
+  const report = { load: 0, count: 0 }
+  const old = plan([member('a', { ns: 20 }, { ns: 0 }, { features: ['owned-index'] }), member('b', { ns: 2 }, { ns: 0 }, { utilization: 0.9 })], { report })
+  deepStrictEqual(old, [])
+  deepStrictEqual(report, { load: 0, count: 1 })
+
+  // It still gives to a member which is not restricted
+  strictEqual(plan([member('a', { ns: 20 }, { ns: 0 }, { features: ['owned-index'] }), member('b', { ns: 2 }, { ns: 0 })]).length, 1)
+})
+
+test('a member which is emptied avoids the restricted members when it can', () => {
+  const old = member('old', { ns: 4 }, { ns: 0 }, { draining: true })
+  const evacuations = moves => moves.filter(move => move.evacuation).map(move => [move.to, move.count])
+
+  // b has the fewest objects, and is busy: the objects go to c
+  deepStrictEqual(evacuations(plan([old, member('b', { ns: 1 }, { ns: 0 }, { utilization: 0.9 }), member('c', { ns: 6 }, { ns: 0 })])), [['c', 4]])
+  // So with a member whose utilization is not known
+  deepStrictEqual(evacuations(plan([old, member('b', { ns: 1 }, { ns: 0 }, { utilization: null }), member('c', { ns: 6 }, { ns: 0 })])), [['c', 4]])
+  // Among those which are not restricted, as evenly as before
+  deepStrictEqual(evacuations(plan([old, member('b', { ns: 1 }, { ns: 0 }, { utilization: 0.9 }), member('c', { ns: 2 }, { ns: 0 }), member('d', { ns: 2 }, { ns: 0 })])), [['c', 2], ['d', 2]])
+  // Every member is restricted: the objects have to go somewhere
+  deepStrictEqual(evacuations(plan([old, member('b', { ns: 1 }, { ns: 0 }, { utilization: 0.9 }), member('c', { ns: 6 }, { ns: 0 }, { utilization: null })])), [['b', 4]])
+})
+
+test('objects which are not in memory are the only ones given with inactive', () => {
+  const owned = ['evicted-1', 'evicted-2', 'idle', 'busy']
+  const activity = new Map([
+    ['idle', { inflight: 0, webSockets: 0, lastUsed: 1, load: 0, moving: false }],
+    ['busy', { inflight: 0, webSockets: 0, lastUsed: 2, load: 0.4, moving: false }]
+  ])
+  const select = options => selectObjects({ owned, activity, recent: new Set(), evacuation: false, activeObjects: 'idle', cold: true, inactive: true, ...options })
+
+  // Asked for four: two are not in memory, one is in memory without load, and stays for it
+  deepStrictEqual(select({ count: 4 }), { selected: ['evicted-1', 'evicted-2'], skipped: 1, kept: 0, inMemory: 1 })
+  deepStrictEqual(select({ count: 1 }), { selected: ['evicted-1'], skipped: 1, kept: 0, inMemory: 0 })
+  // An object moved a moment ago is not a candidate
+  deepStrictEqual(select({ count: 4, recent: new Set(['evicted-1']) }).selected, ['evicted-2'])
+  // Without it, the object in memory which nobody calls goes too
+  deepStrictEqual(selectObjects({ owned, activity, recent: new Set(), count: 4, evacuation: false, activeObjects: 'idle', cold: true }).selected, ['evicted-1', 'evicted-2', 'idle'])
 })
 
 test('the options are validated', () => {

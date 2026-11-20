@@ -184,6 +184,7 @@ export const durableObjects = {
             minMembers: { description: 'The number of live instances below which nothing is rebalanced.', type: 'integer', minimum: 1, default: 2 },
             cooldown: { description: 'Milliseconds after a move during which the object is not moved again by the rebalancer.', type: 'integer', minimum: 0, default: 300000 },
             minLoad: { description: 'With the "load" policy, the difference of load between two instances, in cores, below which they are left alone.', type: 'number', minimum: 0, default: 0.05 },
+            busyUtilization: { description: 'The event loop utilization of its busiest thread above which a Watt instance is busy: a busy instance, or one whose utilization is not known, receives no Durable Object in use from the rebalancer and is avoided by the drains.', type: 'number', minimum: 0, maximum: 1, default: 0.8 },
             activeObjects: {
               description: 'During ordinary balancing, the default mode ("idle") skips objects with an event in flight or an open WebSocket. "keep" skips all objects in memory. "move" also allows busy objects to move. The source rechecks activity before each move. An object that becomes busy during handoff can still move. Evacuation ignores this setting.',
               type: 'string',

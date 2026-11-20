@@ -246,8 +246,8 @@ test('Valkey moves the placement of an object to an eligible member only, and on
 
   await redis.sadd(`${keyPrefix}:app:destination:app/ns1/1`, 'a')
   deepStrictEqual(await registry.getDestination('app/ns1/1'), { memberId: 'a', address: 'ws://a' })
-  deepStrictEqual(await registry.getMember('b'), { memberId: 'b', address: 'ws://b', namespaces: ['ns1'], draining: false, features: ['owned-index'], deployment: null, promoted: true })
-  deepStrictEqual(await registry.getMember('e'), { memberId: 'e', address: 'ws://e', namespaces: ['ns1'], draining: true, features: ['owned-index'], deployment: null, promoted: true })
+  deepStrictEqual(await registry.getMember('b'), { memberId: 'b', address: 'ws://b', namespaces: ['ns1'], draining: false, features: ['owned-index'], deployment: null, promoted: true, utilization: null })
+  deepStrictEqual(await registry.getMember('e'), { memberId: 'e', address: 'ws://e', namespaces: ['ns1'], draining: true, features: ['owned-index'], deployment: null, promoted: true, utilization: null })
   strictEqual(await registry.getMember('missing'), null)
 
   strictEqual((await registry.rebindDestination('app/ns1/1', 'b', 'c')).outcome, 'moved')
@@ -510,4 +510,44 @@ test('Valkey members follow the draining marker, across stale flags, record expi
   await first.setMemberIncarnation('d', { pid: 1, started: 1 })
   deepStrictEqual(await redis.hmget(record, 'draining', 'drainingAt'), [null, null])
   strictEqual(await first.getDrainResult('d'), null)
+})
+
+test('the record of a member has the features of its application and the utilization it publishes, which the moves read', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const utilization = { a: 0.9, b: 0.2, c: null }
+  const registries = {}
+
+  // Each member writes its own record: a and b tell their features, c is an application of the version before
+  for (const memberId of ['a', 'b', 'c']) {
+    const registry = createRegistry(t, { keyPrefix, busyUtilization: 0.8 })
+    registries[memberId] = registry
+    await registry.setMemberNamespaces(memberId, ['ns1'], memberId === 'c' ? {} : { features: ['owned-index', 'inactive-moves'] })
+    registry.member({ memberId, address: `ws://${memberId}`, ttl: 60, getLoad: () => 0, getUtilization: () => utilization[memberId] })
+    await registry.heartbeat()
+  }
+
+  const registry = registries.a
+  const records = await Promise.all(['a', 'b', 'c'].map(memberId => registry.getMember(memberId)))
+  deepStrictEqual(records.map(record => record.utilization), [0.9, 0.2, null])
+  deepStrictEqual(records.map(record => record.features), [['owned-index', 'inactive-moves'], ['owned-index', 'inactive-moves'], ['owned-index']])
+
+  // An object which moves goes to b, the only member which is neither busy nor of unknown utilization
+  const reader = createRegistry(t, { keyPrefix, busyUtilization: 0.8 })
+  deepStrictEqual(await reader.pickMember('app/ns1/1', []).then(member => [member.memberId, member.restricted]), ['b', false])
+  // When b would not take it, the busy member before the one whose utilization is not known
+  deepStrictEqual(await reader.pickMember('app/ns1/1', [], { refused: ['b'] }).then(member => [member.memberId, member.restricted]), ['a', true])
+  deepStrictEqual(await reader.pickMember('app/ns1/1', [], { refused: ['b', 'a'] }).then(member => [member.memberId, member.restricted]), ['c', true])
+  strictEqual(await reader.pickMember('app/ns1/1', [], { restrictedOnly: true }).then(member => member.memberId), 'a')
+  strictEqual(await reader.isMemberRestricted('b'), false)
+  strictEqual(await reader.isMemberRestricted('c'), true)
+
+  // With another threshold, as the command reads it from the configuration, b is busy too
+  const strict = createRegistry(t, { keyPrefix, busyUtilization: 0.1 })
+  strictEqual((await strict.pickMember('app/ns1/1', [])).restricted, true)
+
+  // A member whose threads stopped reporting publishes that it is not known, and its record is refreshed all the same
+  utilization.b = null
+  await registries.b.heartbeat()
+  strictEqual((await registry.getMember('b')).utilization, null)
+  ok((await registry.getMember('b')).address)
 })
