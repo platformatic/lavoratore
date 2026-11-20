@@ -1,5 +1,5 @@
 import { getMessaging } from '@platformatic/globals'
-import { kClassDeleted, ownershipLost, unavailable } from './errors.js'
+import { kClassDeleted, kReservationExpired, ownershipLost, unavailable } from './errors.js'
 
 const kGenerationSuperseded = 'ERR_GENERATION_SUPERSEDED'
 const kNamespaceDeleted = 'PLT_LAVORATORE_NAMESPACE_DELETED'
@@ -23,10 +23,20 @@ export class Replication {
 
   // Registers the token of the new owner, then restores the database unless the local copy is current. Fails with an
   // error carrying the generation of the replica when it is higher than the token.
-  async activate ({ objectKey, path, token }) {
+  //
+  // reservation is the one of the move which brought the object here, see reserve(): the activation fails, without
+  // restoring anything, when it expired.
+  async activate ({ objectKey, path, token, reservation = null }) {
     try {
-      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token) })
+      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token), ...(reservation === null ? {} : { reservation }) })
     } catch (err) {
+      if (err.code === kReservationExpired) {
+        const error = new Error(err.message)
+        error.code = kReservationExpired
+        error.notStarted = true
+        throw error
+      }
+
       if (err.code === kGenerationSuperseded) {
         const error = ownershipLost(objectKey)
         error.generation = Number(err.generation)
@@ -67,6 +77,40 @@ export class Replication {
       }
 
       throw this.#unavailable(err, `Cannot replicate the Durable Object "${objectKey}"`)
+    }
+  }
+
+  // Reserves the bytes of the restore of an object which is about to move to this Watt instance, in the budget the
+  // replication application keeps for all its applications (see RestoreBudget, in @platformatic/lavoratore-replication).
+  // Returns { reservation }, the ID its activation must carry, null when there is no limit, or
+  // { refused: true, waiter }. A replication application without the budget admits everything, with no reservation,
+  // and says so: unsupported.
+  async reserve ({ objectKey, bytes = null, wait = false, waiter = null, attempt = null }) {
+    try {
+      return await this.#send('reserve', { prefix: objectKey, bytes, wait, waiter, attempt })
+    } catch (err) {
+      if (String(err.code).endsWith('_HANDLER_NOT_FOUND')) {
+        return { reservation: null, unsupported: true }
+      }
+
+      throw this.#unavailable(err, `Cannot reserve the restore of the Durable Object "${objectKey}"`)
+    }
+  }
+
+  // Keeps a waiter left by reserve(), or gives up a waiter or a reservation
+  async renewReservation (id) {
+    try {
+      return await this.#send('renewReservation', { id })
+    } catch (err) {
+      throw this.#unavailable(err, 'Cannot renew the reservation of a restore')
+    }
+  }
+
+  async cancelReservation (id) {
+    try {
+      return await this.#send('cancelReservation', { id })
+    } catch (err) {
+      throw this.#unavailable(err, 'Cannot cancel the reservation of a restore')
     }
   }
 

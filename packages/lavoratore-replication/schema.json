@@ -3189,6 +3189,12 @@
           "description": "Whether to delete the files which are not needed to restore the latest snapshot. Defaults to true with Postgres replicas and false with S3 replicas, whose deletions are not fenced: a former owner pausing at the wrong time could delete files which the current owner needs.",
           "type": "boolean"
         },
+        "maxRestoreBytes": {
+          "description": "Bytes of the databases being restored on the Watt instance above which it takes no more Durable Objects which have to be restored at once, i.e. those in use moved by the rebalancer or by a drain: they stay on their Watt instance until restores end. The restores an event starts are counted and never delayed. A database larger than the limit, or whose size is not known, is restored alone. Without it, or with 0, there is no limit.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
         "pagedRestore": {
           "description": "Restores large databases page by page, on demand: the object starts once its schema is restored, its queries wait for the pages they read, and the other pages are restored in the background. It uses @platformatic/sqlite-js-stream-paged-vfs, and restores fully where it cannot load (an unsupported platform, or the permission model of Node.js).",
           "type": "object",

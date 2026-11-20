@@ -12,7 +12,7 @@ import { isCold, isMovable, selectByLoad, selectObjects } from './balance/select
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
-import { classDeleted, kOwnershipLost, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
+import { classDeleted, kOwnershipLost, kReservationExpired, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
 import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
@@ -26,6 +26,13 @@ import { namespacesInterval, ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
+// The waiters left on other members are renewed this often, well within their lifetime there, and given up when no
+// round or pass asked for their move for this many intervals of the rebalancer, a minute at least
+const kWaiterRenewal = 5000
+// The other members tried for an object which its member cannot keep, when the first one restores too much already
+const kAlternateTargets = 3
+const kWaiterIdleRounds = 3
+const kWaiterIdleMin = 60000
 
 // Moves an object to another member, see moveObject(): sent to the application by the tools of the Watt instance
 export const kMoveMessage = 'plt:lavoratore:durable-objects:move'
@@ -189,8 +196,20 @@ class HostGateway extends RpcTarget {
     return this.#host.evictObject(objectKey, token)
   }
 
-  prepare (objectKey) {
-    return this.#host.prepareObject(objectKey)
+  prepare (objectKey, reservation) {
+    return this.#host.prepareObject(objectKey, reservation ?? null)
+  }
+
+  reserveRestore (objectKey, bytes, wait, waiter, attempt) {
+    return this.#host.reserveRestore({ objectKey, bytes, wait, waiter, attempt })
+  }
+
+  renewReservation (id) {
+    return this.#host.renewReservation(id)
+  }
+
+  cancelReservation (id) {
+    return this.#host.cancelReservation(id)
   }
 
   pending () {
@@ -254,6 +273,9 @@ export class DurableObjectHost {
   #closing
   #draining
   #moving
+  #waiters
+  #drainCutoff
+  #waiterTimer
   #stopping
   #onRuntimeEvent
   #warnedPending
@@ -298,6 +320,9 @@ export class DurableObjectHost {
     this.#closing = false
     this.#draining = null
     this.#moving = 0
+    this.#waiters = new Map()
+    this.#drainCutoff = null
+    this.#waiterTimer = null
     this.#stopping = false
     this.#onRuntimeEvent = null
     this.#warnedPending = false
@@ -1203,13 +1228,44 @@ export class DurableObjectHost {
     // the objects left are evicted below, and restart elsewhere on demand once the record of the member expires
     if (this.#cluster && drainOnStop && this.#stopping) {
       try {
-        // A drain requested earlier, and joined here, has no deadline of its own: the wait is bounded all the same
-        await Promise.race([this.drainMember({ own: true, deadline: Date.now() + drainTimeout }), sleep(drainTimeout, null, { ref: false })])
+        // A drain requested earlier, and joined here, has no deadline of its own: the wait is bounded all the same.
+        // Halfway to the deadline the drain gives up reserving the restores on the other members, and rebinds what is
+        // left, see drainObjects(): at the deadline no move starts anymore, and the connections to the others close.
+        const drain = this.drainMember({ own: true, deadline: Date.now() + drainTimeout })
+        const cutoff = setTimeout(() => this.#drainCutoff?.resolve(), Math.floor(drainTimeout / 2))
+        cutoff.unref()
+
+        const deadline = Date.now() + drainTimeout
+        let result = null
+
+        try {
+          result = await Promise.race([drain, sleep(drainTimeout, null, { ref: false })])
+        } finally {
+          clearTimeout(cutoff)
+        }
+
+        // A drain requested earlier, joined above, has no deadline, so it does not wait for the cutoff: it can return
+        // with the objects the other members would not restore still here. They are rebound now, while there is time.
+        if (result && result.status !== 'drained' && result.remaining > 0 && Date.now() < deadline) {
+          await Promise.race([this.drainMember({ own: true, deadline, force: true }), sleep(Math.max(deadline - Date.now(), 0), null, { ref: false })])
+        }
+
+        // A drain which is still running, i.e. the one joined, which had no deadline, starts no more moves: the
+        // connections to the other members close below
+        this.#drainController?.abort()
       } catch (err) {
         this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot move the Durable Objects of this member away before stopping.')
       }
     } else if (this.#cluster && drainOnStop) {
       this.#logger.debug('This thread stops while the Watt instance keeps running: its Durable Objects stay on this member.')
+    }
+
+    // The objects which waited to move to another member do not move anymore
+    clearInterval(this.#waiterTimer)
+    this.#waiterTimer = null
+
+    for (const objectKey of Array.from(this.#waiters.keys())) {
+      this.#forgetWaiter(objectKey)
     }
 
     this.#cluster?.stop()
@@ -1314,12 +1370,92 @@ export class DurableObjectHost {
     return { memberId: target.memberId, address: target.address }
   }
 
+  // The waiters this thread left on other members, see performMove(): by object, the member and the ID of the waiter.
+  // A waiter lives a few seconds, and is renewed here for as long as the move is still asked for: its life does not
+  // depend on when the next round of the rebalancer, or the next pass of a drain, comes. It is given up when nobody
+  // asked for the move for a while, i.e. the member which rebalances is gone, and when this thread stops.
+  #rememberWaiter (objectKey, to, id) {
+    this.#waiters.set(objectKey, { to, id, askedAt: Date.now() })
+
+    this.#waiterTimer ??= setInterval(() => {
+      const idle = Math.max(this.#config.placement.rebalance.interval * kWaiterIdleRounds, kWaiterIdleMin)
+
+      for (const [objectKey, waiter] of this.#waiters) {
+        if (Date.now() - waiter.askedAt > idle) {
+          this.#forgetWaiter(objectKey)
+          continue
+        }
+
+        this.#waiterCall(waiter.to, (application, id) => this.#router.renewReservation(application, id), (member, id) => this.#cluster.renewReservation(member, id), waiter.id).then(answer => {
+          // It expired on its member, i.e. this thread was held for too long
+          if (answer?.renewed === false && this.#waiters.get(objectKey) === waiter) {
+            this.#waiters.delete(objectKey)
+          }
+        })
+      }
+
+      if (this.#waiters.size === 0) {
+        clearInterval(this.#waiterTimer)
+        this.#waiterTimer = null
+      }
+    }, kWaiterRenewal)
+
+    this.#waiterTimer.unref()
+  }
+
+  #forgetWaiter (objectKey, cancel = true) {
+    const waiter = this.#waiters.get(objectKey)
+
+    if (!waiter) {
+      return
+    }
+
+    this.#waiters.delete(objectKey)
+
+    if (cancel) {
+      this.#waiterCall(waiter.to, (application, id) => this.#router.cancelReservation(application, id), (member, id) => this.#cluster.cancelReservation(member, id), waiter.id)
+    }
+  }
+
+  // Reaches the member of a waiter, which can be this one or be gone: a waiter which cannot be reached expires
+  async #waiterCall (memberId, local, remote, id) {
+    try {
+      if (memberId === this.#memberId) {
+        return await local(this.#application, id)
+      }
+
+      const member = await this.#registry.getMember(memberId)
+      return member ? await remote(member, id) : null
+    } catch (err) {
+      this.#logger.debug({ err: ensureLoggableError(err), memberId }, 'Cannot reach the member a Durable Object waits to move to.')
+      return null
+    }
+  }
+
   // Runs the steps of a move, see performMove(), counting it with the name of the namespace. With local, the object is
   // held by this thread, which evicts it itself: when the Watt instance stops, the list of the workers does not route
   // to this thread anymore
-  async #performMove (objectKey, namespace, { to, from = null, reason, prepare, local = false }) {
+  //
+  // A move with prepare reserves the restore on the target first, see performMove(): bytes is the size of the database,
+  // when known, and with wait a move which needs the target to restore nothing else leaves a waiter there, which this
+  // thread remembers and keeps alive, see #rememberWaiter(). An object has one waiter: a move with wait to another
+  // member gives up the one it had, and a move without wait, which only asks another member whether it has room now,
+  // leaves it where it is.
+  async #performMove (objectKey, namespace, { to, from = null, reason, prepare, local = false, bytes = null, wait = false, isCutoff = null }) {
     const start = process.hrtime.bigint()
     let result
+
+    let known = this.#waiters.get(objectKey) ?? null
+    // The waiter the object has on this target, which the reservation gives back
+    const here = known?.to === to ? known : null
+
+    // The object waits on another member, and is now to wait here, or is moved without being restored
+    if (known && !here && (wait || !prepare)) {
+      this.#forgetWaiter(objectKey)
+      known = null
+    }
+
+    const reaching = (target, local, remote) => (this.#cluster.isSelf(target) ? local() : remote())
 
     this.#moving++
 
@@ -1343,13 +1479,33 @@ export class DurableObjectHost {
 
           return this.#cluster.isSelf(source) ? this.#router.evict(this.#application, objectKey, token) : this.#cluster.evict(source, objectKey, token)
         },
-        activate: target => (this.#cluster.isSelf(target) ? this.#router.prepare(this.#application, objectKey) : this.#cluster.prepare(target, objectKey))
+        activate: (target, reservation) => reaching(target, () => this.#router.prepare(this.#application, objectKey, reservation), () => this.#cluster.prepare(target, objectKey, reservation)),
+        bytes,
+        wait: wait || here !== null,
+        waiter: here?.id ?? null,
+        isCutoff,
+        reserve: (target, { bytes, wait, waiter, attempt }) => reaching(target, () => this.#router.reserveRestore(this.#application, objectKey, bytes, wait, waiter, attempt), () => this.#cluster.reserveRestore(target, objectKey, bytes, wait, waiter, attempt)),
+        cancel: (target, id) => reaching(target, () => this.#router.cancelReservation(this.#application, id), () => this.#cluster.cancelReservation(target, id))
       })
     } catch (err) {
       this.#metrics.moved(namespace, reason, 'failed')
       throw err
     } finally {
       this.#moving--
+    }
+
+    if (result.outcome === 'refused' && result.reason === 'restoring' && result.waiter) {
+      this.#rememberWaiter(objectKey, to, result.waiter)
+    } else if (here && !(result.outcome === 'refused' && result.reason === 'unreachable')) {
+      // The waiter became the reservation of the move, or the move to this member is not to be made: either way it is
+      // not kept. A member which did not answer still holds it.
+      this.#forgetWaiter(objectKey, result.outcome !== 'moved')
+    } else if (known && result.outcome === 'moved') {
+      // The object went to another member, which had room
+      this.#forgetWaiter(objectKey)
+    } else if (known && result.outcome === 'refused' && result.reason === 'restoring') {
+      // Still wanted
+      known.askedAt = Date.now()
     }
 
     if (result.outcome !== 'unchanged') {
@@ -1390,7 +1546,10 @@ export class DurableObjectHost {
     const { selected, skipped, kept } = byLoad
       ? selectByLoad({ owned, activity, recent, count, load, maxLoad: maxLoad ?? load, activeObjects: limits.activeObjects })
       : selectObjects({ owned, activity, recent, count, ...limits, cold })
-    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0, ...(byLoad ? { load: 0 } : {}) }
+    // deferred counts the objects which stay because their new member restores too much already, see performMove()
+    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0, deferred: 0, ...(byLoad ? { load: 0 } : {}) }
+    // The members other than the one asked which received objects, see below: the rebalancer planned without them
+    const others = new Set()
     // Whether the objects in memory can be left in place: then their activity is read again as each move begins
     const limited = !limits.evacuation && limits.activeObjects !== 'move'
     const namespace = this.#recordsByKeyId.get(keyId)?.className ?? keyId
@@ -1447,14 +1606,47 @@ export class DurableObjectHost {
         }
 
         try {
-          const outcome = await this.#performMove(objectKey, namespace, { to, from: memberId, reason: 'rebalance', prepare: current.has(objectKey) })
+          const move = { from: memberId, reason: 'rebalance', prepare: current.has(objectKey), bytes: current.get(objectKey)?.bytes ?? null, wait: true }
+          // A member which is emptied goes first to the member its object waits on, if it can still take it
+          const waiting = limits.evacuation ? this.#waiters.get(objectKey)?.to ?? null : null
+          const preferred = waiting !== null && waiting !== to ? (await this.#registry.pickMember(objectKey, [memberId], { prefer: waiting }))?.memberId ?? null : null
+          const first = preferred !== null && preferred === waiting ? waiting : to
+          let outcome = await this.#performMove(objectKey, namespace, { to: first, ...move })
+
+          // A member is emptied to any member which can take its objects: when the one the policy chose restores too
+          // much already, the others are tried. The moves which balance go where the policy planned them, from the
+          // load and the objects of that member, or wait for the next round.
+          // The object waits on the first member which refused it, and the others are only asked whether they have
+          // room now: a waiter left on each in turn would give up the one before it, and never get its turn. The
+          // members are those of the deployment the object should go to, see ValkeyRegistry.pickMember(): refused by all
+          // of them, it does not go to an older one.
+          if (limits.evacuation) {
+            const refused = [first]
+
+            while (outcome.outcome === 'refused' && outcome.reason === 'restoring' && refused.length < kAlternateTargets) {
+              const other = (await this.#registry.pickMember(objectKey, [memberId], { refused }))?.memberId ?? null
+
+              if (other === null) {
+                break
+              }
+
+              refused.push(other)
+              outcome = await this.#performMove(objectKey, namespace, { to: other, ...move, wait: false })
+            }
+          }
 
           if (outcome.outcome === 'moved') {
             result.moved++
 
+            if (outcome.to !== to) {
+              others.add(outcome.to)
+            }
+
             if (byLoad) {
               result.load += current.get(objectKey)?.load ?? 0
             }
+          } else if (outcome.outcome === 'refused' && outcome.reason === 'restoring') {
+            result.deferred++
           } else if (outcome.outcome === 'refused') {
             result.refused++
           }
@@ -1466,6 +1658,11 @@ export class DurableObjectHost {
     }
 
     await Promise.all(Array.from({ length: Math.min(4, selected.length) }, worker))
+
+    if (others.size > 0) {
+      result.others = Array.from(others)
+    }
+
     return result
   }
 
@@ -1534,10 +1731,13 @@ export class DurableObjectHost {
     const record = this.#hibernations.get(objectKey)
     if (instance) {
       const webSockets = instance.webSockets + (record?.size ?? 0)
-      return { objectKey, inflight: instance.inflight, webSockets, lastUsed: instance.lastUsed, load: instance.sampleLoad(), moving: instance.draining || instance.closing }
+      // bytes is the size of its database, for the restore its move asks its new member for: null while the database
+      // is not open, i.e. during the activation
+      return { objectKey, inflight: instance.inflight, webSockets, lastUsed: instance.lastUsed, load: instance.sampleLoad(), bytes: instance.knownDatabaseSize, moving: instance.draining || instance.closing }
     }
     if (record?.hibernated) {
-      return { objectKey, inflight: 0, webSockets: record.size, lastUsed: 0, load: 0, moving: false }
+      // No database is open: the size is not known
+      return { objectKey, inflight: 0, webSockets: record.size, lastUsed: 0, load: 0, bytes: null, moving: false }
     }
     return null
   }
@@ -1711,7 +1911,7 @@ export class DurableObjectHost {
   // runs only when it is the last one applied to the catalog: before, the newer version does not receive objects yet
   // ({ status: 'waiting' }); after, this version was approved again meanwhile, i.e. a rollback, and a drain delayed past
   // it must not retire the member ({ status: 'superseded' }).
-  async requestDrain ({ wait = true, generation = null } = {}) {
+  async requestDrain ({ wait = true, generation = null, force = false } = {}) {
     if (generation !== null && this.#catalogStore) {
       const approval = (await this.#catalogStore.load()).document?.approval ?? 0
 
@@ -1721,10 +1921,15 @@ export class DurableObjectHost {
     }
 
     if (wait) {
-      return this.drainMember()
+      return this.drainMember({ force })
     }
 
     if (this.#draining) {
+      // Forcing applies to the drain which runs
+      if (force) {
+        this.#drainCutoff?.resolve()
+      }
+
       return { status: 'draining' }
     }
 
@@ -1737,7 +1942,7 @@ export class DurableObjectHost {
     let drain
 
     try {
-      drain = this.drainMember()
+      drain = this.drainMember({ force })
     } catch (err) {
       return { status: 'unsupported', error: err.message }
     }
@@ -1755,7 +1960,12 @@ export class DurableObjectHost {
   // thread are moved, each thread moving its own when the Watt instance stops; otherwise all the objects of the member
   // are, through the threads owning them, i.e. on request. Active objects are activated on their new member; the
   // others are rebound only, and their next event restores them there. Requests made while a drain runs join it.
-  drainMember ({ own = false, deadline = Infinity } = {}) {
+  //
+  // An active object stays on this member when the members it can go to restore too much already, and the drain is
+  // "blocked" for it, see drainObjects(). With force they are rebound all the same, and restored by their next events:
+  // forcing a drain which runs applies to what it has left. A member which stops forces its drain some time before
+  // its deadline, see close().
+  drainMember ({ own = false, deadline = Infinity, force = false } = {}) {
     const { placement } = this.#config
 
     if (!this.#cluster) {
@@ -1767,13 +1977,19 @@ export class DurableObjectHost {
     }
 
     if (this.#draining) {
+      if (force) {
+        this.#drainCutoff?.resolve()
+      }
+
       return this.#draining
     }
 
     const controller = new AbortController()
+    const cutoff = Promise.withResolvers()
     this.#drainController = controller
+    this.#drainCutoff = cutoff
 
-    this.#draining = this.#drain({ own, deadline, signal: controller.signal }).then(async result => {
+    this.#draining = this.#drain({ own, deadline, signal: controller.signal, cutoff: cutoff.promise, force }).then(async result => {
       // A drain stopped by a resume leaves no result to report, and neither does the one of a thread at shutdown
       if (!controller.signal.aborted && !own) {
         await this.#registry.setDrainResult(this.#memberId, result).catch(() => {})
@@ -1786,12 +2002,16 @@ export class DurableObjectHost {
       if (this.#drainController === controller) {
         this.#drainController = null
       }
+
+      if (this.#drainCutoff === cutoff) {
+        this.#drainCutoff = null
+      }
     })
 
     return this.#draining
   }
 
-  async #drain ({ own, deadline, signal }) {
+  async #drain ({ own, deadline, signal, cutoff, force }) {
     const memberId = this.#memberId
     await this.#registry.setMemberDraining(memberId, true)
 
@@ -1821,15 +2041,33 @@ export class DurableObjectHost {
 
         return objectKeys
       },
-      pick: async objectKey => (await this.#registry.pickMember(objectKey, [memberId]))?.memberId ?? null,
-      move: async (objectKey, to) => {
+      cutoff,
+      force,
+      // The members which refused the object are left out once the deployment it goes to is chosen, and the member it
+      // waits on comes first
+      pick: async (objectKey, exclude = []) => (await this.#registry.pickMember(objectKey, [memberId], { refused: exclude, prefer: this.#waiters.get(objectKey)?.to ?? null }))?.memberId ?? null,
+      move: async (objectKey, to, { forced = false, isCutoff = null, alternate = false } = {}) => {
         const keyId = objectKey.split('/')[1]
         // Active objects are known to this thread when it moves its own, and by their lease otherwise
         const active = own
           ? this.#instances.has(objectKey) || this.#hibernations.get(objectKey)?.hibernated === true
           : (await this.#registry.getLease(objectKey)) !== null
+        // A forced move rebinds the object and leaves its restore to its next event, see drainObjects()
+        const prepare = active && !forced
+        let bytes = null
 
-        return this.#performMove(objectKey, this.#recordsByKeyId.get(keyId)?.className ?? keyId, { to, from: memberId, reason: 'drain', prepare: active, local: own })
+        // The size of its database, for the restore its new member is asked for: the thread which holds the object
+        // knows it, and a hibernated object has none
+        if (prepare) {
+          bytes = this.#instances.get(objectKey)?.knownDatabaseSize ?? null
+
+          if (bytes === null && !own) {
+            bytes = (await this.#instancesMember(objectKey).catch(() => null))?.get(objectKey)?.bytes ?? null
+          }
+        }
+
+        // Only the first member tried is left a waiter
+        return this.#performMove(objectKey, this.#recordsByKeyId.get(keyId)?.className ?? keyId, { to, from: memberId, reason: 'drain', prepare, local: own, bytes, wait: !alternate, isCutoff })
       }
     })
 
@@ -1893,10 +2131,33 @@ export class DurableObjectHost {
     return instance.evicting
   }
 
+  // Reserves the restore of an object which is about to move to this member, of bytes bytes when its source knows
+  // them, in the budget of the restores of the Watt instance (see Replication.reserve()). Returns { reservation }, to
+  // give to prepareObject(), or { refused: true, waiter }: with wait, an object which needs this member to restore
+  // nothing else leaves a waiter, which its source renews and gives back when it asks again.
+  async reserveRestore ({ objectKey, bytes = null, wait = false, waiter = null, attempt = null }) {
+    if (!this.#replication) {
+      return { reservation: null, unsupported: true }
+    }
+
+    return this.#replication.reserve({ objectKey, bytes, wait, waiter, attempt })
+  }
+
+  async renewReservation (id) {
+    return this.#replication ? this.#replication.renewReservation(id) : { renewed: false }
+  }
+
+  async cancelReservation (id) {
+    return this.#replication ? this.#replication.cancelReservation(id) : { cancelled: false }
+  }
+
   // Activates an object which was moved to this member, in the thread owning it, so that it serves its next event
   // without restoring first. Returns { prepared }: false when this deployment does not host its namespace, or when the
   // activation failed, in which case the next event activates it as usual.
-  async prepareObject (objectKey) {
+  //
+  // reservation is the one the move made for the restore, see reserveRestore(): when it expired, the object is not
+  // activated, since the room for its restore might have been given away.
+  async prepareObject (objectKey, reservation = null) {
     if (this.#closing) {
       return { prepared: false, reason: 'closing' }
     }
@@ -1923,7 +2184,7 @@ export class DurableObjectHost {
       return { prepared: false, reason: 'draining' }
     }
 
-    instance ??= this.#activate(record, id, undefined, objectKey)
+    instance ??= this.#activate(record, id, undefined, objectKey, reservation)
 
     try {
       await instance.ready
@@ -1931,7 +2192,7 @@ export class DurableObjectHost {
       instance.startIdleTimeout()
       return { prepared: true }
     } catch (err) {
-      return { prepared: false, reason: err.message }
+      return { prepared: false, reason: err.code === kReservationExpired ? 'expired' : err.message }
     }
   }
 
@@ -2070,7 +2331,8 @@ export class DurableObjectHost {
     return owner
   }
 
-  #activate (record, id, name, key) {
+  // reservation is the one of the restore, when the activation is the one of a move, see prepareObject()
+  #activate (record, id, name, key, reservation = null) {
     const hibernation = this.#hibernations.get(key)
 
     if (hibernation) {
@@ -2103,14 +2365,14 @@ export class DurableObjectHost {
     })
 
     this.#instances.set(key, instance)
-    instance.ready = this.#startInstance(instance, id)
+    instance.ready = this.#startInstance(instance, id, reservation)
 
     // Errors are reported to the callers waiting for the activation
     instance.ready.catch(() => {})
     return instance
   }
 
-  async #startInstance (instance, id) {
+  async #startInstance (instance, id, reservation = null) {
     const { record, objectKey: key } = instance
 
     try {
@@ -2133,7 +2395,7 @@ export class DurableObjectHost {
       let uri = null
 
       if (this.#replication) {
-        ;({ token, uri } = await this.#activateReplica(instance, path, token))
+        ;({ token, uri } = await this.#activateReplica(instance, path, token, reservation))
       }
 
       try {
@@ -2213,11 +2475,11 @@ export class DurableObjectHost {
   // Registers the lease token with the replica, and restores the database unless the local copy is current. Returns
   // the token, which is raised past the generation of the replica if the registry lost data, and the URI to open the
   // database with when it is restored page by page (or null).
-  async #activateReplica (instance, path, token) {
+  async #activateReplica (instance, path, token, reservation = null) {
     const { objectKey, record } = instance
 
     try {
-      const { restored, paged = false, uri = null } = await this.#replication.activate({ objectKey, path, token })
+      const { restored, paged = false, uri = null } = await this.#replication.activate({ objectKey, path, token, reservation })
 
       if (restored) {
         this.#metrics.restored(record.className, paged)
@@ -2233,7 +2495,8 @@ export class DurableObjectHost {
 
       this.#logger.warn({ objectKey }, 'The fencing token of a Durable Object was behind its replica. The registry might have lost data.')
       instance.token = raised
-      return this.#activateReplica(instance, path, raised)
+      // The reservation of the restore, when the activation is the one of a move, was kept for this
+      return this.#activateReplica(instance, path, raised, reservation)
     }
   }
 

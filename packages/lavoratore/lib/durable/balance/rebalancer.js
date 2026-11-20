@@ -159,7 +159,7 @@ export class Rebalancer {
 
       if (lost) {
         this.#logger.warn({ members: members.length }, 'The claim of the rebalancing was lost while reading the load of the members: no move is made.')
-        return { status: 'lost', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0, kept: 0 }
+        return { status: 'lost', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0, kept: 0, deferred: 0 }
       }
     }
 
@@ -169,7 +169,7 @@ export class Rebalancer {
       return { status: 'balanced', members: members.length }
     }
 
-    const result = { status: 'moved', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0, kept: 0 }
+    const result = { status: 'moved', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0, kept: 0, deferred: 0 }
 
     if (this.#usesLoads) {
       // The load asked to the sources, and the load of the objects they moved for it
@@ -184,6 +184,9 @@ export class Rebalancer {
     // planned from the same objects, so what already moved is not asked again
     const left = new Map()
     const arrived = new Map()
+    // The members which received the objects of an evacuation in place of the one planned, which would not restore
+    // them: the policy left the planned ones out of the moves by load, see load.js, and so are these
+    const evacuated = new Set()
 
     for (const planned of moves) {
       if (remaining <= 0) {
@@ -206,7 +209,7 @@ export class Rebalancer {
 
       count = Math.min(count, remaining)
 
-      if (count === 0) {
+      if (count === 0 || (byLoad && evacuated.has(planned.to))) {
         continue
       }
 
@@ -234,6 +237,12 @@ export class Rebalancer {
         // The active objects a source left in place, see placement.rebalance.activeObjects; a source which predates it
         // reports none
         result.kept += outcome.kept ?? 0
+        // The objects which stay because their new member restores too much already: the next round tries again
+        result.deferred += outcome.deferred ?? 0
+
+        for (const memberId of outcome.others ?? []) {
+          evacuated.add(memberId)
+        }
 
         if (byLoad) {
           result.movedLoad += outcome.load ?? 0

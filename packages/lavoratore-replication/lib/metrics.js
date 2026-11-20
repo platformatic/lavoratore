@@ -4,7 +4,8 @@ export const noopMetrics = {
   syncQueued: noop,
   restored: noop,
   pageMissed: noop,
-  filled: noop
+  filled: noop,
+  budget: noop
 }
 
 const seconds = start => Number(process.hrtime.bigint() - start) / 1e9
@@ -57,6 +58,22 @@ export function createMetrics (prometheus) {
     },
     filled (start) {
       fills.observe(seconds(start))
+    },
+    // stats gives the bytes counted by the budget of the restores, see RestoreBudget.stats()
+    budget (stats) {
+      const bytes = metric(client.Gauge, {
+        name: 'lavoratore_do_restore_bytes',
+        help: 'Bytes of the databases of Durable Objects being restored on the Watt instance, by kind: reserved for a move, restoring for a move, restoring on demand.',
+        labelNames: ['kind']
+      })
+
+      // Set here, not when the gauge is created: an application restarted in the same thread reads its new budget
+      bytes.collect = function () {
+        const { reserved, move, demand } = stats()
+        this.set({ kind: 'reserved' }, reserved)
+        this.set({ kind: 'move' }, move)
+        this.set({ kind: 'demand' }, demand)
+      }
     }
   }
 }

@@ -80,8 +80,21 @@ export class DurableObjectRouter {
     return this.#call(application, idOf(objectKey), false, gateway => gateway.evict(objectKey, token))
   }
 
-  prepare (application, objectKey) {
-    return this.#call(application, idOf(objectKey), false, gateway => gateway.prepare(objectKey))
+  prepare (application, objectKey, reservation = null) {
+    return this.#call(application, idOf(objectKey), false, gateway => gateway.prepare(objectKey, reservation))
+  }
+
+  // The restores this member is asked for, counted by its replication application, which any thread reaches
+  reserveRestore (application, objectKey, bytes, wait, waiter, attempt) {
+    return this.#call(application, 'reserve-restore', false, gateway => gateway.reserveRestore(objectKey, bytes, wait, waiter, attempt))
+  }
+
+  renewReservation (application, id) {
+    return this.#call(application, 'reserve-restore', false, gateway => gateway.renewReservation(id))
+  }
+
+  cancelReservation (application, id) {
+    return this.#call(application, 'reserve-restore', false, gateway => gateway.cancelReservation(id))
   }
 
   // The work in flight in the threads of this member, counted by any of them (see DurableObjectHost.pendingMember())

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { averageLoad, kLoadMinSample, kLoadWindow } from '../lib/durable/instance.js'
+import { averageLoad, databaseSizeOf, kLoadMinSample, kLoadWindow } from '../lib/durable/instance.js'
 import { createRuntime } from './helper.js'
 
 // Samples of rate cores, each over elapsed milliseconds
@@ -25,6 +25,19 @@ test('the load of an object converges to the CPU time its events use, and decays
   // Irregular samples give the same result as regular ones over the same time
   ok(Math.abs(samples(0, 0.5, [10000, 10000, 10000]) - samples(0, 0.5, [2000, 25000, 3000])) < 1e-9)
   strictEqual(kLoadMinSample < kLoadWindow, true)
+})
+
+test('the size of a database which is not open is not known, and is not taken for an empty one', () => {
+  // An object being activated is known to its thread before its database opens: a move which reserved its restore
+  // with a size of zero would be admitted by a member which has no room for it
+  strictEqual(databaseSizeOf(null), null)
+  strictEqual(databaseSizeOf(undefined), null)
+  strictEqual(databaseSizeOf({ failure: new Error('Cannot open'), databaseSize: 4096 }), null)
+  strictEqual(databaseSizeOf({ failure: null, databaseSize: 4096 }, true), null)
+  strictEqual(databaseSizeOf({ failure: null, get databaseSize () { throw new Error('Closed') } }), null)
+
+  strictEqual(databaseSizeOf({ failure: null, databaseSize: 4096 }), 4096)
+  strictEqual(databaseSizeOf({ failure: null, databaseSize: 0 }), 0)
 })
 
 test('the objects of a Watt instance are listed with their load, and the load is reported as a metric', async t => {

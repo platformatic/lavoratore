@@ -8,6 +8,8 @@ export const kAborted = 'PLT_LAVORATORE_DO_ABORTED'
 export const kMisrouted = 'PLT_LAVORATORE_DO_MISROUTED'
 export const kOverloaded = 'PLT_LAVORATORE_DO_OVERLOADED'
 export const kClassDeleted = 'PLT_LAVORATORE_DO_CLASS_DELETED'
+// The same code as the replication application, which raises it
+export const kReservationExpired = 'PLT_LAVORATORE_RESTORE_RESERVATION_EXPIRED'
 
 function createError (code, message, notStarted) {
   const error = new Error(message)

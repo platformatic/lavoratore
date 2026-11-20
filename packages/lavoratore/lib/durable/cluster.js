@@ -59,8 +59,21 @@ class MemberGateway extends RpcTarget {
     return this.#node.handle(this.#session, router => router.evict(this.#node.application, objectKey, token))
   }
 
-  prepare (objectKey) {
-    return this.#node.handle(this.#session, router => router.prepare(this.#node.application, objectKey))
+  prepare (objectKey, reservation) {
+    return this.#node.handle(this.#session, router => router.prepare(this.#node.application, objectKey, reservation))
+  }
+
+  // The restores this member is asked for by the moves of objects to it, see DurableObjectHost.reserveRestore()
+  reserveRestore (objectKey, bytes, wait, waiter, attempt) {
+    return this.#node.handle(this.#session, router => router.reserveRestore(this.#node.application, objectKey, bytes, wait, waiter, attempt))
+  }
+
+  renewReservation (id) {
+    return this.#node.handle(this.#session, router => router.renewReservation(this.#node.application, id))
+  }
+
+  cancelReservation (id) {
+    return this.#node.handle(this.#session, router => router.cancelReservation(this.#node.application, id))
   }
 
   // The leases held and the evictions, uploads and moves in flight in the threads of this member, for its drain
@@ -246,8 +259,38 @@ export class ClusterNode {
     return this.#send(member, 'evict', gateway => gateway.evict(objectKey, token))
   }
 
-  prepare (member, objectKey) {
-    return this.#send(member, 'prepare', gateway => gateway.prepare(objectKey))
+  prepare (member, objectKey, reservation = null) {
+    return this.#send(member, 'prepare', gateway => gateway.prepare(objectKey, reservation))
+  }
+
+  // Reserves, on a member, the restore of an object which is about to move to it, and keeps or gives up what the
+  // reservation left there
+  //
+  // A member which runs a version of Lavoratore without the reservations has nothing to reserve: it answers as one
+  // without a limit, with unsupported. Any other failure is thrown: whether the member has room is not known.
+  async reserveRestore (member, objectKey, bytes, wait, waiter, attempt) {
+    const gateway = await this.#connect(member)
+    this.#inflight++
+
+    try {
+      return await gateway.reserveRestore(objectKey, bytes, wait, waiter, attempt)
+    } catch (err) {
+      if (isMissingMethod(err, 'reserveRestore')) {
+        return { reservation: null, unsupported: true }
+      }
+
+      throw err
+    } finally {
+      this.#done()
+    }
+  }
+
+  renewReservation (member, id) {
+    return this.#send(member, 'renewReservation', gateway => gateway.renewReservation(id))
+  }
+
+  cancelReservation (member, id) {
+    return this.#send(member, 'cancelReservation', gateway => gateway.cancelReservation(id))
   }
 
   pending (member) {

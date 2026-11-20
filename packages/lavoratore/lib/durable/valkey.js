@@ -322,7 +322,7 @@ const renewClaimScript = `
 // the eligible members, those of the newest deployment (the highest admission, see the catalog) are preferred, so that
 // new objects go where the objects of the older deployments move, see the rebalancer. The keys of the objects are
 // "<application>/<namespace key>/<id>".
-class NamespaceStrategy {
+export class NamespaceStrategy {
   #strategy
   #members
 
@@ -331,10 +331,15 @@ class NamespaceStrategy {
     this.#members = members
   }
 
+  // refused are members which would not take the object, i.e. they restore too much already, and prefer one to choose
+  // if it is eligible, i.e. the one the object waits on. Both apply after the deployment is chosen: an object refused by
+  // the members of the newest deployment does not go to an older one, it has no member to go to.
   pick (candidates, ctx) {
     const keyId = ctx.destinationId?.split('/')[1]
     const eligible = keyId === undefined ? candidates : newest(candidates.filter(candidate => this.#hosts(candidate.memberId, keyId)), this.#members)
-    return this.#strategy.pick(eligible, ctx)
+    const open = ctx.refused?.length > 0 ? eligible.filter(candidate => !ctx.refused.includes(candidate.memberId)) : eligible
+    const preferred = ctx.prefer ? open.find(candidate => candidate.memberId === ctx.prefer) : undefined
+    return preferred ?? this.#strategy.pick(open, ctx)
   }
 
   #hosts (memberId, keyId) {
@@ -964,10 +969,10 @@ export class ValkeyRegistry {
   // Picks the member a new object would be placed on, with the strategy, among the live members other than the excluded
   // ones: the members which do not host the namespace of the object, and the draining ones, are never picked. Returns
   // { memberId, address, load }, or null.
-  async pickMember (objectKey, exclude = []) {
+  async pickMember (objectKey, exclude = [], { refused = [], prefer = null } = {}) {
     await this.#loadNamespaces()
     const candidates = (await this.listLiveMembers()).filter(member => !exclude.includes(member.memberId))
-    return this.#strategy.pick(candidates, { destinationId: objectKey }) ?? null
+    return this.#strategy.pick(candidates, { destinationId: objectKey, refused, prefer }) ?? null
   }
 
   // The process running a member, as { pid, started }, or null, see processIncarnation()
