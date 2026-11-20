@@ -550,4 +550,12 @@ test('the record of a member has the features of its application and the utiliza
   await registries.b.heartbeat()
   strictEqual((await registry.getMember('b')).utilization, null)
   ok((await registry.getMember('b')).address)
+
+  // A value which is not a number is not known either, so the member is restricted
+  const redis = new Redis(url)
+  t.after(() => redis.quit())
+  await redis.hset(`${keyPrefix}:app:member:a`, 'utilization', 'garbage')
+  strictEqual((await registry.getMember('a')).utilization, null)
+  const fresh = createRegistry(t, { keyPrefix, busyUtilization: 0.8 })
+  strictEqual(await fresh.isMemberRestricted('a'), true)
 })

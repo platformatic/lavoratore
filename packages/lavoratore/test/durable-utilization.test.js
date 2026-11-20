@@ -76,4 +76,5 @@ test('a member is restricted when it is busy, or when its utilization is not kno
   strictEqual(isRestricted(0, 0.8), false)
   strictEqual(isRestricted(null, 0.8), true)
   strictEqual(isRestricted(undefined, 0.8), true)
+  strictEqual(isRestricted(NaN, 0.8), true)
 })

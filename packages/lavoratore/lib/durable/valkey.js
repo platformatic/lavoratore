@@ -285,6 +285,17 @@ const indexClaimTtl = 30000
 // knows, or an empty string. A thread which knows a drain and finds no marker tells a resume from a record which expired
 // and was written again without it: a resume leaves a tombstone (KEYS[2]) at least as recent as the drain, and anything
 // else restores the marker. Returns the marker, "resumed", or an empty string when the member is not draining.
+// Writes the utilization of a member in its record, only while the record is there: the record can expire or be removed
+// between the heartbeat and this write, which would then create it again, without an expiry
+const setUtilizationScript = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then
+    return 0
+  end
+
+  redis.call('HSET', KEYS[1], 'utilization', ARGV[1])
+  return 1
+`
+
 const syncDrainingScript = `
   local epoch = redis.call('HGET', KEYS[1], 'drainingAt')
 
@@ -398,9 +409,14 @@ function newest (candidates, members) {
   return candidates.filter(candidate => (members.get(candidate.memberId)?.admission ?? 0) === highest)
 }
 
-// The utilization of a member as its record has it: empty or missing when it is not known
+// The utilization of a member as its record has it: not known when it is empty, missing, or not a number
 function parseUtilization (value) {
-  return value === null || value === undefined || value === '' ? null : Number(value)
+  if (value === null || value === undefined || value === '') {
+    return null
+  }
+
+  const utilization = Number(value)
+  return Number.isFinite(utilization) ? utilization : null
 }
 
 // The process running this thread, as { pid, started }, the start time in milliseconds: it tells a restart of the Watt
@@ -455,6 +471,7 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doPruneOwned', { numberOfKeys: 1, lua: pruneOwnedScript })
     this.#redis.defineCommand('doRenewClaim', { numberOfKeys: 1, lua: renewClaimScript })
     this.#redis.defineCommand('doSyncDraining', { numberOfKeys: 2, lua: syncDrainingScript })
+    this.#redis.defineCommand('doSetUtilization', { numberOfKeys: 1, lua: setUtilizationScript })
 
     this.#member = null
     this.#promoted = true
@@ -551,10 +568,11 @@ export class ValkeyRegistry {
     await this.#member.heartbeat()
 
     // After the heartbeat, which writes the record and its expiry: an empty value says that it is not known. The record
-    // is refreshed whatever the threads of the member could tell, see DurableObjectHost.
+    // is refreshed whatever the threads of the member could tell, see DurableObjectHost. It is written only in a record
+    // which is there, see setUtilizationScript.
     if (this.#getUtilization) {
       const utilization = this.#getUtilization()
-      await this.#redis.hset(key, 'utilization', typeof utilization === 'number' ? String(utilization) : '')
+      await this.#redis.doSetUtilization(key, Number.isFinite(utilization) ? String(utilization) : '')
     }
   }
 

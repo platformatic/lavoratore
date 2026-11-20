@@ -116,5 +116,5 @@ export function memberUtilization (reports, now = Date.now(), { interval = kUtil
 // Whether a member is restricted, i.e. is sent no work it would have to do at once: its utilization is above the
 // threshold, or is not known
 export function isRestricted (utilization, busyUtilization) {
-  return typeof utilization !== 'number' || utilization > busyUtilization
+  return !Number.isFinite(utilization) || utilization > busyUtilization
 }
