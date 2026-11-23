@@ -1,5 +1,5 @@
-import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { deepStrictEqual, notStrictEqual, ok, strictEqual, throws } from 'node:assert'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { resolveLimits } from '../lib/durable/config.js'
 import { Instance } from '../lib/durable/instance.js'
-import { kPressureCalm, MemoryGovernor } from '../lib/durable/memory.js'
+import { cgroupFolder, createMemoryReader, kPressureCalm, MemoryGovernor, readCgroupMemory } from '../lib/durable/memory.js'
 import { createMetrics } from '../lib/durable/metrics.js'
 import { createRuntime } from './helper.js'
 
@@ -129,6 +129,145 @@ test('the memory is not looked at without a limit, or when the pressure is disab
   const disabled = new MemoryGovernor({ pressure: null, read: () => { throw new Error('read') } })
   strictEqual(disabled.check(1000), null)
   strictEqual(disabled.cap, null)
+})
+
+test('the memory is the one charged to the container, with the one of the kernel and without the cache of the files', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lavoratore-cgroup-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+
+  // The control group of the process is the one of the unified hierarchy
+  const membership = join(root, 'cgroup')
+  await writeFile(membership, '1:name=systemd:/ignored\n0::/kubepods/pod1/container\n')
+  const folder = cgroupFolder(membership, root)
+  strictEqual(folder, join(root, 'kubepods/pod1/container'))
+  await writeFile(membership, '0::/\n')
+  strictEqual(cgroupFolder(membership, root), join(root, '/'))
+  await writeFile(membership, '2:memory:/legacy\n')
+  throws(() => cgroupFolder(membership, root), /No control group of the unified hierarchy/)
+  throws(() => cgroupFolder(join(root, 'missing'), root), { code: 'ENOENT' })
+
+  // 1840 MB of the process and 207 MB of the kernel are counted, 300 MB of cache are not, 10 MB of shared memory are
+  const MB = 1024 * 1024
+  const limit = 2048 * MB
+  const write = async (current, stat) => {
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'memory.current'), `${current}\n`)
+    await writeFile(join(folder, 'memory.stat'), Object.entries(stat).map(([name, value]) => `${name} ${value * MB}\n`).join(''))
+  }
+
+  const clean = { anon: 1840, file: 310, kernel: 207, shmem: 10, file_mapped: 5, file_dirty: 0, file_writeback: 0 }
+  await write(2357 * MB, clean)
+  strictEqual(readCgroupMemory(folder), 2057 * MB)
+
+  // The same cache counts when it waits to be written, or is being written: it cannot be dropped yet
+  await write(2357 * MB, { ...clean, file_dirty: 120, file_writeback: 30 })
+  strictEqual(readCgroupMemory(folder), 2207 * MB)
+  await write(2357 * MB, { ...clean, file_dirty: 400 })
+  strictEqual(readCgroupMemory(folder), 2357 * MB)
+  await write(2357 * MB, clean)
+
+  const warnings = []
+  const logger = { warn: (context, message) => warnings.push({ code: context.err.code, message }) }
+  const constrained = () => limit
+  const read = createMemoryReader({ constrained, folder, logger })
+  deepStrictEqual(read(), { used: 2057 * MB, limit })
+  deepStrictEqual(warnings, [])
+
+  // Once the control group was read, a read which fails is a sample missed, logged once
+  await writeFile(join(folder, 'memory.current'), 'max\n')
+  throws(() => readCgroupMemory(folder), /Unexpected memory of the control group/)
+  deepStrictEqual(read(), { used: null, limit })
+  deepStrictEqual(read(), { used: null, limit })
+  strictEqual(warnings.length, 1)
+  ok(warnings[0].message.endsWith('stays as it is until it is read again.'), warnings[0].message)
+  await write(2357 * MB, clean)
+  deepStrictEqual(read(), { used: 2057 * MB, limit })
+
+  // Where it was never read the resident set of the process is used, and that is logged once
+  throws(() => readCgroupMemory(join(root, 'missing')), { code: 'ENOENT' })
+  const missing = createMemoryReader({ constrained, folder: join(root, 'missing'), logger })
+
+  for (let i = 0; i < 2; i++) {
+    const { used, limit: read } = missing()
+    strictEqual(read, limit)
+    ok(used > 0 && used <= process.memoryUsage.rss() * 2, `${used}`)
+  }
+
+  strictEqual(warnings.length, 2)
+  strictEqual(warnings[1].code, 'ENOENT')
+  ok(warnings[1].message.includes('follows the resident set of its process'), warnings[1].message)
+
+  // Without a limit there is no pressure, and the control group is not read
+  strictEqual(createMemoryReader({ constrained: () => 0, folder: join(root, 'missing'), logger })().limit, null)
+  strictEqual(warnings.length, 2)
+  ok(createMemoryReader()().used > 0)
+})
+
+test('a cap set under memory pressure stays through a reading of the memory which is missed', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lavoratore-cgroup-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+
+  const MB = 1024 * 1024
+  const charge = current => writeFile(join(root, 'memory.current'), `${current * MB}\n`)
+  await writeFile(join(root, 'memory.stat'), 'file 0\n')
+
+  // The resident set of this process is far under the limit: read in place of the control group, it would lift the cap
+  const limit = 64 * 1024 * MB
+  const governor = new MemoryGovernor({ pressure: 0.8, read: createMemoryReader({ constrained: () => limit, folder: root }) })
+
+  await charge(60 * 1024)
+  strictEqual(governor.check(100), 90)
+  const ratio = governor.ratio
+
+  await rm(join(root, 'memory.current'))
+  strictEqual(governor.check(90), 90)
+  strictEqual(governor.underPressure, true)
+  strictEqual(governor.ratio, ratio)
+
+  await charge(60 * 1024)
+  strictEqual(governor.check(90), 90)
+  strictEqual(governor.underPressure, true)
+
+  // Neither does a limit which cannot be read, once the container had one
+  const warnings = []
+  let reported = 2048 * MB
+  const limited = new MemoryGovernor({
+    pressure: 0.8,
+    read: createMemoryReader({ constrained: () => reported, folder: root, logger: { warn: (_, message) => warnings.push(message) } })
+  })
+
+  await charge(2000)
+  strictEqual(limited.check(100), 90)
+  const high = limited.ratio
+
+  reported = 0
+  strictEqual(limited.check(90), 90)
+  strictEqual(limited.check(90), 90)
+  strictEqual(limited.underPressure, true)
+  strictEqual(limited.ratio, high)
+  strictEqual(warnings.length, 1)
+  ok(warnings[0].startsWith('Cannot read the memory limit of the Watt instance'), warnings[0])
+
+  reported = 2048 * MB
+  strictEqual(limited.check(90), 90)
+  strictEqual(limited.underPressure, true)
+
+  // A limit which was removed is not one which cannot be read: nothing is left to compare the memory with
+  reported = 2 ** 64
+  strictEqual(limited.check(90), null)
+  strictEqual(limited.underPressure, false)
+  strictEqual(limited.ratio, null)
+  reported = 0
+  strictEqual(limited.check(90), null)
+  strictEqual(warnings.length, 1)
+
+  reported = 2048 * MB
+  strictEqual(limited.check(100), 90)
+
+  // Only a reading relaxes it
+  await charge(1024)
+  strictEqual(governor.check(90), null)
+  strictEqual(limited.check(90), null)
 })
 
 test('the gauges of the memory have no sample when there is nothing to report', async () => {

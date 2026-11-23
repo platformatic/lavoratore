@@ -31,13 +31,27 @@ Every run ended with the pod killed for memory, or failing its requests. Two fac
 **A cap on the objects of each thread**, `memory.maxObjects`, off by default. It is simple and predictable: an
 operator who knows the size of the objects sets it from the table above.
 
-**A cap set under memory pressure**, on by default. Each thread reads the resident set of the process every second,
-and compares it with the memory limit of the container. Above `memory.pressure`, 0.8 by default, the thread sets its
+**A cap set under memory pressure**, on by default. Each thread reads the memory charged to the container every
+second, and compares it with its limit. Above `memory.pressure`, 0.8 by default, the thread sets its
 cap a tenth under the objects it holds. While the memory keeps growing, by more than 2% of the limit since the cap
 was last lowered, the cap is lowered by one more tenth. It is lifted when the memory comes down 2% under the
 threshold. The cap, and not the memory, is what the thread steers by, for the second fact above.
 
-The memory read is the one of the whole process: the heap, the buffers and the other threads grow it too, and it may
+What is read is an estimate of what the kernel counts against the limit and cannot give back at once, from the
+control group of the process (cgroup v2): the memory of the process and the one the kernel uses for it, without the
+cache of the files, which the kernel drops before it kills anything. The pages of that cache still to be written to
+the storage stay counted: they cannot be dropped until the storage takes them, and a storage which falls behind fills
+the container with them. It is an estimate: some of the memory of the kernel can be given back, and some of the cache
+cannot.
+
+The resident set of the process is not enough: with thousands of open databases the kernel holds the entries of their
+files and the page tables, 180 to 250 MB in a 2 GB pod, a tenth of the limit. Pods which read 0.89 of their limit from
+the resident set, and raised their cap, were killed at 0.99. The resident set is used only where the control group
+was never read, with a warning in the log. Once it was read, a reading which fails changes nothing: the cap stays as
+it is until the next one, since the resident set is a lower measure and would lift it. The same holds when the limit
+itself cannot be read, once the container had one; a limit reported as removed lifts the cap.
+
+The memory read is the one of the whole Watt instance: the heap, the buffers and the other threads grow it too, and it may
 never come down. So the cap has a floor, one object, and it is raised again by a tenth after 30 checks in a row
 without the memory growing, when the thread holds about as many objects as it may: the objects added use the memory
 given back by the ones evicted. If the memory grows instead, the cap is lowered again. Each such round may leave the
