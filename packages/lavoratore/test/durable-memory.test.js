@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { resolveLimits } from '../lib/durable/config.js'
 import { Instance } from '../lib/durable/instance.js'
-import { MemoryGovernor } from '../lib/durable/memory.js'
+import { kPressureCalm, MemoryGovernor } from '../lib/durable/memory.js'
 import { createMetrics } from '../lib/durable/metrics.js'
 import { createRuntime } from './helper.js'
 
@@ -39,7 +39,6 @@ test('the cap on the objects is the lower of the number configured and the one s
   memory.used = 880
   strictEqual(governor.check(95), 81)
 
-  // Never below none
   const full = new MemoryGovernor({ pressure: 0.8, read: () => ({ used: 990, limit: 1000 }) })
   strictEqual(full.check(3), 2)
   strictEqual(full.check(0), 2)
@@ -68,6 +67,56 @@ test('the cap on the objects is the lower of the number configured and the one s
   strictEqual(capped.check(100), 36)
   memory.used = 100
   strictEqual(capped.check(100), 50)
+})
+
+test('the cap set under memory pressure has a floor, and is raised again while the memory does not grow', () => {
+  const memory = { used: 850, limit: 1000 }
+  const governor = new MemoryGovernor({ pressure: 0.8, read: () => memory })
+
+  function calm (objects) {
+    let cap
+
+    for (let i = 0; i < kPressureCalm; i++) {
+      cap = governor.check(objects)
+    }
+
+    return cap
+  }
+
+  // A thread always keeps one object, however much the memory grows
+  strictEqual(governor.check(1), 1)
+  memory.used = 880
+  strictEqual(governor.check(1), 1)
+  memory.used = 990
+  strictEqual(governor.check(0), 1)
+
+  // Nothing is raised this close to the limit
+  strictEqual(calm(1), 1)
+
+  // The memory of the process came down, not under the threshold: the cap is raised a step at a time
+  memory.used = 850
+  strictEqual(calm(1), 2)
+  strictEqual(calm(2), 3)
+  strictEqual(calm(3), 4)
+
+  // Not while the thread holds far fewer objects than it may
+  strictEqual(calm(1), 4)
+
+  strictEqual(calm(4), 5)
+  strictEqual(calm(5), 6)
+
+  // The objects added made the memory grow: the cap is lowered again, and the count of the calm checks starts over
+  memory.used = 865
+  for (let i = 0; i < kPressureCalm - 1; i++) {
+    strictEqual(governor.check(6), 6)
+  }
+  memory.used = 880
+  strictEqual(governor.check(6), 5)
+  strictEqual(governor.check(5), 5)
+  strictEqual(calm(5), 6)
+
+  memory.used = 700
+  strictEqual(governor.check(6), null)
 })
 
 test('the memory is not looked at without a limit, or when the pressure is disabled', () => {

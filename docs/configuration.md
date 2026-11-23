@@ -89,7 +89,7 @@ Supported object properties:
   - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.
   - **`memory`**: The objects each thread keeps in memory, see [the objects in memory](durable-objects.md#the-objects-in-memory).
     - **`maxObjects`**: Objects in memory of each thread. Past it the idle objects used least recently are evicted. Default: no cap.
-    - **`pressure`**: Fraction of the memory limit of the container above which each thread keeps a tenth fewer objects than it holds, and again while the memory keeps growing. `null` disables it, and so does a container without a memory limit. Default: `0.8`.
+    - **`pressure`**: Fraction of the memory limit of the container above which each thread keeps a tenth fewer objects than it holds, and again while the memory keeps growing; the cap is raised again while the memory does not grow. An activation with no idle object to evict then fails as overloaded. `null` disables it, and so does a container without a memory limit. Default: `0.8`.
     - **`checkInterval`**: Milliseconds between two reads of the memory. Default: `1000`.
   - **`secret`**: The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID, so they can be forged by anyone who knows it. Applications sharing namespaces must use the same secret. With the `coordinator` placement, it also authenticates the connections between Watt instances.
 

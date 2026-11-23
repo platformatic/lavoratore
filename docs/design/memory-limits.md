@@ -37,6 +37,16 @@ cap a tenth under the objects it holds. While the memory keeps growing, by more 
 was last lowered, the cap is lowered by one more tenth. It is lifted when the memory comes down 2% under the
 threshold. The cap, and not the memory, is what the thread steers by, for the second fact above.
 
+The memory read is the one of the whole process: the heap, the buffers and the other threads grow it too, and it may
+never come down. So the cap has a floor, one object, and it is raised again by a tenth after 30 checks in a row
+without the memory growing, when the thread holds about as many objects as it may: the objects added use the memory
+given back by the ones evicted. If the memory grows instead, the cap is lowered again. Each such round may leave the
+memory 2% higher, so nothing is raised above half way between the threshold and the limit, 0.9 by default.
+
+This is on by default, and it changes what a Watt instance in a container with a memory limit does when it fills:
+it used to be killed, it now evicts idle objects, and answers `overloaded` when it has none to evict. Set
+`memory.pressure` to `null` to turn it off.
+
 **Past the cap the idle objects used least recently are evicted**: those which wait for their idle timeout, so with
 no event running or waiting, no promise given to `ctx.waitUntil()` pending, no WebSocket accepted without hibernation
 open, and at least one event behind them, or prepared by a move. It is the eviction of `idleTimeout`, sooner: the state is on disk and in the replica, an object

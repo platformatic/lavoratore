@@ -1,10 +1,10 @@
-import { kMemoryInterval } from './memory.js'
 import { createHmac } from 'node:crypto'
 import { hostname, networkInterfaces } from 'node:os'
 import { resolve } from 'node:path'
 import { defaultCaposquadra } from './caposquadra.js'
 import { exportsDeclaration, migrationsDeclaration, planCatalog } from './catalog.js'
 import { createApplicationKey, defaultSecret, namespaceKeyId } from './ids.js'
+import { kMemoryInterval } from './memory.js'
 
 export const defaultStoragePath = '.lavoratore/durable-objects'
 
