@@ -8,12 +8,23 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { resolveLimits } from '../lib/durable/config.js'
 import { Instance } from '../lib/durable/instance.js'
-import { cgroupFolder, createMemoryReader, kPressureCalm, MemoryGovernor, readCgroupMemory } from '../lib/durable/memory.js'
+import { cgroupFolder, createMemoryReader, kPressureCalm, kPressurePeakChecks, MemoryGovernor, readCgroupMemory } from '../lib/durable/memory.js'
 import { createMetrics } from '../lib/durable/metrics.js'
 import { createRuntime } from './helper.js'
 
 // The Prometheus client of Watt, which Lavoratore gets from the runtime and does not depend on itself
 const client = createRequire(createRequire(import.meta.url).resolve('@platformatic/runtime'))('@platformatic/prom-client')
+
+// The cap after the memory stayed as it is for as long as the governor looks back, see kPressurePeakChecks
+function stays (governor, objects) {
+  let cap
+
+  for (let i = 0; i < kPressurePeakChecks * 2; i++) {
+    cap = governor.check(objects)
+  }
+
+  return cap
+}
 
 test('the cap on the objects is the lower of the number configured and the one set under memory pressure', () => {
   const memory = { used: 0, limit: 1000 }
@@ -43,11 +54,16 @@ test('the cap on the objects is the lower of the number configured and the one s
   strictEqual(full.check(3), 2)
   strictEqual(full.check(0), 2)
 
-  // The cap is lifted when the memory comes down under the threshold, with a margin
+  // The cap is lifted when the memory stays under the threshold, with a margin: not when it only passes there
   memory.used = 790
+  strictEqual(stays(governor, 10), 81)
+  memory.used = 700
+  strictEqual(governor.check(81), 81)
+  memory.used = 880
   strictEqual(governor.check(81), 81)
   memory.used = 700
-  strictEqual(governor.check(81), null)
+  strictEqual(governor.check(81), 81)
+  strictEqual(stays(governor, 81), null)
   strictEqual(governor.underPressure, false)
 
   // A low threshold can be left too: the margin is at most half of it
@@ -57,7 +73,7 @@ test('the cap on the objects is the lower of the number configured and the one s
   memory.used = 6
   strictEqual(low.check(9), 9)
   memory.used = 4
-  strictEqual(low.check(9), null)
+  strictEqual(stays(low, 9), null)
 
   // With a number configured the lower one applies
   const capped = new MemoryGovernor({ maxObjects: 50, pressure: 0.8, read: () => memory })
@@ -66,17 +82,17 @@ test('the cap on the objects is the lower of the number configured and the one s
   strictEqual(capped.check(40), 36)
   strictEqual(capped.check(100), 36)
   memory.used = 100
-  strictEqual(capped.check(100), 50)
+  strictEqual(stays(capped, 100), 50)
 })
 
-test('the cap set under memory pressure has a floor, and is raised again while the memory does not grow', () => {
+test('the cap set under memory pressure has a floor, and is raised again when the memory left room for a while', () => {
   const memory = { used: 850, limit: 1000 }
   const governor = new MemoryGovernor({ pressure: 0.8, read: () => memory })
 
-  function calm (objects) {
+  function calm (objects, checks = kPressureCalm) {
     let cap
 
-    for (let i = 0; i < kPressureCalm; i++) {
+    for (let i = 0; i < checks; i++) {
       cap = governor.check(objects)
     }
 
@@ -93,9 +109,14 @@ test('the cap set under memory pressure has a floor, and is raised again while t
   // Nothing is raised this close to the limit
   strictEqual(calm(1), 1)
 
-  // The memory of the process came down, not under the threshold: the cap is raised a step at a time
-  memory.used = 850
-  strictEqual(calm(1), 2)
+  // The memory of the process came down, not under the threshold: nothing is raised while the high it came from is
+  // among the last checks, since it could be a low of its swings
+  memory.used = 840
+  strictEqual(calm(1), 1)
+  strictEqual(calm(1, kPressurePeakChecks), 1)
+
+  // It stayed there: the cap is raised a step at a time
+  strictEqual(calm(1, kPressurePeakChecks), 2)
   strictEqual(calm(2), 3)
   strictEqual(calm(3), 4)
 
@@ -105,18 +126,33 @@ test('the cap set under memory pressure has a floor, and is raised again while t
   strictEqual(calm(4), 5)
   strictEqual(calm(5), 6)
 
-  // The objects added made the memory grow: the cap is lowered again, and the count of the calm checks starts over
-  memory.used = 865
-  for (let i = 0; i < kPressureCalm - 1; i++) {
-    strictEqual(governor.check(6), 6)
+  // Not a quarter of the way from the threshold to the limit, where one more step could leave the kernel too little
+  memory.used = 860
+  strictEqual(calm(6, kPressurePeakChecks * 2), 6)
+  memory.used = 840
+  strictEqual(calm(6, kPressurePeakChecks * 2), 7)
+
+  // The memory swings under the high the cap was last lowered at, 990: nothing is lowered, however often
+  for (let i = 0; i < 20; i++) {
+    memory.used = i % 2 === 0 ? 1000 : 830
+    strictEqual(governor.check(7), 7)
   }
-  memory.used = 880
-  strictEqual(governor.check(6), 5)
-  strictEqual(governor.check(5), 5)
-  strictEqual(calm(5), 6)
+
+  // The cap is lowered once for each new high, a margin above the last: ten times at most up to the limit
+  const growing = new MemoryGovernor({ pressure: 0.8, read: () => memory })
+  const caps = new Set()
+  memory.used = 800
+
+  for (let i = 0; i < 400; i++) {
+    memory.used = Math.min(800 + i, 1000) - (i % 7) * 15
+    caps.add(growing.check(1000))
+  }
+
+  ok(caps.size <= 11, `${[...caps]}`)
+  ok(growing.cap >= 340, `${growing.cap}`)
 
   memory.used = 700
-  strictEqual(governor.check(6), null)
+  strictEqual(stays(governor, 7), null)
 })
 
 test('the memory is not looked at without a limit, or when the pressure is disabled', () => {
@@ -155,22 +191,27 @@ test('the memory is the one charged to the container, with the one of the kernel
     await writeFile(join(folder, 'memory.stat'), Object.entries(stat).map(([name, value]) => `${name} ${value * MB}\n`).join(''))
   }
 
-  const clean = { anon: 1840, file: 310, kernel: 207, shmem: 10, file_mapped: 5, file_dirty: 0, file_writeback: 0 }
+  const clean = { anon: 1840, file: 310, kernel: 207, shmem: 10, file_mapped: 5, file_dirty: 0, file_writeback: 0, slab_reclaimable: 0 }
   await write(2357 * MB, clean)
-  strictEqual(readCgroupMemory(folder), 2057 * MB)
+  deepStrictEqual(readCgroupMemory(folder), { used: 2057 * MB, charged: 2057 * MB })
+
+  // The entries of the files the kernel keeps are charged, and are not counted as used
+  await write(2357 * MB, { ...clean, slab_reclaimable: 175 })
+  deepStrictEqual(readCgroupMemory(folder), { used: 1882 * MB, charged: 2057 * MB })
+  await write(2357 * MB, clean)
 
   // The same cache counts when it waits to be written, or is being written: it cannot be dropped yet
   await write(2357 * MB, { ...clean, file_dirty: 120, file_writeback: 30 })
-  strictEqual(readCgroupMemory(folder), 2207 * MB)
+  deepStrictEqual(readCgroupMemory(folder), { used: 2207 * MB, charged: 2207 * MB })
   await write(2357 * MB, { ...clean, file_dirty: 400 })
-  strictEqual(readCgroupMemory(folder), 2357 * MB)
+  deepStrictEqual(readCgroupMemory(folder), { used: 2357 * MB, charged: 2357 * MB })
   await write(2357 * MB, clean)
 
   const warnings = []
   const logger = { warn: (context, message) => warnings.push({ code: context.err.code, message }) }
   const constrained = () => limit
   const read = createMemoryReader({ constrained, folder, logger })
-  deepStrictEqual(read(), { used: 2057 * MB, limit })
+  deepStrictEqual(read(), { used: 2057 * MB, charged: 2057 * MB, limit })
   deepStrictEqual(warnings, [])
 
   // Once the control group was read, a read which fails is a sample missed, logged once
@@ -181,7 +222,7 @@ test('the memory is the one charged to the container, with the one of the kernel
   strictEqual(warnings.length, 1)
   ok(warnings[0].message.endsWith('stays as it is until it is read again.'), warnings[0].message)
   await write(2357 * MB, clean)
-  deepStrictEqual(read(), { used: 2057 * MB, limit })
+  deepStrictEqual(read(), { used: 2057 * MB, charged: 2057 * MB, limit })
 
   // Where it was never read the resident set of the process is used, and that is logged once
   throws(() => readCgroupMemory(join(root, 'missing')), { code: 'ENOENT' })
@@ -266,8 +307,66 @@ test('a cap set under memory pressure stays through a reading of the memory whic
 
   // Only a reading relaxes it
   await charge(1024)
-  strictEqual(governor.check(90), null)
-  strictEqual(limited.check(90), null)
+  strictEqual(stays(governor, 90), null)
+  strictEqual(stays(limited, 90), null)
+})
+
+test('what the kernel keeps for the container does not lower the cap, and keeps it from being lifted', () => {
+  // 2000 of limit, the pressure at 1600, no room with 1800 or more charged
+  const memory = { used: 1720, charged: 1800, limit: 2000 }
+  const governor = new MemoryGovernor({ pressure: 0.8, read: () => memory })
+  strictEqual(governor.check(1000), 900)
+  strictEqual(governor.ratio, 0.86)
+
+  // The cache of the kernel fills the container: the objects are not evicted for it, however long it grows
+  for (let charged = 1800; charged <= 2000; charged += 10) {
+    memory.charged = charged
+
+    for (let i = 0; i < kPressureCalm; i++) {
+      strictEqual(governor.check(900), 900)
+    }
+  }
+
+  strictEqual(governor.ratio, 0.86)
+
+  // The memory which is not given back still lowers it
+  memory.used = 1770
+  memory.charged = 1990
+  strictEqual(governor.check(900), 810)
+
+  // The cap is not lifted without room: evictions brought down what is used, not what is charged
+  memory.used = 1540
+  memory.charged = 1960
+
+  for (let i = 0; i < kPressureCalm * 2; i++) {
+    strictEqual(governor.check(810), 810)
+  }
+
+  strictEqual(governor.underPressure, true)
+  memory.charged = 1790
+  strictEqual(stays(governor, 810), null)
+
+  // A thread without a cap, with no room in what is charged, keeps the objects it holds and takes no more at once:
+  // nothing is evicted, and its cap is raised a step at a time, as what it uses allows
+  const fresh = new MemoryGovernor({ pressure: 0.8, read: () => memory })
+  memory.used = 1540
+  memory.charged = 1960
+  strictEqual(fresh.check(120), 120)
+  strictEqual(fresh.underPressure, true)
+
+  for (let i = 0; i < kPressureCalm - 1; i++) {
+    strictEqual(fresh.check(120), 120)
+  }
+
+  strictEqual(fresh.check(120), 132)
+
+  // One which holds none can still take its first
+  const empty = new MemoryGovernor({ pressure: 0.8, read: () => memory })
+  strictEqual(empty.check(0), 1)
+
+  memory.charged = 1790
+  strictEqual(stays(fresh, 132), null)
+  strictEqual(stays(empty, 1), null)
 })
 
 test('the gauges of the memory have no sample when there is nothing to report', async () => {
