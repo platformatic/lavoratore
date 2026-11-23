@@ -1,5 +1,5 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { getITC, getMessaging, getWorkerId } from '@platformatic/globals'
+import { getITC, getMessaging, getSendHealthSignal, getWorkerId } from '@platformatic/globals'
 import { newMessagePortRpcSession, RpcTarget } from 'capnweb'
 import { existsSync, rmSync } from 'node:fs'
 import { hostname } from 'node:os'
@@ -14,7 +14,7 @@ import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
 import { classDeleted, kOwnershipLost, kReservationExpired, misrouted, notOwner, overloaded, ownershipLost, unavailable } from './errors.js'
-import { MemoryGovernor } from './memory.js'
+import { kSaturationThreshold, MemoryGovernor, Saturation } from './memory.js'
 import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
@@ -287,6 +287,9 @@ export class DurableObjectHost {
   #sampler
   #utilization
   #memory
+  // How much of the objects it may hold this thread needs, see Saturation, and its last value
+  #saturation
+  #saturated
   #memoryTimer
   // The objects being evicted, which are still in #instances until they are closed
   #evicting
@@ -342,6 +345,8 @@ export class DurableObjectHost {
     this.#sampler = new UtilizationSampler()
     this.#utilization = { value: null, at: 0 }
     this.#memory = new MemoryGovernor({ ...config.memory, logger })
+    this.#saturation = new Saturation()
+    this.#saturated = 0
     this.#evicting = 0
     this.#utilizationTimer = null
     this.#drainCutoff = null
@@ -2464,7 +2469,7 @@ export class DurableObjectHost {
   // What bounds the objects in memory of this thread, for the metrics: the memory of the Watt instance as a fraction
   // of its limit, and the cap on the objects, both null when there is none
   get memory () {
-    return { ratio: this.#memory.ratio, cap: this.#memory.cap }
+    return { ratio: this.#memory.ratio, cap: this.#memory.cap, saturation: this.#saturated }
   }
 
   // The objects in memory which are not being evicted
@@ -2497,6 +2502,11 @@ export class DurableObjectHost {
       this.#evict(instance, reason)
     }
 
+    // These objects would have stayed in memory
+    for (const instance of evicted) {
+      this.#saturation.missed(instance.objectKey)
+    }
+
     return evicted.length
   }
 
@@ -2516,13 +2526,44 @@ export class DurableObjectHost {
     if (cap !== null && this.#held > cap) {
       this.#shed(this.#held - cap, this.#memory.underPressure ? 'pressure' : 'capacity')
     }
+
+    this.#reportSaturation(cap)
+  }
+
+  // Tells Watt how much of the objects it may hold this thread needs, as a health signal: ICC adds Watt instances on
+  // it, since the memory of the objects is not in the heap of JavaScript, which is all it sees otherwise. Nothing is
+  // sent by a thread which never had a cap, nor outside Watt.
+  #reportSaturation (cap) {
+    const previous = this.#saturated
+    this.#saturated = this.#saturation.value(this.#held, cap)
+
+    if (cap === null && previous === 0) {
+      return
+    }
+
+    const send = getSendHealthSignal({ throwOnMissing: false })
+
+    if (typeof send !== 'function') {
+      return
+    }
+
+    Promise.resolve()
+      .then(() => send({
+        type: 'saturation',
+        value: Math.round(this.#saturated * 100) / 100,
+        threshold: kSaturationThreshold,
+        description: 'Durable Objects the thread needs in memory, over those it may hold.'
+      }))
+      .catch(err => {
+        this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot send the saturation of the Durable Objects to Watt.')
+      })
   }
 
   // Before an object is activated: makes room for it when the thread holds as many objects as it may. Some idle
   // objects are evicted at once, a few more than the one needed, so that the next activations do not each look for
   // one. With no idle object to evict the activation fails as overloaded: every object in memory is busy, and one
   // more would take the Watt instance down with all of them.
-  #admit (record) {
+  #admit (record, key) {
     const cap = this.#memory.cap
 
     if (cap === null || this.#held < cap) {
@@ -2534,6 +2575,7 @@ export class DurableObjectHost {
 
     // Still at the cap: too few objects were idle
     if (this.#held >= cap) {
+      this.#saturation.missed(key)
       this.#metrics.overloaded(record.className, 'memory')
       throw overloaded('The Watt instance holds as many Durable Objects as it can, and too few are idle.')
     }
@@ -2583,7 +2625,7 @@ export class DurableObjectHost {
 
   // reservation is the one of the restore, when the activation is the one of a move, see prepareObject()
   #activate (record, id, name, key, reservation = null) {
-    this.#admit(record)
+    this.#admit(record, key)
 
     const hibernation = this.#hibernations.get(key)
 
@@ -2617,6 +2659,7 @@ export class DurableObjectHost {
     })
 
     this.#instances.set(key, instance)
+    this.#saturation.kept(key)
     instance.ready = this.#startInstance(instance, id, reservation)
 
     // Errors are reported to the callers waiting for the activation

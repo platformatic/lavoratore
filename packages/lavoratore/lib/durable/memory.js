@@ -22,6 +22,56 @@ export const kPressureCalm = 30
 // many, and not on the last reading: the memory swings by a few percent of the limit with the same objects
 export const kPressurePeakChecks = kPressureCalm * 5
 
+// The saturation of a thread is sent to Watt as a health signal, which ICC scales the application on: above this
+// share of the objects it may hold, the application needs more Watt instances
+export const kSaturationThreshold = 0.9
+// The objects a thread could not keep count for this long: an object evicted to make room would still be in memory
+// a minute later, with the default idle timeout
+export const kSaturationWindow = 60000
+// The objects a thread could not keep which are remembered at most: past them the saturation stops growing, at a
+// level which asks for many times the Watt instances anyway
+export const kSaturationObjects = 10000
+
+// How much of the objects it may hold a thread needs: the objects it holds, and those it could not keep, i.e. evicted
+// to make room or refused, over its cap. 1 is a thread at its cap, 3 one which would hold three times as many: the
+// number goes down when Watt instances are added, and it is 0 for a thread without a cap, whatever its memory, which
+// does not come down when the objects leave.
+//
+// The objects are counted, not the events: one refused a thousand times is one object which is missing, and one
+// evicted and activated again is not missing anymore. ICC sizes the application by this number.
+export class Saturation {
+  #missing
+
+  constructor () {
+    // The objects which could not be kept, with the time they were last missed: in the order of that time
+    this.#missing = new Map()
+  }
+
+  // An object was evicted to make room, or its activation was refused
+  missed (key, now = Date.now()) {
+    if (this.#missing.delete(key) || this.#missing.size < kSaturationObjects) {
+      this.#missing.set(key, now)
+    }
+  }
+
+  // An object is in memory
+  kept (key) {
+    this.#missing.delete(key)
+  }
+
+  value (held, cap, now = Date.now()) {
+    for (const [key, at] of this.#missing) {
+      if (at > now - kSaturationWindow) {
+        break
+      }
+
+      this.#missing.delete(key)
+    }
+
+    return cap === null ? 0 : (held + this.#missing.size) / Math.max(cap, 1)
+  }
+}
+
 // The folder of the control group of this process, in the unified hierarchy (cgroup v2). In a container it is the
 // control group the memory limit is set on. Throws when the process has none, as outside Linux.
 export function cgroupFolder (membership = '/proc/self/cgroup', root = '/sys/fs/cgroup') {

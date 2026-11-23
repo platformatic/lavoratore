@@ -119,7 +119,16 @@ would take the Watt instance down with all of them. The error is the one of the 
 with the reason `memory` in `lavoratore_do_overloaded_total`: that count is the signal that the application needs
 more Watt instances.
 
-**Visible in metrics**: `lavoratore_do_memory_utilization`, `lavoratore_do_objects_cap`, and the evictions with the
+**The need for more Watt instances is told to Watt.** The scaler of ICC sees the event loop and the heap of
+JavaScript of each worker, and the memory of the objects is in neither: a pod at 0.95 of its limit reports a small
+heap. So each thread with a cap sends its saturation as a health signal, which `@platformatic/watt-extra` forwards to
+ICC: the objects it needs in memory, i.e. those it holds and those it evicted to make room or refused in the last
+minute and which are not back in memory, over its cap. The objects are counted, not the events, since ICC sizes the
+application by this number: an object refused a thousand times is one object which is missing. The memory itself would be a poor signal, since it stays where it was when the objects leave:
+ICC would add instances and never remove them. The saturation goes down when instances are added, is 0 without a
+cap, and a thread which needs three times its cap says 3, which idle threads do not average away.
+
+**Visible in metrics**: `lavoratore_do_memory_utilization`, `lavoratore_do_objects_cap`, `lavoratore_do_saturation`, and the evictions with the
 reasons `capacity` and `pressure`.
 
 ## Not done

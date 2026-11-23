@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { resolveDurableObjectsConfig, resolveLimits } from '../lib/durable/config.js'
 import { Instance } from '../lib/durable/instance.js'
-import { cgroupFolder, createMemoryReader, kPressureCalm, kPressurePeakChecks, MemoryGovernor, readCgroupMemory } from '../lib/durable/memory.js'
+import { cgroupFolder, createMemoryReader, kPressureCalm, kPressurePeakChecks, kSaturationObjects, kSaturationThreshold, kSaturationWindow, MemoryGovernor, readCgroupMemory, Saturation } from '../lib/durable/memory.js'
 import { createMetrics } from '../lib/durable/metrics.js'
 import { createRuntime } from './helper.js'
 
@@ -443,6 +443,90 @@ test('what the kernel keeps for the container does not lower the cap, and keeps 
   strictEqual(stays(empty, 1), null)
 })
 
+test('the saturation is the objects a thread needs over those it may hold', () => {
+  const saturation = new Saturation()
+  const now = 1_000_000
+  const miss = (prefix, count, at) => {
+    for (let i = 0; i < count; i++) {
+      saturation.missed(`${prefix}-${i}`, at)
+    }
+  }
+
+  // Nothing bounds the objects: the thread needs no room, whatever it holds
+  strictEqual(saturation.value(500, null, now), 0)
+
+  // Under a cap it is how full the thread is
+  strictEqual(saturation.value(50, 100, now), 0.5)
+  strictEqual(saturation.value(100, 100, now), 1)
+
+  // The objects it could not keep count too: it would hold three times as many
+  miss('first', 150, now)
+  miss('second', 50, now + 500)
+  strictEqual(saturation.value(100, 100, now + 1000), 3)
+
+  // For a minute
+  miss('third', 100, now + 30000)
+  strictEqual(saturation.value(100, 100, now + kSaturationWindow - 1), 4)
+  strictEqual(saturation.value(100, 100, now + kSaturationWindow + 1000), 2)
+  strictEqual(saturation.value(100, 100, now + 30000 + kSaturationWindow + 1000), 1)
+
+  // They are forgotten with the cap
+  miss('fourth', 100, now + 200000)
+  strictEqual(saturation.value(100, null, now + 200000), 0)
+  strictEqual(saturation.value(0, 1, now + 200000), 100)
+})
+
+test('the saturation counts the objects which are missing, not the events', () => {
+  const now = 1_000_000
+
+  // A thread with all its 100 objects busy: a thousand retries for one more object miss one object
+  const retried = new Saturation()
+
+  for (let i = 0; i < 1000; i++) {
+    retried.missed('one', now + i)
+  }
+
+  strictEqual(retried.value(100, 100, now + 1000), 1.01)
+
+  // A thousand different objects miss a thousand
+  const different = new Saturation()
+
+  for (let i = 0; i < 1000; i++) {
+    different.missed(`object-${i}`, now + i)
+  }
+
+  strictEqual(different.value(100, 100, now + 1000), 11)
+
+  // An object missed again counts from its last time
+  strictEqual(retried.value(100, 100, now + kSaturationWindow + 500), 1.01)
+  strictEqual(retried.value(100, 100, now + kSaturationWindow + 1000), 1)
+
+  // The same two objects evicted and activated in turn, forty times: the one in memory is not missing
+  const turns = new Saturation()
+
+  for (let i = 0; i < 40; i++) {
+    turns.kept('a')
+    turns.missed('b', now + i)
+    turns.kept('b')
+    turns.missed('a', now + i)
+  }
+
+  strictEqual(turns.value(1, 1, now + 100), 2)
+  turns.kept('a')
+  strictEqual(turns.value(1, 1, now + 100), 1)
+
+  // The objects remembered are bounded, and the latest ones are
+  const many = new Saturation()
+
+  for (let i = 0; i < kSaturationObjects + 500; i++) {
+    many.missed(`object-${i}`, now)
+  }
+
+  strictEqual(many.value(0, 1, now + 1), kSaturationObjects)
+  many.missed('object-0', now + 2)
+  strictEqual(many.value(0, 1, now + 3), kSaturationObjects)
+})
+
 test('the gauges of the memory have no sample when there is nothing to report', async () => {
   const registry = new client.Registry()
   const metrics = createMetrics({ client, registry })
@@ -557,12 +641,12 @@ test('an object can be evicted to make room only when its idle timeout would evi
   strictEqual(instance.evictable, false)
 })
 
-async function createMemoryRuntime (t, maxObjects) {
+async function createMemoryRuntime (t, maxObjects, configure) {
   const storage = await mkdtemp(join(tmpdir(), 'lavoratore-memory-'))
   process.env.PLT_TESTS_DO_STORAGE = storage
   process.env.PLT_TESTS_MAX_OBJECTS = String(maxObjects)
 
-  const result = await createRuntime(t, 'durable-memory')
+  const result = await createRuntime(t, 'durable-memory', configure)
   t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
   return result
 }
@@ -646,3 +730,46 @@ test('calls sent together to an object in memory and to new ones all answer, wit
     strictEqual(other.value, 1)
   }
 })
+
+test('a thread at its cap tells Watt its saturation, as a health signal', async t => {
+  const signals = []
+
+  // Watt collects the health of its workers, and their signals with it, when it restarts the ones which fail
+  const { runtime, url } = await createMemoryRuntime(t, 2, config => {
+    config.restartOnError = 1000
+  })
+
+  runtime.on('application:worker:health:metrics', ({ healthSignals = [] }) => {
+    for (const signal of healthSignals) {
+      if (signal.type === 'saturation') {
+        signals.push(signal)
+      }
+    }
+  })
+
+  // Six objects in a thread which may hold two: four are evicted to make room
+  for (const name of ['a', 'b', 'c', 'd', 'e', 'f']) {
+    strictEqual((await call(url, `/${name}/touch`)).statusCode, 200)
+    await sleep(5)
+  }
+
+  await waitFor(() => signals.some(signal => signal.value === 3))
+  const signal = signals.find(signal => signal.value === 3)
+  ok(signal, JSON.stringify(signals.map(signal => signal.value)))
+  strictEqual(signal.threshold, kSaturationThreshold)
+  ok(typeof signal.timestamp === 'number')
+})
+
+async function waitFor (condition, timeout = 10000) {
+  const until = Date.now() + timeout
+
+  while (Date.now() < until) {
+    if (condition()) {
+      return true
+    }
+
+    await sleep(100)
+  }
+
+  return false
+}
