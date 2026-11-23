@@ -3189,6 +3189,12 @@
           "description": "Whether to delete the files which are not needed to restore the latest snapshot. Defaults to true with Postgres replicas and false with S3 replicas, whose deletions are not fenced: a former owner pausing at the wrong time could delete files which the current owner needs.",
           "type": "boolean"
         },
+        "maxReleaseSnapshots": {
+          "description": "Number of databases which may wait open, after their Durable Object left the memory, for the snapshot taken when a database is released. Past it a database is closed as soon as its last changes are uploaded, without that snapshot: nothing is lost, and restoring it reads the transactions since its previous snapshot. It bounds the memory held by the objects which were evicted. With 0 no snapshot is taken at the release.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 100
+        },
         "maxRestoreBytes": {
           "description": "Bytes of the databases being restored on the Watt instance above which it takes no more Durable Objects which have to be restored at once, i.e. those in use moved by the rebalancer or by a drain: they stay on their Watt instance until restores end. The restores an event starts are counted and never delayed. A database larger than the limit, or whose size is not known, is restored alone. Without it, or with 0, there is no limit.",
           "type": "integer",

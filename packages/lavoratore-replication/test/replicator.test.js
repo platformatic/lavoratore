@@ -359,6 +359,170 @@ for (const backend of backends) {
     strictEqual(count(open('restored').db), 2)
   })
 
+  test(`at most maxReleaseSnapshots released databases wait open for their snapshot, the others are closed without it and restore all the same (${name})`, { skip }, async t => {
+    // The snapshots, i.e. the files of the level 9, are held on demand
+    let held = null
+    let resume = null
+    const holding = url => {
+      const target = createTarget(url)
+      const createClient = target.createClient.bind(target)
+
+      target.createClient = prefix => {
+        const client = createClient(prefix)
+        const writeLtxFile = client.writeLtxFile.bind(client)
+
+        client.writeLtxFile = async (options, ...args) => {
+          if (held && options.level === 9) {
+            await held
+          }
+
+          return writeLtxFile(options, ...args)
+        }
+
+        return client
+      }
+
+      return target
+    }
+
+    const registry = new client.Registry()
+    const metrics = createMetrics({ client, registry })
+    const { replicator, replicatorFor, open, replica, url } = await setup(t, backend, { maxReleaseSnapshots: 1, snapshotTxids: 2, metrics, createTarget: holding })
+    const prefixes = { first: `test/${randomUUID()}`, second: `test/${randomUUID()}`, third: `test/${randomUUID()}` }
+    held = new Promise(resolve => {
+      resume = resolve
+    })
+
+    // A failure must not leave the replicator waiting for the snapshot held when it closes
+    // nor the files of the databases removed under the snapshots of the second replicator
+    let wide = null
+
+    try {
+      await body()
+    } finally {
+      resume()
+      await wide?.close()
+    }
+
+    async function body () {
+      const write = (db, value) => db.exec(`INSERT INTO t VALUES (${value})`)
+      const values = db => db.prepare('SELECT v FROM t ORDER BY rowid').all().map(row => row.v)
+
+      // The first database released waits open for its snapshot, which does not complete
+      const first = open('first')
+      await replicator.activate({ path: first.path, url, prefix: prefixes.first, token: 1 })
+      first.db.exec('CREATE TABLE t (v INTEGER)')
+      write(first.db, 11)
+      first.db.close()
+      await replicator.release({ path: first.path })
+      deepStrictEqual(replicator.releases(), { syncing: 0, awaitingSnapshot: 1, queuedSnapshots: 0 })
+
+      // The second one is closed as soon as its last changes are uploaded: the write which follows its last sync included
+      const second = open('second')
+      await replicator.activate({ path: second.path, url, prefix: prefixes.second, token: 1 })
+      second.db.exec('CREATE TABLE t (v INTEGER)')
+      await replicator.sync({ path: second.path })
+      write(second.db, 41)
+      write(second.db, 42)
+      second.db.close()
+      await replicator.release({ path: second.path })
+
+      // So is the third, whose snapshot was already asked for by a sync, and waits behind the one held
+      const third = open('third')
+      await replicator.activate({ path: third.path, url, prefix: prefixes.third, token: 1 })
+      third.db.exec('CREATE TABLE t (v INTEGER)')
+      write(third.db, 71)
+      await replicator.sync({ path: third.path })
+      write(third.db, 72)
+      deepStrictEqual(await replicator.sync({ path: third.path }), { txid: '2' })
+      deepStrictEqual(replicator.releases(), { syncing: 0, awaitingSnapshot: 1, queuedSnapshots: 1 })
+      write(third.db, 73)
+      third.db.close()
+      await replicator.release({ path: third.path })
+
+      deepStrictEqual(replicator.releases(), { syncing: 0, awaitingSnapshot: 1, queuedSnapshots: 0 })
+      deepStrictEqual((await samples(registry, 'lavoratore_do_release_snapshots_deferred_total')).map(sample => sample.value), [2])
+      deepStrictEqual((await samples(registry, 'lavoratore_do_releasing_databases')).map(sample => [sample.labels.state, sample.value]), [['syncing', 0], ['awaiting_snapshot', 1]])
+      deepStrictEqual(await snapshots(replica, prefixes.second), [])
+      deepStrictEqual(await snapshots(replica, prefixes.third), [])
+
+      // Both restore on another Watt instance, i.e. from the replica alone, with every write
+      const elsewhere = replicatorFor()
+      const fresh = await mkdtemp(join(tmpdir(), 'lavoratore-replication-'))
+      t.after(() => rm(fresh, { recursive: true, force: true }))
+
+      for (const [name, expected] of [['second', [41, 42]], ['third', [71, 72, 73]]]) {
+        const path = join(fresh, `${name}.sqlite`)
+        const { restored } = await elsewhere.activate({ path, url, prefix: prefixes[name], token: 2 })
+        strictEqual(restored, true)
+
+        const db = new DatabaseSync(path)
+        deepStrictEqual(values(db), expected)
+        db.close()
+        await elsewhere.release({ path })
+      }
+
+      // A database released and activated again and again, while a snapshot is held, leaves nothing behind: its
+      // snapshot waits once, and not at all once the database is closed by its next activation
+      const fourth = { path: join(fresh, 'fourth.sqlite'), prefix: `test/${randomUUID()}` }
+      wide = replicatorFor({ maxReleaseSnapshots: 2, createTarget: holding })
+      const blocker = open('blocker')
+      await wide.activate({ path: blocker.path, url, prefix: `test/${randomUUID()}`, token: 1 })
+      blocker.db.exec('CREATE TABLE t (v INTEGER)')
+      blocker.db.close()
+      await wide.release({ path: blocker.path })
+
+      for (let token = 1; token <= 5; token++) {
+        await wide.activate({ path: fourth.path, url, prefix: fourth.prefix, token })
+        deepStrictEqual(wide.releases(), { syncing: 0, awaitingSnapshot: 1, queuedSnapshots: 0 })
+
+        const db = new DatabaseSync(fourth.path)
+        db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE IF NOT EXISTS t (v INTEGER)')
+        write(db, token)
+        db.close()
+        await wide.release({ path: fourth.path })
+        deepStrictEqual(wide.releases(), { syncing: 0, awaitingSnapshot: 2, queuedSnapshots: 1 })
+      }
+
+      // The snapshot they were closed without is taken at the release which follows their next activation
+      await elsewhere.close()
+      deepStrictEqual(await snapshots(replica, prefixes.second), [['1', '3']])
+      deepStrictEqual(await snapshots(replica, prefixes.third), [['1', '4']])
+
+      // The snapshot held completes, and its database is closed: the one asked for the third finds it gone
+      held = null
+      resume()
+      await waitFor(() => replicator.releases().awaitingSnapshot === 0)
+      await replicator.close()
+      strictEqual((await snapshots(replica, prefixes.first)).length, 1)
+      deepStrictEqual(await snapshots(replica, prefixes.third), [['1', '4']])
+    }
+  })
+
+  test(`no released database waits for a snapshot with maxReleaseSnapshots 0 (${name})`, { skip }, async t => {
+    const { replicator, replicatorFor, open, replica, url, prefix, folder } = await setup(t, backend, { maxReleaseSnapshots: 0 })
+
+    const first = open('first')
+    await replicator.activate({ path: first.path, url, prefix, token: 1 })
+    first.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+    first.db.exec('INSERT INTO t VALUES (1)')
+    first.db.close()
+    await replicator.release({ path: first.path })
+    deepStrictEqual(replicator.releases(), { syncing: 0, awaitingSnapshot: 0, queuedSnapshots: 0 })
+    await replicator.close()
+    deepStrictEqual(await snapshots(replica, prefix), [])
+
+    const restored = join(folder, 'restored.sqlite')
+    strictEqual((await replicatorFor().activate({ path: restored, url, prefix, token: 2 })).restored, true)
+    const db = new DatabaseSync(restored)
+
+    try {
+      strictEqual(count(db), 1)
+    } finally {
+      db.close()
+    }
+  })
+
   test(`the snapshot of a released database is fenced (${name})`, { skip }, async t => {
     const debug = []
     const logger = { debug: (...args) => debug.push(args), warn () {} }

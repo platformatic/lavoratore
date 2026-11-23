@@ -54,6 +54,13 @@ async function readGeneration (path) {
 // one database at a time, so that a sync waits for at most one of them. They run once more when a database which
 // changed since its last snapshot is released, so that idle databases need no background work.
 //
+// A released database stays open until that last snapshot is taken, behind the ones before it. When databases are
+// released faster than they are snapshotted, e.g. objects evicted to make room in memory, they would all wait open,
+// and hold the memory their eviction was meant to give back: so at most maxReleaseSnapshots of them wait. Past that
+// a released database is closed as soon as its last changes are uploaded, without the snapshot: the replica has
+// every change, and restoring it reads the transactions since the previous snapshot. The next activation of the
+// database resumes the snapshots as usual.
+//
 // Large databases are restored page by page: the owner opens the database through the paged VFS of sqlite-js-stream
 // as soon as its schema is restored, its queries wait for the pages they read, which this thread fetches, and the
 // other pages are restored in the background. Until then, the database is not snapshotted, which would read every
@@ -63,6 +70,8 @@ export class Replicator {
   #databases
   #chains
   #maintenance
+  #queued
+  #draining
   #deletions
   #snapshotTxids
   #snapshotInterval
@@ -73,16 +82,23 @@ export class Replicator {
   #createTarget
   #warnedUnavailable
   #budget
+  #maxReleaseSnapshots
+  #releasing
+  #awaitingSnapshot
 
   // retention is a boolean, or undefined to enforce it only where deletions are fenced (Postgres, not S3)
   // createTarget is replaceable, for the tests which interleave operations
   // maxRestoreBytes limits the restores the moves of objects to this Watt instance ask for, see RestoreBudget: without
   // it they are counted and not limited. budget is replaceable, for the tests.
-  constructor ({ snapshotTxids = 1000, snapshotInterval = 86400000, retention, pagedRestore = {}, maxRestoreBytes = null, budget = null, logger, metrics = noopMetrics, createTarget: create = createTarget }) {
+  // maxReleaseSnapshots is the number of released databases which may wait open for their last snapshot
+  constructor ({ maxReleaseSnapshots = 100, snapshotTxids = 1000, snapshotInterval = 86400000, retention, pagedRestore = {}, maxRestoreBytes = null, budget = null, logger, metrics = noopMetrics, createTarget: create = createTarget }) {
     this.#targets = new Map()
     this.#databases = new Map()
     this.#chains = new Map()
     this.#maintenance = Promise.resolve()
+    // The databases whose snapshot is due, in the order they are taken: one entry per database
+    this.#queued = new Map()
+    this.#draining = false
     this.#deletions = new Map()
     this.#snapshotTxids = BigInt(snapshotTxids)
     this.#snapshotInterval = snapshotInterval
@@ -94,6 +110,16 @@ export class Replicator {
     this.#warnedUnavailable = false
     this.#budget = budget ?? new RestoreBudget({ limit: maxRestoreBytes })
     this.#metrics.budget?.(() => this.#budget.stats())
+    this.#maxReleaseSnapshots = maxReleaseSnapshots
+    this.#releasing = 0
+    this.#awaitingSnapshot = 0
+    this.#metrics.releases?.(() => this.releases())
+  }
+
+  // The databases being released: those whose last changes are being uploaded, and those which wait open for their
+  // last snapshot. And the snapshots which wait for their turn, those of the databases in use included.
+  releases () {
+    return { syncing: this.#releasing, awaitingSnapshot: this.#awaitingSnapshot, queuedSnapshots: this.#queued.size }
   }
 
   // The restores a move asks this Watt instance for are reserved first, see RestoreBudget
@@ -131,8 +157,7 @@ export class Replicator {
 
     return this.#run(path, async previous => {
       if (previous) {
-        previous.replica.close()
-        this.#databases.delete(path)
+        this.#closeDatabase(path, previous)
       }
 
       const target = await this.#getTarget(url)
@@ -212,6 +237,7 @@ export class Replicator {
         snapshotAt: snapshot?.createdAt ?? 0,
         maintaining: false,
         released: false,
+        awaitingSnapshot: false,
         filling: filled !== null
       })
 
@@ -290,6 +316,7 @@ export class Replicator {
       }
 
       database.released = true
+      this.#releasing++
       let txid
 
       try {
@@ -298,12 +325,25 @@ export class Replicator {
       } catch (err) {
         this.#closeDatabase(path, database)
         throw err
+      } finally {
+        this.#releasing--
       }
 
-      if (txid > database.snapshotTxid && !database.filling) {
-        this.#scheduleMaintenance(path, database)
-      } else if (!database.maintaining) {
+      // A snapshot is due: the database changed since the last one, or an earlier sync asked for one which did not
+      // start yet. It cannot be running: it would have run before this release.
+      const due = (txid > database.snapshotTxid && !database.filling) || database.maintaining
+
+      if (!due) {
         this.#closeDatabase(path, database)
+      } else if (this.#awaitingSnapshot >= this.#maxReleaseSnapshots) {
+        // Too many released databases wait open already: this one is closed without its snapshot, the one an earlier
+        // sync asked for included
+        this.#closeDatabase(path, database)
+        this.#metrics.snapshotDeferred?.()
+      } else {
+        database.awaitingSnapshot = true
+        this.#awaitingSnapshot++
+        this.#scheduleMaintenance(path, database)
       }
 
       return null
@@ -353,11 +393,9 @@ export class Replicator {
       await maintenance
     } while (maintenance !== this.#maintenance)
 
-    for (const database of this.#databases.values()) {
-      database.replica.close()
+    for (const [path, database] of this.#databases) {
+      this.#closeDatabase(path, database)
     }
-
-    this.#databases.clear()
 
     for (const ready of this.#targets.values()) {
       const target = await ready.catch(() => null)
@@ -440,6 +478,17 @@ export class Replicator {
   #closeDatabase (path, database) {
     database.replica.close()
 
+    if (database.awaitingSnapshot) {
+      database.awaitingSnapshot = false
+      this.#awaitingSnapshot--
+    }
+
+    // Its snapshot does not wait anymore: nothing of a closed database is kept
+    if (this.#queued.get(path) === database) {
+      this.#queued.delete(path)
+      database.maintaining = false
+    }
+
     if (this.#databases.get(path) === database) {
       this.#databases.delete(path)
     }
@@ -453,39 +502,55 @@ export class Replicator {
     }
 
     database.maintaining = true
+    this.#queued.set(path, database)
 
-    this.#maintenance = this.#maintenance.then(() =>
-      this.#run(path, async current => {
-        // The database was activated again in the meantime, and closed by the activation
-        if (current !== database) {
-          return
+    if (!this.#draining) {
+      this.#draining = true
+      this.#maintenance = this.#maintain()
+    }
+  }
+
+  async #maintain () {
+    // The first entry is read anew each time: an iterator kept across the wait would keep alive the tables the map
+    // had before it grew or shrank, for as long as a snapshot takes
+    while (this.#queued.size > 0) {
+      const [path, database] = this.#queued.entries().next().value
+      this.#queued.delete(path)
+      await this.#run(path, current => this.#snapshot(path, database, current))
+    }
+
+    this.#draining = false
+  }
+
+  async #snapshot (path, database, current) {
+    // The database was activated again in the meantime, and closed by the activation
+    if (current !== database) {
+      return
+    }
+
+    try {
+      const snapshot = await database.replica.snapshot()
+
+      if (snapshot) {
+        database.snapshotTxid = snapshot.maxTXID
+        database.snapshotAt = Date.now()
+
+        // Keep the latest snapshot and the files after the previous one
+        if (database.retention) {
+          await database.replica.enforceRetention({ snapshotRetain: 1 })
         }
+      }
+    } catch (err) {
+      // A new owner took over after the release: it is in charge of the replica now
+      const level = err.code === kGenerationSuperseded ? 'debug' : 'warn'
+      this.#logger?.[level]({ err, prefix: database.prefix }, 'Cannot take a snapshot of a Durable Object database.')
+    } finally {
+      database.maintaining = false
 
-        try {
-          const snapshot = await database.replica.snapshot()
-
-          if (snapshot) {
-            database.snapshotTxid = snapshot.maxTXID
-            database.snapshotAt = Date.now()
-
-            // Keep the latest snapshot and the files after the previous one
-            if (database.retention) {
-              await database.replica.enforceRetention({ snapshotRetain: 1 })
-            }
-          }
-        } catch (err) {
-          // A new owner took over after the release: it is in charge of the replica now
-          const level = err.code === kGenerationSuperseded ? 'debug' : 'warn'
-          this.#logger?.[level]({ err, prefix: database.prefix }, 'Cannot take a snapshot of a Durable Object database.')
-        } finally {
-          database.maintaining = false
-
-          if (database.released) {
-            this.#closeDatabase(path, database)
-          }
-        }
-      })
-    )
+      if (database.released) {
+        this.#closeDatabase(path, database)
+      }
+    }
   }
 
   async #deleteNamespace (url, prefix, tag) {

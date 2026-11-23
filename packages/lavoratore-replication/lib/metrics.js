@@ -5,7 +5,9 @@ export const noopMetrics = {
   restored: noop,
   pageMissed: noop,
   filled: noop,
-  budget: noop
+  budget: noop,
+  snapshotDeferred: noop,
+  releases: noop
 }
 
 const seconds = start => Number(process.hrtime.bigint() - start) / 1e9
@@ -45,6 +47,11 @@ export function createMetrics (prometheus) {
     buckets: [0.1, 0.5, 1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600]
   })
 
+  const deferred = metric(client.Counter, {
+    name: 'lavoratore_do_release_snapshots_deferred_total',
+    help: 'Databases of Durable Objects closed at their release without their last snapshot, as too many waited open for theirs.'
+  })
+
   // start is a process.hrtime.bigint() value
   return {
     syncQueued (start) {
@@ -58,6 +65,25 @@ export function createMetrics (prometheus) {
     },
     filled (start) {
       fills.observe(seconds(start))
+    },
+    snapshotDeferred () {
+      deferred.inc()
+    },
+    // stats gives the databases being released, see Replicator.releases()
+    releases (stats) {
+      const releasing = metric(client.Gauge, {
+        name: 'lavoratore_do_releasing_databases',
+        help: 'Databases of Durable Objects being released on the Watt instance, by state: syncing (their last changes are being uploaded), awaiting_snapshot (open until their last snapshot is taken).',
+        labelNames: ['state'],
+        collect () {
+          const { syncing, awaitingSnapshot } = this.stats()
+          this.set({ state: 'syncing' }, syncing)
+          this.set({ state: 'awaiting_snapshot' }, awaitingSnapshot)
+        }
+      })
+
+      // Set here, not when the gauge is created: an application restarted in the same thread reads its new replicator
+      releasing.stats = stats
     },
     // stats gives the bytes counted by the budget of the restores, see RestoreBudget.stats()
     budget (stats) {
