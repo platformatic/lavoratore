@@ -1,6 +1,6 @@
 {
   "name": "@platformatic/lavoratore",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Platformatic Lavoratore Capability",
   "main": "index.js",
   "types": "index.d.ts",
