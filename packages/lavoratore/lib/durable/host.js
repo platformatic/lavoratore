@@ -13,7 +13,8 @@ import { kUtilizationInterval, kUtilizationStaleIntervals, memberUtilization, Ut
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
-import { classDeleted, kOwnershipLost, kReservationExpired, misrouted, notOwner, ownershipLost, unavailable } from './errors.js'
+import { classDeleted, kOwnershipLost, kReservationExpired, misrouted, notOwner, overloaded, ownershipLost, unavailable } from './errors.js'
+import { MemoryGovernor } from './memory.js'
 import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
@@ -272,6 +273,8 @@ export class DurableObjectHost {
   #registry
   #replication
   #releasing
+  // The release of the lease of the instance last evicted, by object, while it is pending
+  #releases
   #cluster
   #memberId
   #owner
@@ -283,6 +286,10 @@ export class DurableObjectHost {
   #waiters
   #sampler
   #utilization
+  #memory
+  #memoryTimer
+  // The objects being evicted, which are still in #instances until they are closed
+  #evicting
   #utilizationTimer
   #drainCutoff
   #waiterTimer
@@ -327,12 +334,15 @@ export class DurableObjectHost {
     this.#instances = new Map()
     this.#hibernations = new Map()
     this.#releasing = new Set()
+    this.#releases = new Map()
     this.#closing = false
     this.#draining = null
     this.#moving = 0
     this.#waiters = new Map()
     this.#sampler = new UtilizationSampler()
     this.#utilization = { value: null, at: 0 }
+    this.#memory = new MemoryGovernor(config.memory)
+    this.#evicting = 0
     this.#utilizationTimer = null
     this.#drainCutoff = null
     this.#waiterTimer = null
@@ -372,6 +382,11 @@ export class DurableObjectHost {
 
   async start () {
     this.#validateModule()
+
+    // The objects in memory are bounded by their number and by the memory of the Watt instance, see memory.js
+    if (this.#config.memory.maxObjects !== null || this.#config.memory.pressure !== null) {
+      this.#memoryTimer = setInterval(() => this.#checkMemory(), this.#config.memory.checkInterval).unref()
+    }
 
     const { placement, leaseTtl } = this.#config
     const deleted = []
@@ -1195,6 +1210,8 @@ export class DurableObjectHost {
     } catch (err) {
       this.#metrics.called(namespace, 'error', start)
       throw err
+    } finally {
+      instance.unpin()
     }
   }
 
@@ -1207,6 +1224,16 @@ export class DurableObjectHost {
       return this.#cluster.alarm(instance.owner, instance.objectKey, className, id, scheduledTime, retryCount)
     }
 
+    // The instance is unpinned whichever way the delivery ends: also when no handler ran, i.e. the alarm was moved
+    // since, so that an object activated for nothing is evicted when it is idle, and can be to make room
+    try {
+      await this.#runAlarmOf(instance, scheduledTime, retryCount)
+    } finally {
+      instance.unpin()
+    }
+  }
+
+  async #runAlarmOf (instance, scheduledTime, retryCount) {
     // The check follows the activation: two deliveries waiting for a slow restoration would otherwise both pass it, and
     // run the handler at the same time. runAlarm() sets the flag in the same tick, so no other delivery can slip in
     // between. A previous delivery whose claim expired is still running.
@@ -1245,6 +1272,7 @@ export class DurableObjectHost {
 
   async close () {
     this.#closing = true
+    clearInterval(this.#memoryTimer)
     clearInterval(this.#renewTimer)
     clearInterval(this.#refreshTimer)
     clearTimeout(this.#alarmTimer)
@@ -2298,7 +2326,17 @@ export class DurableObjectHost {
       return { prepared: false, reason: 'draining' }
     }
 
-    instance ??= this.#activate(record, id, undefined, objectKey, reservation)
+    try {
+      instance ??= this.#activate(record, id, undefined, objectKey, reservation)
+    } catch (err) {
+      // No room for the object in memory: the restore which was reserved for it does not start, and its bytes are
+      // given back at once instead of when the reservation expires. The next event of the object activates it.
+      if (reservation !== null) {
+        await this.cancelReservation(reservation).catch(() => {})
+      }
+
+      return { prepared: false, reason: err.overloaded ? 'memory' : err.message }
+    }
 
     try {
       await instance.ready
@@ -2366,13 +2404,15 @@ export class DurableObjectHost {
       throw notOwner(key)
     }
 
+    // The instance is pinned from here until its event is over, see Instance.pin(): the caller unpins it
     if (instance) {
       instance.adoptName(name)
+      instance.pin()
       return instance
     }
 
     if (!this.#cluster) {
-      return this.#activate(record, id, name, key)
+      return this.#pinned(this.#activate(record, id, name, key))
     }
 
     // Active instances hold the lease, so the placement is only checked before activating
@@ -2393,15 +2433,110 @@ export class DurableObjectHost {
       return { owner, objectKey: key }
     }
 
-    // Another call might have activated the object in the meantime
-    const active = this.#instances.get(key)
+    // Another call might have activated the object in the meantime, and that instance can be on its way out already:
+    // the same checks as before the placement was resolved apply. Pinning an instance which is closing would not
+    // stop it from closing.
+    let active = this.#instances.get(key)
+
+    while (active?.closing) {
+      await active.closed
+      active = this.#instances.get(key)
+    }
+
+    if (active?.draining) {
+      throw notOwner(key)
+    }
 
     if (active) {
       active.adoptName(name)
+      active.pin()
       return active
     }
 
-    return this.#activate(record, id, name, key)
+    return this.#pinned(this.#activate(record, id, name, key))
+  }
+
+  #pinned (instance) {
+    instance.pin()
+    return instance
+  }
+
+  // What bounds the objects in memory of this thread, for the metrics: the memory of the Watt instance as a fraction
+  // of its limit, and the cap on the objects, both null when there is none
+  get memory () {
+    return { ratio: this.#memory.ratio, cap: this.#memory.cap }
+  }
+
+  // The objects in memory which are not being evicted
+  get #held () {
+    return this.#instances.size - this.#evicting
+  }
+
+  // Evicts the least recently used idle objects, `count` of them at most: those which wait for their idle timeout,
+  // see Instance.evictable, so an object is never evicted here in a state the timeout would not evict it in. Their state
+  // is on disk, and with a replica in it, so the next event of each one activates it again, here or on another
+  // member. Returns how many were evicted.
+  #shed (count, reason) {
+    if (count <= 0) {
+      return 0
+    }
+
+    const idle = []
+
+    for (const instance of this.#instances.values()) {
+      if (instance.evictable) {
+        idle.push(instance)
+      }
+    }
+
+    idle.sort((a, b) => a.lastUsed - b.lastUsed)
+
+    const evicted = idle.slice(0, count)
+
+    for (const instance of evicted) {
+      this.#evict(instance, reason)
+    }
+
+    return evicted.length
+  }
+
+  // Called on a timer: reads the memory of the Watt instance, and evicts the objects over the cap it gives
+  #checkMemory () {
+    if (this.#closing) {
+      return
+    }
+
+    const pressed = this.#memory.underPressure
+    const cap = this.#memory.check(this.#held)
+
+    if (this.#memory.underPressure && !pressed) {
+      this.#logger.warn({ memory: this.#memory.ratio, objects: this.#held, cap }, 'The Watt instance is running out of memory: evicting the idle Durable Objects used least recently.')
+    }
+
+    if (cap !== null && this.#held > cap) {
+      this.#shed(this.#held - cap, this.#memory.underPressure ? 'pressure' : 'capacity')
+    }
+  }
+
+  // Before an object is activated: makes room for it when the thread holds as many objects as it may. Some idle
+  // objects are evicted at once, a few more than the one needed, so that the next activations do not each look for
+  // one. With no idle object to evict the activation fails as overloaded: every object in memory is busy, and one
+  // more would take the Watt instance down with all of them.
+  #admit (record) {
+    const cap = this.#memory.cap
+
+    if (cap === null || this.#held < cap) {
+      return
+    }
+
+    const room = Math.max(1, Math.ceil(cap * 0.02))
+    this.#shed(this.#held - cap + room, this.#memory.underPressure ? 'pressure' : 'capacity')
+
+    // Still at the cap: too few objects were idle
+    if (this.#held >= cap) {
+      this.#metrics.overloaded(record.className, 'memory')
+      throw overloaded('The Watt instance holds as many Durable Objects as it can, and too few are idle.')
+    }
   }
 
   // A namespace this deployment does not host cannot run here, but its objects run on the members which host it: the
@@ -2448,6 +2583,8 @@ export class DurableObjectHost {
 
   // reservation is the one of the restore, when the activation is the one of a move, see prepareObject()
   #activate (record, id, name, key, reservation = null) {
+    this.#admit(record)
+
     const hibernation = this.#hibernations.get(key)
 
     if (hibernation) {
@@ -2504,6 +2641,10 @@ export class DurableObjectHost {
       // The last writes of the hibernated instance are replicated before the object is activated again
       await this.#hibernations.get(key)?.releasing
 
+      // And so is the lease of an instance of the object which was just evicted released: it is the lease of this
+      // thread, which the activation takes again, and a release which came after would take it away
+      await this.#releases.get(key)
+
       let token = await this.#acquireLease(instance)
       const path = this.#databasePath(record, id)
       // The URI to open the database with, when it is restored page by page
@@ -2536,6 +2677,7 @@ export class DurableObjectHost {
         await this.#updateAlarmIndex(instance, alarm)
       }
 
+      instance.markStarted()
       this.#metrics.activated(record.className)
     } catch (err) {
       instance.fail(err, 'error')
@@ -2673,10 +2815,17 @@ export class DurableObjectHost {
 
   #evict (instance, reason) {
     const record = this.#hibernations.get(instance.objectKey)
+    // Counted as on its way out from now, see #held
+    const counted = !instance.closing && this.#instances.get(instance.objectKey) === instance
+
+    if (counted) {
+      this.#evicting++
+    }
 
     // An idle object whose hibernatable WebSockets are open hibernates: the host keeps its record and its lease, so
-    // the next event activates it again on this thread. Any other eviction closes the sockets.
-    const hibernate = reason === 'idle' && !this.#closing && record?.size > 0 && !instance.closing
+    // the next event activates it again on this thread. So does one evicted to make room, which is idle too. Any
+    // other eviction closes the sockets.
+    const hibernate = (reason === 'idle' || reason === 'pressure' || reason === 'capacity') && !this.#closing && record?.size > 0 && !instance.closing
 
     if (record && !hibernate) {
       this.#dropHibernation(record)
@@ -2686,7 +2835,14 @@ export class DurableObjectHost {
       if (instance.token !== null) {
         const releasing = hibernate ? this.#replicateLast(instance) : this.#release(instance)
         this.#releasing.add(releasing)
-        releasing.finally(() => this.#releasing.delete(releasing))
+        this.#releases.set(instance.objectKey, releasing)
+        releasing.finally(() => {
+          this.#releasing.delete(releasing)
+
+          if (this.#releases.get(instance.objectKey) === releasing) {
+            this.#releases.delete(instance.objectKey)
+          }
+        })
         instance.releasing = releasing
 
         if (hibernate) {
@@ -2699,6 +2855,10 @@ export class DurableObjectHost {
 
       if (this.#instances.get(instance.objectKey) === instance) {
         this.#instances.delete(instance.objectKey)
+
+        if (counted) {
+          this.#evicting--
+        }
       }
 
       if (instance.token !== null) {
@@ -2783,7 +2943,12 @@ export class DurableObjectHost {
       return
     }
 
-    if (!instance || record.dropped) {
+    if (!instance) {
+      return
+    }
+
+    if (record.dropped) {
+      instance.unpin()
       return
     }
 
@@ -2808,6 +2973,7 @@ export class DurableObjectHost {
       this.#logger.error({ err: ensureLoggableError(err), objectKey: record.objectKey }, 'A WebSocket event handler of a Durable Object failed.')
     } finally {
       clearTimeout(timer)
+      instance.unpin()
     }
   }
 

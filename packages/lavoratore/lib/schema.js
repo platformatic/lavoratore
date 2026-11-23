@@ -239,6 +239,33 @@ export const durableObjects = {
       minimum: 0,
       default: 70000
     },
+    memory: {
+      description:
+        'The Durable Objects each thread keeps in memory. Past them the idle objects used least recently are evicted, as after "idleTimeout", and when every object is busy the activation of one more fails as overloaded.',
+      type: 'object',
+      properties: {
+        maxObjects: {
+          description: 'Objects in memory of each thread. Default: no cap.',
+          type: ['integer', 'null'],
+          minimum: 1
+        },
+        pressure: {
+          description:
+            'Fraction of the memory limit of the container above which the Watt instance is under memory pressure: each thread then keeps a tenth fewer objects than it holds, and again while its memory keeps growing. null disables it, and so does a container without a memory limit.',
+          type: ['number', 'null'],
+          exclusiveMinimum: 0,
+          maximum: 1,
+          default: 0.8
+        },
+        checkInterval: {
+          description: 'Milliseconds between two reads of the memory.',
+          type: 'integer',
+          minimum: 100,
+          default: 1000
+        }
+      },
+      additionalProperties: false
+    },
     secret: {
       description:
         'The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID and can be forged.',

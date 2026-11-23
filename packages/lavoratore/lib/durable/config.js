@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import { defaultCaposquadra } from './caposquadra.js'
 import { exportsDeclaration, migrationsDeclaration, planCatalog } from './catalog.js'
 import { createApplicationKey, defaultSecret, namespaceKeyId } from './ids.js'
+import { kMemoryInterval } from './memory.js'
 
 export const defaultStoragePath = '.lavoratore/durable-objects'
 
@@ -352,6 +353,13 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
     storagePath: resolve(root, options.storage?.path ?? defaultStoragePath),
     idleTimeout: options.idleTimeout ?? 70000,
     limits: resolveLimits(options.limits),
+    // The objects each thread keeps in memory, see memory.js: null disables the cap on their number, or the eviction
+    // under memory pressure
+    memory: {
+      maxObjects: options.memory?.maxObjects ?? null,
+      pressure: options.memory?.pressure === undefined ? 0.8 : options.memory.pressure,
+      checkInterval: options.memory?.checkInterval ?? kMemoryInterval
+    },
     leaseTtl: options.placement?.leaseTtl ?? 10000,
     replication,
     placement,

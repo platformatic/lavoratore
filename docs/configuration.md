@@ -87,6 +87,10 @@ Supported object properties:
   - **`apply`**: Who applies the renames, deletions and creations again of the classes declared in the exports: `command` is `wattpm <application>:durable-objects:apply`, run once per deployment before its rollout, `start` is the first Watt instance which starts with the configuration (see [applying the changes](durable-objects.md#applying-the-changes)). Default: `start` with the `local` placement; the `coordinator` placement only allows `command`. Applications using migrations need no command until a deployment uses the exports.
   - **`catalogRefreshInterval`**: Milliseconds between two reads of the catalog of the namespaces, by which Watt instances learn about the classes renamed and deleted by newer deployments (see [exports](durable-objects.md#exports)). Default: `10000`.
   - **`idleTimeout`**: Milliseconds of inactivity, with no calls in flight, after which an object is evicted from memory. Default: `70000`.
+  - **`memory`**: The objects each thread keeps in memory, see [the objects in memory](durable-objects.md#the-objects-in-memory).
+    - **`maxObjects`**: Objects in memory of each thread. Past it the idle objects used least recently are evicted. Default: no cap.
+    - **`pressure`**: Fraction of the memory limit of the container above which each thread keeps a tenth fewer objects than it holds, and again while the memory keeps growing; the cap is raised again while the memory does not grow. An activation with no idle object to evict then fails as overloaded. `null` disables it, and so does a container without a memory limit. Default: `0.8`.
+    - **`checkInterval`**: Milliseconds between two reads of the memory. Default: `1000`.
   - **`secret`**: The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID, so they can be forged by anyone who knows it. Applications sharing namespaces must use the same secret. With the `coordinator` placement, it also authenticates the connections between Watt instances.
 
 - **`queues`**: Configures [Queues](queues.md). Supported object properties:
