@@ -47,6 +47,12 @@ This is on by default, and it changes what a Watt instance in a container with a
 it used to be killed, it now evicts idle objects, and answers `overloaded` when it has none to evict. Set
 `memory.pressure` to `null` to turn it off.
 
+**The replication gives the memory back too.** The database of an evicted object stays open in the replication
+application until its last snapshot is taken, one database at a time: with objects evicted faster than they are
+snapshotted, the databases waited open and the memory kept growing under the cap. At most
+`replication.maxReleaseSnapshots` of them wait, 100 by default, and the others are closed once their last changes are
+uploaded.
+
 **Past the cap the idle objects used least recently are evicted**: those which wait for their idle timeout, so with
 no event running or waiting, no promise given to `ctx.waitUntil()` pending, no WebSocket accepted without hibernation
 open, and at least one event behind them, or prepared by a move. It is the eviction of `idleTimeout`, sooner: the state is on disk and in the replica, an object

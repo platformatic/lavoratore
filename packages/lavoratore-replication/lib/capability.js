@@ -36,8 +36,9 @@ export class ReplicationCapability extends BaseCapability {
 
     await super._start({ listen: false })
 
-    const { snapshotTxids, snapshotInterval, retention, pagedRestore, maxRestoreBytes } = this.config.replication
+    const { snapshotTxids, snapshotInterval, retention, pagedRestore, maxRestoreBytes, maxReleaseSnapshots } = this.config.replication
     const replicator = new Replicator({
+      maxReleaseSnapshots,
       snapshotTxids,
       snapshotInterval,
       retention,
