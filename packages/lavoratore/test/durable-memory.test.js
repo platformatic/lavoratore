@@ -240,7 +240,11 @@ test('the memory is the one charged to the container, with the one of the kernel
   await write(2357 * MB, clean)
 
   const warnings = []
-  const logger = { warn: (context, message) => warnings.push({ code: context.err.code, message }) }
+  const notes = []
+  const logger = {
+    warn: (context, message) => warnings.push({ code: context.err.code, message }),
+    info: (context, message) => notes.push({ code: context.err.code, message })
+  }
   const constrained = () => limit
   const read = createMemoryReader({ constrained, folder, logger })
   deepStrictEqual(read(), { used: 2057 * MB, charged: 2057 * MB, limit })
@@ -266,13 +270,15 @@ test('the memory is the one charged to the container, with the one of the kernel
     ok(used > 0 && used <= process.memoryUsage.rss() * 2, `${used}`)
   }
 
-  strictEqual(warnings.length, 2)
-  strictEqual(warnings[1].code, 'ENOENT')
-  ok(warnings[1].message.includes('follows the resident set of its process'), warnings[1].message)
+  // Not as a warning: there is nothing wrong where there is no control group
+  strictEqual(warnings.length, 1)
+  strictEqual(notes.length, 1)
+  strictEqual(notes[0].code, 'ENOENT')
+  ok(notes[0].message.includes('follows the resident set of its process'), notes[0].message)
 
   // Without a limit there is no pressure, and the control group is not read
   strictEqual(createMemoryReader({ constrained: () => 0, folder: join(root, 'missing'), logger })().limit, null)
-  strictEqual(warnings.length, 2)
+  strictEqual(warnings.length, 1)
   ok(createMemoryReader()().used > 0)
 })
 

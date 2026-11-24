@@ -80,8 +80,8 @@ by default, the cap is not lifted, and a thread without a cap gets one at the ob
 for memory which eviction does not free. What is charged does not decide the raises: the kernel fills the container
 with what it keeps whenever the process is near 0.9, so a raise waiting for room there would never come.
 
-The resident set of the process is used for both readings only where the control group was never read, with a warning
-in the log. Once it was read, a reading which fails changes nothing: the cap stays as it is until the next one, since
+The resident set of the process is used for both readings only where the control group was never read, which
+is logged once as information, not as a warning: it is the normal case where there is no control group. Once it was read, a reading which fails changes nothing: the cap stays as it is until the next one, since
 the resident set is a lower measure and would lift it. The same holds when the limit itself cannot be read, once the
 container had one; a limit reported as removed lifts the cap.
 

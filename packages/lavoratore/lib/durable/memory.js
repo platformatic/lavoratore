@@ -69,7 +69,8 @@ export function readCgroupMemory (folder) {
 //   readCgroupMemory(). `limit` is the limit of the container, or `memory.limit` when that is lower.
 // - Without a container limit, as on macOS or in local development, the memory is the resident set of the process and
 //   `limit` is `memory.limit`: null when it is not set, and then there is no memory pressure.
-// - With a container limit and a control group which cannot be read, the resident set is used, with a warning.
+// - With a container limit and a control group which cannot be read, the resident set is used. That is logged once,
+//   as information: it is the normal case where there is no control group.
 // - Once a read succeeded, one which fails returns a null `used`, and the caller keeps its cap. The resident set is a
 //   lower measure, and would remove a cap set from the control group.
 export function createMemoryReader ({ constrained = () => process.constrainedMemory(), folder, limit: configured = null, logger } = {}) {
@@ -128,9 +129,10 @@ export function createMemoryReader ({ constrained = () => process.constrainedMem
         return { used: null, limit }
       }
 
+      // Not a warning: nothing is wrong where there is no control group to read, as in development
       if (!fallbackLogged) {
         fallbackLogged = true
-        logger?.warn({ err: ensureLoggableError(err) }, 'Cannot read the memory of the control group of the Watt instance: the memory pressure follows the resident set of its process, which misses the memory the kernel uses for it.')
+        logger?.info({ err: ensureLoggableError(err) }, 'Cannot read the memory of the control group of the Watt instance: the memory pressure follows the resident set of its process, which misses the memory the kernel uses for it.')
       }
     }
 
