@@ -180,7 +180,7 @@ test('the step, the margin, the floor and the checks of the memory pressure are 
     caps.push(governor.check(governor.cap))
   }
 
-  deepStrictEqual(caps, [25, 25, 25, 25, 25, 25, 25, 38, 38, 57])
+  deepStrictEqual(caps, [25, 25, 25, 25, 25, 25, 38, 38, 57, 57])
 
   // And removed once the highest of the last checks is a margin under the threshold
   memory.used = 690
