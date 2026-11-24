@@ -2552,7 +2552,7 @@ export class DurableObjectHost {
         type: 'saturation',
         value: Math.round(this.#saturated * 100) / 100,
         threshold: this.#config.memory.saturation.threshold,
-        description: 'Durable Objects in memory, plus those left out for lack of room, divided by the cap.'
+        description: 'How full the thread is: Durable Objects in memory, plus those evicted or refused for lack of room, over the maximum it may hold.'
       }))
       .catch(err => {
         this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot send the saturation of the Durable Objects to Watt.')

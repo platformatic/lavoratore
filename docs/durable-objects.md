@@ -780,7 +780,7 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_activations_total{namespace}` | counter |
 | `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `capacity`, `pressure`, `shutdown`, `rebalance`, `moved`, `lease_lost`, `abort`, `error`) |
 | `lavoratore_do_memory_utilization` | gauge: memory the Watt instance uses and does not give back, as a fraction of its memory limit. What the kernel keeps for it is not in it, and counts for lifting the cap |
-| `lavoratore_do_saturation` | gauge: objects in memory, plus those left out for lack of room in the last minute, divided by the cap of the thread; 1 is a thread at its cap. Missing without a cap |
+| `lavoratore_do_saturation` | gauge: how full a thread is, as a ratio: (objects in memory + objects evicted or refused for lack of room in the last minute) / maximum objects in memory. 1 is full; above 1, objects in use are being evicted or refused. Missing without a cap |
 | `lavoratore_do_objects_cap` | gauge: objects a thread may keep in memory, missing when nothing bounds them |
 | `lavoratore_do_moves_total{namespace,reason,outcome}` | counter: moves between Watt instances, by reason (`command`, `drain`, `rebalance`) and outcome (`moved`, `refused`, `failed`) |
 | `lavoratore_do_move_seconds{reason}` | histogram: from the rebinding of the placement to the activation on the new Watt instance |

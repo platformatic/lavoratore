@@ -303,7 +303,7 @@ export const durableObjects = {
         },
         saturation: {
           description:
-            'The saturation each thread with a cap sends to Watt as a health signal: the objects in memory, plus those left out for lack of room, divided by the cap.',
+            'The saturation each thread with a cap sends to Watt as a health signal. It tells how full the thread is: (objects in memory + objects evicted or refused for lack of room) / maximum objects in memory. 1 is full.',
           type: 'object',
           properties: {
             threshold: {
