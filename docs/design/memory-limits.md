@@ -122,11 +122,12 @@ more Watt instances.
 **The need for more Watt instances is told to Watt.** The scaler of ICC sees the event loop and the heap of
 JavaScript of each worker, and the memory of the objects is in neither: a pod at 0.95 of its limit reports a small
 heap. So each thread with a cap sends its saturation as a health signal, which `@platformatic/watt-extra` forwards to
-ICC: the objects it needs in memory, i.e. those it holds and those it evicted to make room or refused in the last
-minute and which are not back in memory, over its cap. The objects are counted, not the events, since ICC sizes the
-application by this number: an object refused a thousand times is one object which is missing. The memory itself would be a poor signal, since it stays where it was when the objects leave:
-ICC would add instances and never remove them. The saturation goes down when instances are added, is 0 without a
-cap, and a thread which needs three times its cap says 3, which idle threads do not average away.
+ICC: the objects in memory, plus those left out for lack of room, divided by the cap. An object is left out when it
+was evicted to make room, or its activation was refused, in the last minute, and it is not back in memory. Each
+object counts once, however many of its events were refused, since ICC sizes the application by this number. The
+memory itself would be a poor signal: it stays where it was when the objects leave, so ICC would add instances and
+never remove them. The saturation goes down when instances are added, is 0 without a cap, and a thread asked for
+three times its cap says 3, which idle threads do not average away.
 
 **Visible in metrics**: `lavoratore_do_memory_utilization`, `lavoratore_do_objects_cap`, `lavoratore_do_saturation`, and the evictions with the
 reasons `capacity` and `pressure`.

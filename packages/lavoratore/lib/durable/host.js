@@ -14,7 +14,7 @@ import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
 import { classDeleted, kOwnershipLost, kReservationExpired, misrouted, notOwner, overloaded, ownershipLost, unavailable } from './errors.js'
-import { kSaturationThreshold, MemoryGovernor, Saturation } from './memory.js'
+import { MemoryGovernor, Saturation } from './memory.js'
 import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
@@ -287,7 +287,7 @@ export class DurableObjectHost {
   #sampler
   #utilization
   #memory
-  // How much of the objects it may hold this thread needs, see Saturation, and its last value
+  // The saturation of this thread, see Saturation in memory.js, and its last value
   #saturation
   #saturated
   #memoryTimer
@@ -345,7 +345,7 @@ export class DurableObjectHost {
     this.#sampler = new UtilizationSampler()
     this.#utilization = { value: null, at: 0 }
     this.#memory = new MemoryGovernor({ ...config.memory, logger })
-    this.#saturation = new Saturation()
+    this.#saturation = new Saturation(config.memory.saturation)
     this.#saturated = 0
     this.#evicting = 0
     this.#utilizationTimer = null
@@ -2530,9 +2530,9 @@ export class DurableObjectHost {
     this.#reportSaturation(cap)
   }
 
-  // Tells Watt how much of the objects it may hold this thread needs, as a health signal: ICC adds Watt instances on
-  // it, since the memory of the objects is not in the heap of JavaScript, which is all it sees otherwise. Nothing is
-  // sent by a thread which never had a cap, nor outside Watt.
+  // Sends the saturation of this thread to Watt as a health signal, see Saturation in memory.js. ICC scales the
+  // application up on it: it cannot see the memory of the objects otherwise, which is outside the heap of JavaScript.
+  // A thread which never had a cap sends nothing. Outside Watt there is nobody to send it to.
   #reportSaturation (cap) {
     const previous = this.#saturated
     this.#saturated = this.#saturation.value(this.#held, cap)
@@ -2551,8 +2551,8 @@ export class DurableObjectHost {
       .then(() => send({
         type: 'saturation',
         value: Math.round(this.#saturated * 100) / 100,
-        threshold: kSaturationThreshold,
-        description: 'Durable Objects the thread needs in memory, over those it may hold.'
+        threshold: this.#config.memory.saturation.threshold,
+        description: 'Durable Objects in memory, plus those left out for lack of room, divided by the cap.'
       }))
       .catch(err => {
         this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot send the saturation of the Durable Objects to Watt.')

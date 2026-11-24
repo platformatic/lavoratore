@@ -60,7 +60,7 @@ export function createMetrics (prometheus) {
 
   metric(client.Gauge, {
     name: 'lavoratore_do_saturation',
-    help: 'Durable Objects this thread needs in memory, i.e. those it holds and those it evicted to make room or refused in the last minute which are not back in memory, over those it may hold: 1 is a thread at its cap. Sent to Watt as the "saturation" health signal. Missing when nothing bounds the objects.',
+    help: 'Durable Objects in memory, plus those left out for lack of room in the last minute, divided by the cap of the thread. 1 is a thread at its cap.',
     collect () {
       const { cap, saturation } = getMemory()
 

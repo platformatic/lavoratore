@@ -313,7 +313,7 @@ test('a limit which is configured gives the memory pressure where the container 
   strictEqual(pressed.underPressure, true)
 
   const resolve = memory => resolveDurableObjectsConfig({ application: 'app', applications: [], root: tmpdir(), wrangler: {}, options: { memory } }).memory
-  deepStrictEqual(resolve({ limit: 1024 }), { maxObjects: null, pressure: 0.8, limit: 1024, step: 0.1, margin: 0.02, minObjects: 1, calmChecks: 30, peakChecks: 150, checkInterval: 1000 })
+  deepStrictEqual(resolve({ limit: 1024 }), { maxObjects: null, pressure: 0.8, limit: 1024, step: 0.1, margin: 0.02, minObjects: 1, calmChecks: 30, peakChecks: 150, checkInterval: 1000, saturation: { threshold: 0.9, window: 60000, maxObjects: 10000 } })
   strictEqual(resolve(undefined).limit, null)
 })
 
@@ -443,7 +443,7 @@ test('what the kernel keeps for the container does not lower the cap, and keeps 
   strictEqual(stays(empty, 1), null)
 })
 
-test('the saturation is the objects a thread needs over those it may hold', () => {
+test('the saturation is the objects in memory plus those left out, divided by the cap', () => {
   const saturation = new Saturation()
   const now = 1_000_000
   const miss = (prefix, count, at) => {
@@ -525,6 +525,20 @@ test('the saturation counts the objects which are missing, not the events', () =
   strictEqual(many.value(0, 1, now + 1), kSaturationObjects)
   many.missed('object-0', now + 2)
   strictEqual(many.value(0, 1, now + 3), kSaturationObjects)
+
+  // The window and the objects remembered are the ones configured
+  const short = new Saturation({ window: 1000, maxObjects: 2 })
+
+  for (const key of ['a', 'b', 'c']) {
+    short.missed(key, now)
+  }
+
+  strictEqual(short.value(2, 2, now + 999), 2)
+  strictEqual(short.value(2, 2, now + 1000), 1)
+
+  const resolve = memory => resolveDurableObjectsConfig({ application: 'app', applications: [], root: tmpdir(), wrangler: {}, options: { memory } }).memory.saturation
+  deepStrictEqual(resolve(undefined), { threshold: 0.9, window: 60000, maxObjects: 10000 })
+  deepStrictEqual(resolve({ saturation: { threshold: 0.7 } }), { threshold: 0.7, window: 60000, maxObjects: 10000 })
 })
 
 test('the gauges of the memory have no sample when there is nothing to report', async () => {

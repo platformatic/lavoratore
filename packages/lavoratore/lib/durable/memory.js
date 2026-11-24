@@ -22,34 +22,34 @@ export const kPressureCalm = 30
 // many, and not on the last reading: the memory swings by a few percent of the limit with the same objects
 export const kPressurePeakChecks = kPressureCalm * 5
 
-// The saturation of a thread is sent to Watt as a health signal, which ICC scales the application on: above this
-// share of the objects it may hold, the application needs more Watt instances
+// The defaults of `durableObjects.memory.saturation`
+// `threshold`: sent with the saturation signal, above it ICC adds Watt instances
 export const kSaturationThreshold = 0.9
-// The objects a thread could not keep count for this long: an object evicted to make room would still be in memory
-// a minute later, with the default idle timeout
+// `window`: an object left out counts for this long, in milliseconds
 export const kSaturationWindow = 60000
-// The objects a thread could not keep which are remembered at most: past them the saturation stops growing, at a
-// level which asks for many times the Watt instances anyway
+// `maxObjects`: at most this many objects left out are remembered, past them the saturation stops growing
 export const kSaturationObjects = 10000
 
-// How much of the objects it may hold a thread needs: the objects it holds, and those it could not keep, i.e. evicted
-// to make room or refused, over its cap. 1 is a thread at its cap, 3 one which would hold three times as many: the
-// number goes down when Watt instances are added, and it is 0 for a thread without a cap, whatever its memory, which
-// does not come down when the objects leave.
+// The saturation of a thread: (objects in memory + objects left out) / cap.
 //
-// The objects are counted, not the events: one refused a thousand times is one object which is missing, and one
-// evicted and activated again is not missing anymore. ICC sizes the application by this number.
+// An object is left out when it was evicted to make room, or its activation was refused, within the window, a minute
+// by default, and it is not back in memory. 1 is a thread at its cap, 3 a thread asked for three times the objects it may hold, 0 a
+// thread without a cap. Each object counts once, however many of its events were refused.
 export class Saturation {
   #missing
+  #window
+  #maxObjects
 
-  constructor () {
+  constructor ({ window = kSaturationWindow, maxObjects = kSaturationObjects } = {}) {
+    this.#window = window
+    this.#maxObjects = maxObjects
     // The objects which could not be kept, with the time they were last missed: in the order of that time
     this.#missing = new Map()
   }
 
   // An object was evicted to make room, or its activation was refused
   missed (key, now = Date.now()) {
-    if (this.#missing.delete(key) || this.#missing.size < kSaturationObjects) {
+    if (this.#missing.delete(key) || this.#missing.size < this.#maxObjects) {
       this.#missing.set(key, now)
     }
   }
@@ -61,7 +61,7 @@ export class Saturation {
 
   value (held, cap, now = Date.now()) {
     for (const [key, at] of this.#missing) {
-      if (at > now - kSaturationWindow) {
+      if (at > now - this.#window) {
         break
       }
 
