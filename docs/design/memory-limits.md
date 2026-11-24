@@ -85,10 +85,12 @@ is logged once as information, not as a warning: it is the normal case where the
 the resident set is a lower measure and would lift it. The same holds when the limit itself cannot be read, once the
 container had one; a limit reported as removed lifts the cap.
 
-Outside a container with a memory limit, as in local development or on macOS, there is no limit to compare with. The
-setting `memory.limit`, in bytes, gives one: the resident set of the process is then compared with it, and the same
-rules apply. In a container the lower of `memory.limit` and the limit of the container applies, and the memory read is
-still the one of the control group.
+Outside a container with a memory limit, as in local development or on macOS, the limit is the total memory of the
+machine, and the resident set of the process is compared with it: the same rules apply, and the pressure is on
+everywhere by default. The setting `memory.limit`, in bytes, gives another one. It is needed where a container has a
+limit which cannot be read: the total memory seen there is the one of the host, far above the limit. In a container
+the lower of `memory.limit` and the limit of the container applies, and the memory read is still the one of the
+control group. When the limit changes, e.g. the one of the container is removed, the cap is decided again.
 
 The memory read is the one of the whole Watt instance: the heap, the buffers and the other threads grow it too, and
 it may never come down. So the cap has a floor, one object, and it is raised again by a tenth after 30 checks in a
@@ -129,7 +131,7 @@ reasons `capacity` and `pressure`.
   next event. Evicting the object does the same and more, so this is left for when the numbers ask for it.
 - **Sending the object elsewhere.** A thread at its cap does not place the object on another Watt instance: it
   fails the activation. The rebalancer evens the objects out over time.
-- **A pod without a memory limit.** There is nothing to compare the memory with, so only `maxObjects` applies,
-  unless `memory.limit` is set.
+- **A pod without a memory limit.** The memory of its process is compared with the memory of the node, which the
+  other pods share: set `memory.limit`, or a limit on the pod.
 - **The threads are not equal.** The memory is the one of the whole Watt instance, and each thread lowers its own
   cap from it: a thread with few large objects and one with many small ones are cut by the same tenth.

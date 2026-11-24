@@ -251,7 +251,7 @@ export const durableObjects = {
         },
         pressure: {
           description:
-            'Fraction of the memory limit above which the Watt instance is under memory pressure: each thread then keeps a tenth fewer objects than it holds, and again while its memory keeps growing. null disables it, and so does a missing limit: no container limit and no "limit".',
+            'Fraction of the memory limit above which the Watt instance is under memory pressure: each thread then keeps a tenth fewer objects than it holds, and again while its memory keeps growing. null disables it.',
           type: ['number', 'null'],
           exclusiveMinimum: 0,
           maximum: 1,
@@ -259,7 +259,7 @@ export const durableObjects = {
         },
         limit: {
           description:
-            'Memory limit of the Watt instance, in bytes, for the memory pressure. Default: the limit of the container. Where there is none, as in local development or on macOS, it is compared with the resident set of the process. In a container the lower of the two applies.',
+            'Memory limit of the Watt instance, in bytes, for the memory pressure. Default: the limit of the container, or the total memory of the machine where there is none, as in local development or on macOS: the resident set of the process is then compared with it. In a container the lower of this and its limit applies.',
           type: ['integer', 'null'],
           minimum: 1
         },

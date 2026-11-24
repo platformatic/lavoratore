@@ -276,17 +276,25 @@ test('the memory is the one charged to the container, with the one of the kernel
   strictEqual(notes[0].code, 'ENOENT')
   ok(notes[0].message.includes('follows the resident set of its process'), notes[0].message)
 
-  // Without a limit there is no pressure, and the control group is not read
-  strictEqual(createMemoryReader({ constrained: () => 0, folder: join(root, 'missing'), logger })().limit, null)
+  // Without a container limit the control group is not read: the limit is the memory of the machine, logged once
+  const machine = createMemoryReader({ constrained: () => 0, total: () => 4096 * MB, folder: join(root, 'missing'), logger: { info: (context, message) => notes.push({ ...context, message }) } })
+  strictEqual(machine().limit, 4096 * MB)
+  ok(machine().used > 0)
+  strictEqual(notes.length, 2)
+  strictEqual(notes[1].limit, 4096 * MB)
+  ok(notes[1].message.includes('total memory of the machine'), notes[1].message)
   strictEqual(warnings.length, 1)
+
+  // And nothing is compared when that is not known either
+  strictEqual(createMemoryReader({ constrained: () => 0, total: () => 0 })().limit, null)
   ok(createMemoryReader()().used > 0)
 })
 
 test('a limit which is configured gives the memory pressure where the container has none, on the resident set of the process', () => {
   const rss = process.memoryUsage.rss()
 
-  // No container limit, as on macOS: nothing to compare with unless a limit is configured
-  strictEqual(createMemoryReader({ constrained: () => 0 })().limit, null)
+  // No container limit, as on macOS: the memory of the machine, unless a limit is configured
+  strictEqual(createMemoryReader({ constrained: () => 0, total: () => rss * 8 })().limit, rss * 8)
   const read = createMemoryReader({ constrained: () => 0, limit: rss * 4 })()
   strictEqual(read.limit, rss * 4)
   ok(read.used > 0 && read.used <= rss * 2, `${read.used}`)
@@ -339,7 +347,7 @@ test('a cap set under memory pressure stays through a reading of the memory whic
   let reported = 2048 * MB
   const limited = new MemoryGovernor({
     pressure: 0.8,
-    read: createMemoryReader({ constrained: () => reported, folder: root, logger: { warn: (_, message) => warnings.push(message) } })
+    read: createMemoryReader({ constrained: () => reported, total: () => 2 ** 50, folder: root, logger: { warn: (_, message) => warnings.push(message), info: () => {} } })
   })
 
   await charge(2000)
@@ -358,11 +366,12 @@ test('a cap set under memory pressure stays through a reading of the memory whic
   strictEqual(limited.check(90), 90)
   strictEqual(limited.underPressure, true)
 
-  // A limit which was removed is not one which cannot be read: nothing is left to compare the memory with
+  // A limit which was removed is not one which cannot be read: the memory of the machine is what is left, and the cap
+  // set against the limit of the container goes
   reported = 2 ** 64
   strictEqual(limited.check(90), null)
   strictEqual(limited.underPressure, false)
-  strictEqual(limited.ratio, null)
+  ok(limited.ratio < 0.01, `${limited.ratio}`)
   reported = 0
   strictEqual(limited.check(90), null)
   strictEqual(warnings.length, 1)

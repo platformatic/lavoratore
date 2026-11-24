@@ -5,6 +5,7 @@
 
 import { ensureLoggableError } from '@platformatic/foundation'
 import { readFileSync } from 'node:fs'
+import { totalmem } from 'node:os'
 import { join } from 'node:path'
 
 // The defaults of the settings of `durableObjects.memory`, see docs/durable-objects.md
@@ -68,17 +69,19 @@ export function readCgroupMemory (folder) {
 // - In a container with a memory limit (Linux, cgroup v2), the memory is the one of its control group, see
 //   readCgroupMemory(). `limit` is the limit of the container, or `memory.limit` when that is lower.
 // - Without a container limit, as on macOS or in local development, the memory is the resident set of the process and
-//   `limit` is `memory.limit`: null when it is not set, and then there is no memory pressure.
+//   `limit` is `memory.limit`, or the total memory of the machine when it is not set. That is logged once: where a
+//   container has a limit which cannot be read, the total memory is the one of its host, and `memory.limit` is needed.
 // - With a container limit and a control group which cannot be read, the resident set is used. That is logged once,
 //   as information: it is the normal case where there is no control group.
 // - Once a read succeeded, one which fails returns a null `used`, and the caller keeps its cap. The resident set is a
 //   lower measure, and would remove a cap set from the control group.
-export function createMemoryReader ({ constrained = () => process.constrainedMemory(), folder, limit: configured = null, logger } = {}) {
+export function createMemoryReader ({ constrained = () => process.constrainedMemory(), total = totalmem, folder, limit: configured = null, logger } = {}) {
   let wasRead = false
   let lastLimit = null
   let fallbackLogged = false
   let missLogged = false
   let limitLogged = false
+  let totalLogged = false
   const bound = limit => configured === null ? limit : Math.min(limit, configured)
 
   return function readMemory () {
@@ -93,7 +96,19 @@ export function createMemoryReader ({ constrained = () => process.constrainedMem
       }
 
       if (lastLimit === null) {
-        return { used: process.memoryUsage.rss(), limit: configured }
+        if (configured !== null) {
+          return { used: process.memoryUsage.rss(), limit: configured }
+        }
+
+        const machine = total()
+        const limit = machine > 0 && Number.isSafeInteger(machine) ? machine : null
+
+        if (limit !== null && !totalLogged) {
+          totalLogged = true
+          logger?.info({ limit }, 'The Watt instance has no memory limit: the memory pressure follows the resident set of its process, against the total memory of the machine. Set "memory.limit" to choose another one.')
+        }
+
+        return { used: process.memoryUsage.rss(), limit }
       }
 
       if (!limitLogged) {
@@ -157,6 +172,8 @@ export class MemoryGovernor {
   #calmChecks
   #peakWindow
   #read
+  // The limit the cap was set against
+  #limit
   #dynamic
   #usedAtCut
   #calm
@@ -185,6 +202,7 @@ export class MemoryGovernor {
     this.#calmChecks = calmChecks
     this.#peakWindow = peakChecks
     this.#read = read
+    this.#limit = null
     this.#dynamic = null
     this.#usedAtCut = 0
     this.#calm = 0
@@ -221,6 +239,7 @@ export class MemoryGovernor {
 
     if (limit === null) {
       this.#ratio = null
+      this.#limit = null
       this.#dynamic = null
       return this.cap
     }
@@ -228,6 +247,13 @@ export class MemoryGovernor {
     // A sample missed changes nothing: the cap is relaxed only by a reading
     if (used === null) {
       return this.cap
+    }
+
+    // Another limit, e.g. the one of the container was removed and the one of the machine is left: the cap set
+    // against the one before says nothing, and is decided again from this reading
+    if (limit !== this.#limit) {
+      this.#limit = limit
+      this.#dynamic = null
     }
 
     this.#ratio = used / limit
