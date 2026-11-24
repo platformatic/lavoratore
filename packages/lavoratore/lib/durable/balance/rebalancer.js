@@ -132,7 +132,9 @@ export class Rebalancer {
   // it, since that member plans from the current distribution, and the source stops too, since it checks the claim
   // before each move. Such a round reports "lost".
   async round () {
-    const { interval, minMembers, tolerance, maxMovesPerRound, maxReliefMovesPerRound, minLoad, busyUtilization } = this.#options
+    const { interval, minMembers, tolerance, maxMovesPerRound, maxReliefMovesPerRound, maxInactiveMovesPerRound, minLoad, busyUtilization } = this.#options
+    // What a round may move in all, with the objects which are not in memory: maxMovesPerRound bounds the others
+    const maxPlannedMoves = Math.max(maxInactiveMovesPerRound ?? maxMovesPerRound, maxMovesPerRound)
 
     if (!this.#isLeader()) {
       return { status: 'follower' }
@@ -171,7 +173,7 @@ export class Rebalancer {
 
     // What the policy did not plan because of the members which are busy, see docs/design/busy-members.md
     const report = { load: 0, count: 0 }
-    const moves = this.#plan(members, { tolerance, maxMovesPerRound, ...(maxReliefMovesPerRound === undefined ? {} : { maxReliefMovesPerRound }), round: this.#rounds++, report, ...(minLoad === undefined ? {} : { minLoad }), ...(busyUtilization === undefined ? {} : { busyUtilization }) })
+    const moves = this.#plan(members, { tolerance, maxMovesPerRound, maxPlannedMoves, ...(maxReliefMovesPerRound === undefined ? {} : { maxReliefMovesPerRound }), round: this.#rounds++, report, ...(minLoad === undefined ? {} : { minLoad }), ...(busyUtilization === undefined ? {} : { busyUtilization }) })
 
     if (moves.length === 0) {
       // Nothing to move, or nothing which could be: with every member busy and nothing adding others, the policy plans
@@ -187,8 +189,10 @@ export class Rebalancer {
       return { status: 'balanced', members: members.length }
     }
 
-    // relieved counts, among the objects moved, the ones a saturated member gave to make room
-    const result = { status: 'moved', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0 }
+    // relieved counts, among the objects moved, the ones a saturated member gave to make room, and unavailable the
+    // ones asked to a source which had none to give: the others moved lately, see placement.rebalance.cooldown, or are
+    // being moved
+    const result = { status: 'moved', members: members.length, planned: 0, moved: 0, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0, unavailable: 0 }
 
     if (this.#usesLoads) {
       // The load asked to the sources, and the load of the objects they moved for it
@@ -205,8 +209,13 @@ export class Rebalancer {
 
     // The moves of the round are counted as they are made: a source asked for some of its load moves fewer objects than
     // it could, and none when they are in use, and the moves it did not make are left for the ones planned after it
-    let remaining = maxMovesPerRound
-    // The moves which make room on a saturated member have their own limit, which the policy applied
+    // remaining counts all the objects, and remainingActive the ones in memory, which are restored on their new member:
+    // a source moves no more of those than it is told, when its version does, see memberFeatures, and is asked for no
+    // more objects than that otherwise.
+    // The moves which make room on a saturated member have their own limit, which the policy applied.
+    let remaining = maxPlannedMoves
+    let remainingActive = maxMovesPerRound
+    const limitsActive = new Set(members.filter(member => member.features?.includes('active-limit')).map(member => member.memberId))
     // The objects the moves by load took off a member, and brought to another, by namespace: the moves by count were
     // planned from the same objects, so what already moved is not asked again
     const left = new Map()
@@ -234,7 +243,14 @@ export class Rebalancer {
         count -= settled
       }
 
-      count = planned.relief ? count : Math.min(count, remaining)
+      if (!planned.relief) {
+        count = Math.min(count, remaining)
+
+        // The objects which carry load are in memory
+        if (byLoad || !limitsActive.has(planned.from)) {
+          count = Math.min(count, remainingActive)
+        }
+      }
 
       if (count === 0 || (byLoad && evacuated.has(planned.to))) {
         continue
@@ -256,14 +272,20 @@ export class Rebalancer {
       let lost = false
 
       try {
-        const outcome = await this.#whileRenewing(claimTtl, () => this.#requestMoves({ ...move, owner: this.#owner }), () => { lost = true })
+        const request = planned.relief ? { ...move, owner: this.#owner } : { ...move, owner: this.#owner, active: Math.max(remainingActive, 0) }
+        const outcome = await this.#whileRenewing(claimTtl, () => this.#requestMoves(request), () => { lost = true })
         result.moved += outcome.moved
 
         if (planned.relief) {
           result.relieved += outcome.moved
         } else {
           remaining -= outcome.moved
+          // A source which does not tell moved objects in memory, as far as the round knows
+          remainingActive -= outcome.active ?? outcome.moved
         }
+
+        // A move by load asks for a load, with the most objects it may take
+        result.unavailable += byLoad ? 0 : Math.max(move.count - outcome.moved - outcome.refused - outcome.failed - (outcome.kept ?? 0) - (outcome.deferred ?? 0) - (outcome.lost ?? 0) - (outcome.inMemory ?? 0), 0)
         result.refused += outcome.refused
         result.failed += outcome.failed
         // The active objects a source left in place, see placement.rebalance.activeObjects; a source which predates it

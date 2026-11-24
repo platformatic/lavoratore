@@ -129,3 +129,49 @@ export class ResetLog {
     this.#skipped.clear()
   }
 }
+
+// Logs a message which can come in bursts: the first ones of each window one by one, with their context, and the
+// others as a count. When the registry cannot be reached, every object which leaves the memory fails the same way.
+export class BurstLog {
+  #logger
+  #level
+  #message
+  #summary
+  #logged
+  #skipped
+  #timer
+
+  // summary(count) is the message which stands for the entries which were not logged
+  constructor (logger, level, message, summary) {
+    this.#logger = logger
+    this.#level = level
+    this.#message = message
+    this.#summary = summary
+    this.#logged = 0
+    this.#skipped = 0
+    this.#timer = null
+  }
+
+  add (context) {
+    this.#timer ??= setTimeout(() => this.flush(), kResetLogWindow).unref()
+
+    if (this.#logged < kResetLogged) {
+      this.#logged++
+      this.#logger[this.#level](context, this.#message)
+      return
+    }
+
+    this.#skipped++
+  }
+
+  flush () {
+    clearTimeout(this.#timer)
+    this.#timer = null
+    this.#logged = 0
+
+    if (this.#skipped > 0) {
+      this.#logger[this.#level]({ objects: this.#skipped }, this.#summary(this.#skipped))
+      this.#skipped = 0
+    }
+  }
+}

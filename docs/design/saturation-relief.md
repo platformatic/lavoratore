@@ -51,6 +51,16 @@ as left out forget it once it moved, so the saturation of the member goes down a
 **The moves have their own limit.** `placement.rebalance.maxReliefMovesPerRound`, 100 by default, on top of
 `maxMovesPerRound`: most of these moves are a write in Valkey, and they are what ends the evictions.
 
+**The objects which are not in memory move ten times faster.** A member which joins received 20 objects a round
+whatever they were, and its share of 6,666 idle objects took over half an hour. A round now moves
+`placement.rebalance.maxInactiveMovesPerRound` objects in all, 200 by default, of which at most `maxMovesPerRound` in
+memory: the rebalancer tells each source how many objects in memory it may still move, and the source reports how
+many it did. A source of a version before this is asked for no more objects than may be in memory.
+
+**What a round reports.** `relieved` counts the objects moved to make room, and `unavailable` the objects asked to a
+source which had none to give, i.e. the others moved within the cooldown or are being moved: a round which planned a
+move and made none showed no reason before.
+
 ## Measured
 
 The same test, with ICC adding two pods four minutes in:

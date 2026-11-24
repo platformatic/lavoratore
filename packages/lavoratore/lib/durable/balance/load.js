@@ -155,7 +155,7 @@ function planLoad (state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesP
 // restricted, and the moves by count to a restricted member from a source which cannot give only the objects which are
 // not in memory.
 export function plan (members, options = {}) {
-  const { tolerance, maxMovesPerRound, maxReliefMovesPerRound, round, minLoad, maxObjectsPerLoadMove, busyUtilization, report = { load: 0, count: 0 } } = { ...defaults, ...options }
+  const { tolerance, maxMovesPerRound, maxPlannedMoves = maxMovesPerRound, maxReliefMovesPerRound, round, minLoad, maxObjectsPerLoadMove, busyUtilization, report = { load: 0, count: 0 } } = { ...defaults, ...options }
   validate({ tolerance, maxMovesPerRound, round }, 'load')
 
   if (!(minLoad >= 0) || !(Number.isInteger(maxObjectsPerLoadMove) && maxObjectsPerLoadMove > 0)) {
@@ -174,7 +174,7 @@ export function plan (members, options = {}) {
   const busy = new Set(members.filter(member => typeof member.utilization === 'number' && member.utilization > busyUtilization).map(member => member.memberId))
   const restricted = new Set(members.filter(member => isRestricted(member.utilization, busyUtilization)).map(member => member.memberId))
 
-  const state = createPlan(members, { maxMovesPerRound, round })
+  const state = createPlan(members, { maxMovesPerRound: Math.max(maxPlannedMoves, maxMovesPerRound), round })
   planEvacuation(state, { avoid: restricted })
   planRelief(state, { maxReliefMovesPerRound, busyUtilization })
   // The members which receive the objects of an evacuation receive their load too, which nobody knows yet: they are

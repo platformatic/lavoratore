@@ -90,10 +90,15 @@ test('a member moves its idle objects first, and leaves the ones moved recently 
 
   // Asked by a rebalancer which lost its claim, the member moves nothing
   ok(await registry.claimRebalance('other', 5000), 'The claim was not taken')
-  deepStrictEqual(await getJSON(b, `/move-objects?from=${a.memberId}&to=${b.memberId}&keyId=${counterKeyId}&count=2&owner=me`), { requested: 2, moved: 0, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 2, deferred: 0 })
+  deepStrictEqual(await getJSON(b, `/move-objects?from=${a.memberId}&to=${b.memberId}&keyId=${counterKeyId}&count=2&owner=me`), { requested: 2, moved: 0, active: 0, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 2, deferred: 0 })
+
+  // A request which may move no object in memory moves none of these, and one alone when it may
+  const limited = `/move-objects?from=${a.memberId}&to=${b.memberId}&keyId=${counterKeyId}&count=2&owner=other&evacuation=false`
+  deepStrictEqual(await getJSON(b, `${limited}&active=0`), { requested: 2, moved: 0, active: 0, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 0, deferred: 0 })
+  strictEqual((await registry.getDestination(objectKeyOf(idle[0]))).memberId, a.memberId)
 
   const result = await getJSON(b, `/move-objects?from=${a.memberId}&to=${b.memberId}&keyId=${counterKeyId}&count=2&owner=other`)
-  deepStrictEqual(result, { requested: 2, moved: 2, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 0, deferred: 0 })
+  deepStrictEqual(result, { requested: 2, moved: 2, active: 2, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 0, deferred: 0 })
 
   for (const name of idle) {
     strictEqual((await registry.getDestination(objectKeyOf(name))).memberId, b.memberId, `${name} did not move`)
@@ -106,7 +111,10 @@ test('a member moves its idle objects first, and leaves the ones moved recently 
   strictEqual((await slow).statusCode, 200)
 
   // The objects just moved are within the cooldown: asked to give two back, b gives only among the others it has
-  deepStrictEqual(await getJSON(a, `/move-objects?from=${b.memberId}&to=${a.memberId}&keyId=${counterKeyId}&count=2`), { requested: 2, moved: Math.min(2, onB), refused: 0, failed: 0, skipped: 2, kept: 0, lost: 0, deferred: 0 })
+  const back = await getJSON(a, `/move-objects?from=${b.memberId}&to=${a.memberId}&keyId=${counterKeyId}&count=2`)
+  // Whether they are still in memory depends on when they were last called
+  delete back.active
+  deepStrictEqual(back, { requested: 2, moved: Math.min(2, onB), refused: 0, failed: 0, skipped: 2, kept: 0, lost: 0, deferred: 0 })
 })
 
 for (const [activeObjects, expected] of [['idle', { moved: 2, kept: 2 }], ['keep', { moved: 0, kept: 4 }]]) {
@@ -134,7 +142,7 @@ for (const [activeObjects, expected] of [['idle', { moved: 2, kept: 2 }], ['keep
 
     // To balance the members, the busy objects stay, and with "keep" the idle ones too
     const move = `/move-objects?from=${a.memberId}&to=${b.memberId}&keyId=${counterKeyId}&count=4`
-    deepStrictEqual(await getJSON(b, `${move}&evacuation=false`), { requested: 4, refused: 0, failed: 0, skipped: 0, lost: 0, deferred: 0, ...expected })
+    deepStrictEqual(await getJSON(b, `${move}&evacuation=false`), { requested: 4, refused: 0, failed: 0, skipped: 0, lost: 0, deferred: 0, ...expected, active: expected.moved })
 
     for (const name of [busy, socket]) {
       strictEqual((await registry.getDestination(objectKeyOf(name))).memberId, a.memberId, `${name} moved`)
@@ -151,7 +159,7 @@ for (const [activeObjects, expected] of [['idle', { moved: 2, kept: 2 }], ['keep
     // An evacuation, i.e. of a draining member or of an older deployment, moves what is left, whatever the setting:
     // the objects moved a moment ago are within the cooldown, on b
     const left = 4 - expected.moved
-    deepStrictEqual(await getJSON(b, `${move}&evacuation=true`), { requested: 4, moved: left, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 0, deferred: 0 })
+    deepStrictEqual(await getJSON(b, `${move}&evacuation=true`), { requested: 4, moved: left, active: left, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 0, deferred: 0 })
     strictEqual((await ws.closed).code, 1012)
 
     for (const name of names) {
@@ -280,7 +288,7 @@ test('a member asked for more objects than its workers moves each once, and coun
 
   ok(await waitFor(() => registry.indexReady()), 'The index was not built')
   ok(await registry.claimRebalance('other', 10000), 'The claim was not taken')
-  deepStrictEqual(await getJSON(b, `/move-objects?from=${a.memberId}&to=${b.memberId}&keyId=${counterKeyId}&count=5&owner=me`), { requested: 5, moved: 0, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 5, deferred: 0 })
+  deepStrictEqual(await getJSON(b, `/move-objects?from=${a.memberId}&to=${b.memberId}&keyId=${counterKeyId}&count=5&owner=me`), { requested: 5, moved: 0, active: 0, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 5, deferred: 0 })
 
   // Five objects back and forth a few times, with the cooldown of the objects of the source cut short before each move
   for (const [from, to] of [[a, b], [b, a], [a, b], [b, a], [a, b], [b, a]]) {
@@ -289,7 +297,7 @@ test('a member asked for more objects than its workers moves each once, and coun
     }
 
     await sleep(10)
-    deepStrictEqual(await getJSON(to, `/move-objects?from=${from.memberId}&to=${to.memberId}&keyId=${counterKeyId}&count=5&owner=other`), { requested: 5, moved: 5, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 0, deferred: 0 })
+    deepStrictEqual(await getJSON(to, `/move-objects?from=${from.memberId}&to=${to.memberId}&keyId=${counterKeyId}&count=5&owner=other`), { requested: 5, moved: 5, active: 5, refused: 0, failed: 0, skipped: 0, kept: 0, lost: 0, deferred: 0 })
   }
 })
 

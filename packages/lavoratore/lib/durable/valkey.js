@@ -295,7 +295,8 @@ export const namespacesInterval = 1000
 // whether every live member maintains the index of the objects of each member, see ValkeyRegistry.indexSupported()
 // "inactive-moves": a member asked to give objects to another gives only those which are not in memory when told to,
 // see DurableObjectHost.moveObjects()
-export const memberFeatures = ['owned-index', 'inactive-moves']
+// "active-limit": the member moves at most the objects in memory a request allows, see DurableObjectHost.moveObjects()
+export const memberFeatures = ['owned-index', 'inactive-moves', 'active-limit']
 // What an application which does not tell its features has: it was written before they were advertised by the
 // application itself
 const legacyFeatures = ['owned-index']

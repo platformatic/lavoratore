@@ -214,6 +214,7 @@ Configuration under `placement.rebalance`:
 | `interval` | 30 seconds |
 | `tolerance` | 0.2 |
 | `maxMovesPerRound` | 20 |
+| `maxInactiveMovesPerRound` | 200 |
 | `minMembers` | 2 |
 | `cooldown` | 5 minutes; skip objects moved within this window |
 

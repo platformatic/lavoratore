@@ -3,7 +3,7 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
-import { kResetLogged, ResetLog, ResetQueue } from '../lib/durable/resets.js'
+import { BurstLog, kResetLogged, ResetLog, ResetQueue } from '../lib/durable/resets.js'
 import { call, createCluster, createProxy, getJSON, valkeyUrl, waitFor } from './cluster.js'
 
 const run = randomUUID().slice(0, 8)
@@ -92,6 +92,28 @@ test('many resets are logged as one warning, by reason', () => {
   log.flush()
   strictEqual(lines.length, kResetLogged + 2)
   strictEqual(lines.at(-1).objectKey, 'app/ns/x')
+})
+
+test('a burst of the same error is logged as its first entries and a count', () => {
+  const lines = []
+  const logger = { error: (context, message) => lines.push({ ...context, message }) }
+  const log = new BurstLog(logger, 'error', 'Cannot release the lease of a Durable Object.', count => `Cannot release the lease of ${count} more Durable Objects.`)
+
+  for (let i = 0; i < kResetLogged + 68; i++) {
+    log.add({ objectKey: `app/ns/${i}` })
+  }
+
+  strictEqual(lines.length, kResetLogged)
+  strictEqual(lines[0].objectKey, 'app/ns/0')
+  log.flush()
+  deepStrictEqual(lines.at(-1), { objects: 68, message: 'Cannot release the lease of 68 more Durable Objects.' })
+
+  // Nothing to sum up: nothing is logged, and the next window starts over
+  log.flush()
+  log.add({ objectKey: 'app/ns/next' })
+  strictEqual(lines.length, kResetLogged + 2)
+  log.flush()
+  strictEqual(lines.length, kResetLogged + 2)
 })
 
 test('a member which loses all its leases acknowledges nothing more, and its objects are read elsewhere with their last writes', { skip }, async t => {

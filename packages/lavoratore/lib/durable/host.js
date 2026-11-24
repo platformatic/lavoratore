@@ -24,7 +24,7 @@ import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
-import { ResetLog, ResetQueue } from './resets.js'
+import { BurstLog, ResetLog, ResetQueue } from './resets.js'
 import { memberFeatures, namespacesInterval, ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
@@ -231,8 +231,8 @@ class HostGateway extends RpcTarget {
     return this.#host.pendingMember()
   }
 
-  moveObjects (keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief) {
-    return this.#host.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief })
+  moveObjects (keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief, active) {
+    return this.#host.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief, active })
   }
 
   loads () {
@@ -305,6 +305,7 @@ export class DurableObjectHost {
   // The objects which were reset and wait to be closed, see ResetQueue, and the log of the resets
   #resets
   #resetLog
+  #releaseLog
   #utilizationTimer
   #drainCutoff
   #waiterTimer
@@ -363,6 +364,7 @@ export class DurableObjectHost {
     this.#evicting = 0
     this.#resets = new ResetQueue()
     this.#resetLog = new ResetLog(logger)
+    this.#releaseLog = new BurstLog(logger, 'error', 'Cannot release the lease of a Durable Object.', count => `Cannot release the lease of ${count} more Durable Objects.`)
     this.#utilizationTimer = null
     this.#drainCutoff = null
     this.#waiterTimer = null
@@ -1361,6 +1363,7 @@ export class DurableObjectHost {
     // The objects which were reset do not wait for their turn anymore
     this.#resets.lift()
     this.#resetLog.flush()
+    this.#releaseLog.flush()
 
     // Let in-flight events, and calls forwarded to or from other members, complete, up to the lease duration
     const timeout = sleep(this.#config.leaseTtl, null, { ref: false })
@@ -1614,7 +1617,7 @@ export class DurableObjectHost {
   // being moved or evicted, are left alone. The rebalancer names itself as the owner of the rebalancing claim: no move
   // starts once it lost the claim, since another member plans from the current distribution then, and the moves not
   // started are counted as lost. Returns { requested, moved, refused, failed, skipped, lost }.
-  async moveObjects ({ keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false, relief = false }) {
+  async moveObjects ({ keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false, relief = false, active = null }) {
     if (!this.#cluster) {
       throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
     }
@@ -1641,15 +1644,21 @@ export class DurableObjectHost {
     // A move which makes room on this member, which is saturated: the objects it left out for lack of room go first,
     // then the ones in memory nobody uses, see selectRelief()
     const forRoom = relief === true && !limits.evacuation && !byLoad
-    const { selected, skipped, kept, inMemory = 0 } = forRoom
+    const { selected: wanted, skipped, kept, inMemory = 0 } = forRoom
       ? selectRelief({ owned, activity, recent, count, leftOut: await this.#leftOutMember(), activeObjects: limits.activeObjects })
       : byLoad
         ? selectByLoad({ owned, activity, recent, count, load, maxLoad: maxLoad ?? load, activeObjects: limits.activeObjects })
         : selectObjects({ owned, activity, recent, count, ...limits, cold, inactive: onlyInactive })
+    // active is the most objects in memory the request may move, see placement.rebalance.maxMovesPerRound: moving one
+    // restores it on its new member, while the others only change their placement, and many more of them can move.
+    // null is a request of a rebalancer which predates it, with no such limit.
+    let activeLeft = Number.isInteger(active) ? active : Infinity
+    const selected = wanted.filter(objectKey => !activity.has(objectKey) || activeLeft-- > 0)
     // The objects which moved to make room: the threads which left them out stop counting them
     const relieved = []
     // deferred counts the objects which stay because their new member restores too much already, see performMove()
-    const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0, deferred: 0, ...(byLoad ? { load: 0 } : {}), ...(onlyInactive ? { inMemory } : {}) }
+    // active counts, among the objects moved, the ones which were in memory
+    const result = { requested: count, moved: 0, active: 0, refused: 0, failed: 0, skipped, kept, lost: 0, deferred: 0, ...(byLoad ? { load: 0 } : {}), ...(onlyInactive ? { inMemory } : {}) }
     // The members other than the one asked which received objects, see below: the rebalancer planned without them
     const others = new Set()
     // Whether the objects in memory can be left in place: then their activity is read again as each move begins
@@ -1765,6 +1774,10 @@ export class DurableObjectHost {
           if (outcome.outcome === 'moved') {
             result.moved++
 
+            if (move.prepare) {
+              result.active++
+            }
+
             if (forRoom) {
               relieved.push(objectKey)
             }
@@ -1803,9 +1816,9 @@ export class DurableObjectHost {
 
   // Asks a member to move objects away, see moveObjects(): this member directly, another one through its gateway. For
   // the rebalancer, in this thread or in lavoratore-caposquadra. Returns { moved, refused, failed, lost }.
-  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false, relief = false }) {
+  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false, relief = false, active = null }) {
     if (from === this.#memberId) {
-      return this.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief })
+      return this.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief, active })
     }
 
     const member = await this.#registry.getMember(from)
@@ -1814,7 +1827,7 @@ export class DurableObjectHost {
       return { requested: count, moved: 0, refused: count, failed: 0, skipped: 0, kept: 0, lost: 0 }
     }
 
-    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief)
+    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief, active)
   }
 
   // The load of the objects in memory in this thread, by namespace key: { [keyId]: cores }, see Instance.sampleLoad()
@@ -2970,7 +2983,11 @@ export class DurableObjectHost {
     try {
       await this.#registry.releaseLease(objectKey, this.#owner)
     } catch (err) {
-      this.#logger[lost ? 'debug' : 'error']({ err: ensureLoggableError(err), objectKey }, 'Cannot release the lease of a Durable Object.')
+      if (lost) {
+        this.#logger.debug({ err: ensureLoggableError(err), objectKey }, 'Cannot release the lease of a Durable Object.')
+      } else {
+        this.#releaseLog.add({ err: ensureLoggableError(err), objectKey })
+      }
     }
   }
 

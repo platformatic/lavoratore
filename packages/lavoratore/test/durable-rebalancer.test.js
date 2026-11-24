@@ -77,19 +77,19 @@ test('a round asks the sources for the moves the policy plans', async () => {
     }
   })
 
-  deepStrictEqual(await rebalancer.round(), { status: 'moved', members: 2, planned: 4, moved: 3, refused: 1, failed: 0, kept: 0, deferred: 0, relieved: 0 })
+  deepStrictEqual(await rebalancer.round(), { status: 'moved', members: 2, planned: 4, moved: 3, refused: 1, failed: 0, kept: 0, deferred: 0, relieved: 0, unavailable: 0 })
   // The moves say whether they evacuate a member or balance two, for placement.rebalance.activeObjects
-  deepStrictEqual(requests, [{ from: 'a', to: 'b', keyId: 'ns', count: 4, evacuation: false, owner: requests[0].owner }])
+  deepStrictEqual(requests, [{ from: 'a', to: 'b', keyId: 'ns', count: 4, evacuation: false, active: 20, owner: requests[0].owner }])
   strictEqual(typeof requests[0].owner, 'string')
   strictEqual(registry.claims, 1)
 
   // The active objects a source left in place are counted, and a source which predates the count reports none
   const keeping = new Rebalancer({ registry, logger, options, requestMoves: async move => ({ moved: 1, refused: 0, failed: 0, kept: move.count - 1, lost: 0 }) })
-  deepStrictEqual(await keeping.round(), { status: 'moved', members: 2, planned: 4, moved: 1, refused: 0, failed: 0, kept: 3, deferred: 0, relieved: 0 })
+  deepStrictEqual(await keeping.round(), { status: 'moved', members: 2, planned: 4, moved: 1, refused: 0, failed: 0, kept: 3, deferred: 0, relieved: 0, unavailable: 0 })
 
   // A source which cannot be asked counts its moves as failed
   const failing = new Rebalancer({ registry, logger, options, requestMoves: async () => { throw new Error('boom') } })
-  deepStrictEqual(await failing.round(), { status: 'moved', members: 2, planned: 4, moved: 0, refused: 0, failed: 4, kept: 0, deferred: 0, relieved: 0 })
+  deepStrictEqual(await failing.round(), { status: 'moved', members: 2, planned: 4, moved: 0, refused: 0, failed: 4, kept: 0, deferred: 0, relieved: 0, unavailable: 0 })
 })
 
 test('a namespace with protected objects does not consume every round', async () => {
@@ -115,7 +115,7 @@ test('a round which loses its claim stops asking for moves', async () => {
   const requests = []
   const rebalancer = new Rebalancer({ registry, logger, options, requestMoves: async move => { requests.push(move); return { moved: move.count, refused: 0, failed: 0, lost: 0 } } })
 
-  deepStrictEqual(await rebalancer.round(), { status: 'lost', members: 2, planned: 8, moved: 4, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0 })
+  deepStrictEqual(await rebalancer.round(), { status: 'lost', members: 2, planned: 8, moved: 4, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0, unavailable: 0 })
   strictEqual(requests.length, 1)
   strictEqual(typeof requests[0].owner, 'string')
 })
@@ -127,7 +127,7 @@ test('the claim is renewed while a source moves its objects, and a round stops w
   const requests = []
   const kept = new Rebalancer({ registry: slow, logger, options: { ...options, interval: 300 }, requestMoves: async move => { requests.push(move); await sleep(500); return { moved: move.count, refused: 0, failed: 0, lost: 0 } } })
 
-  deepStrictEqual(await kept.round(), { status: 'moved', members: 2, planned: 8, moved: 8, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0 })
+  deepStrictEqual(await kept.round(), { status: 'moved', members: 2, planned: 8, moved: 8, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0, unavailable: 0 })
   strictEqual(requests.length, 2)
   ok(slow.renewals >= 6, `The claim was renewed ${slow.renewals} times only`)
 
@@ -136,12 +136,12 @@ test('the claim is renewed while a source moves its objects, and a round stops w
   requests.length = 0
   const stopped = new Rebalancer({ registry: lost, logger, options: { ...options, interval: 300 }, requestMoves: async move => { requests.push(move); await sleep(500); return { moved: move.count, refused: 0, failed: 0, lost: 0 } } })
 
-  deepStrictEqual(await stopped.round(), { status: 'lost', members: 2, planned: 4, moved: 4, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0 })
+  deepStrictEqual(await stopped.round(), { status: 'lost', members: 2, planned: 4, moved: 4, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0, unavailable: 0 })
   strictEqual(requests.length, 1)
 
   // A source which found the claim lost reports the moves it did not make: the round stops too
   const reported = new Rebalancer({ registry: fakeRegistry(members), logger, options, requestMoves: async move => ({ moved: 1, refused: 0, failed: 0, lost: move.count - 1 }) })
-  deepStrictEqual(await reported.round(), { status: 'lost', members: 2, planned: 4, moved: 1, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0 })
+  deepStrictEqual(await reported.round(), { status: 'lost', members: 2, planned: 4, moved: 1, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 0, unavailable: 0 })
 })
 
 test('a round is skipped by followers, without the index, with few members, when another member rebalances, and when nothing is to move', async () => {
@@ -200,10 +200,10 @@ test('with the "load" policy a round asks the members for their load, and leaves
 
   // a gives half of its load to b, the mean of the two which reported theirs; nothing goes to c, which only looks idle
   strictEqual(requests.length, 1)
-  deepStrictEqual({ ...requests[0], load: undefined, maxLoad: undefined, owner: undefined }, { from: 'a', to: 'b', keyId: 'ns', count: 4, evacuation: false, load: undefined, maxLoad: undefined, owner: undefined })
+  deepStrictEqual({ ...requests[0], load: undefined, maxLoad: undefined, owner: undefined }, { from: 'a', to: 'b', keyId: 'ns', count: 4, evacuation: false, load: undefined, maxLoad: undefined, owner: undefined, active: 20 })
   ok(requests[0].maxLoad >= requests[0].load)
   ok(Math.abs(requests[0].load - 0.4) < 1e-9, `${requests[0].load}`)
-  deepStrictEqual({ ...result, plannedLoad: undefined }, { status: 'moved', members: 3, planned: 4, moved: 1, refused: 0, failed: 0, kept: 1, deferred: 0, relieved: 0, plannedLoad: undefined, movedLoad: 0.3, unplanned: { load: 0, count: 0 }, inMemory: 0, utilization: { a: 0.1, b: 0.1, c: 0.1 } })
+  deepStrictEqual({ ...result, plannedLoad: undefined }, { status: 'moved', members: 3, planned: 4, moved: 1, refused: 0, failed: 0, kept: 1, deferred: 0, relieved: 0, unavailable: 0, plannedLoad: undefined, movedLoad: 0.3, unplanned: { load: 0, count: 0 }, inMemory: 0, utilization: { a: 0.1, b: 0.1, c: 0.1 } })
 
   // The policy cannot run without a way to ask
   throws(() => new Rebalancer({ registry, logger, options: { ...options, policy: 'load' }, requestMoves: async () => {} }), TypeError)
@@ -426,10 +426,42 @@ test('a round moves the objects a saturated member gives to the members with roo
     { from: 'a', to: 'c', count: 30, relief: true, evacuation: false }
   ])
   // 30 objects, with 2 moves per round: these have their own limit
-  deepStrictEqual(result, { status: 'moved', members: 5, planned: 30, moved: 30, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 30 })
+  deepStrictEqual(result, { status: 'moved', members: 5, planned: 30, moved: 30, refused: 0, failed: 0, kept: 0, deferred: 0, relieved: 30, unavailable: 0 })
 
   // At most maxReliefMovesPerRound of them
   requests.length = 0
   const limited = new Rebalancer({ registry, logger, options: { ...options, maxReliefMovesPerRound: 7 }, requestMoves: async move => { requests.push(move); return { moved: move.count, refused: 0, failed: 0, lost: 0 } } })
   strictEqual((await limited.round()).relieved, 7)
+})
+
+test('a round moves many more objects which are not in memory than objects in memory', async () => {
+  const requests = []
+  // b just joined: by number it should receive 500 objects of a, within the tolerance 400
+  const members = { a: { objects: { ns: 1000 }, features: ['owned-index', 'inactive-moves', 'active-limit'] }, b: { objects: {} } }
+  // The source has 150 objects which are not in memory, and gives no more of the others than it is allowed
+  const source = idle => async move => {
+    requests.push(move)
+    const inactive = Math.min(move.count, idle)
+    const active = Math.min(move.count - inactive, move.active ?? Infinity)
+    return { moved: inactive + active, active, refused: 0, failed: 0, lost: 0 }
+  }
+
+  const round = (extra, requestMoves, registry = fakeRegistry(members)) => new Rebalancer({ registry, logger, options: { ...options, ...extra }, requestMoves }).round()
+
+  // 200 objects in all, of which 20 in memory at most
+  let result = await round({ maxInactiveMovesPerRound: 200 }, source(150))
+  deepStrictEqual(requests.map(({ count, active }) => ({ count, active })), [{ count: 200, active: 20 }])
+  deepStrictEqual({ moved: result.moved, planned: result.planned, unavailable: result.unavailable }, { moved: 170, planned: 200, unavailable: 30 })
+
+  // Without the setting a round moves maxMovesPerRound objects in all, as it did
+  requests.length = 0
+  result = await round({}, source(150))
+  deepStrictEqual(requests.map(({ count, active }) => ({ count, active })), [{ count: 20, active: 20 }])
+  strictEqual(result.moved, 20)
+
+  // A source of a version before the limit is asked for no more objects than may be in memory
+  requests.length = 0
+  result = await round({ maxInactiveMovesPerRound: 200 }, source(150), fakeRegistry({ a: { objects: { ns: 1000 } }, b: { objects: {} } }))
+  deepStrictEqual(requests.map(({ count }) => count), [20])
+  strictEqual(result.moved, 20)
 })

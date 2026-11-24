@@ -265,10 +265,12 @@ export function validate ({ tolerance, maxMovesPerRound, round }, policy) {
 }
 
 export function plan (members, options = {}) {
-  const { tolerance, maxMovesPerRound, maxReliefMovesPerRound, busyUtilization, round } = { ...defaults, ...options }
+  const { tolerance, maxMovesPerRound, maxPlannedMoves = maxMovesPerRound, maxReliefMovesPerRound, busyUtilization, round } = { ...defaults, ...options }
   validate({ tolerance, maxMovesPerRound, round }, 'even')
 
-  const state = createPlan(members, { maxMovesPerRound, round })
+  // maxPlannedMoves, when the rebalancer gives it, is what the round may move with the objects which are not in memory,
+  // see Rebalancer: the moves are planned up to it, and the rebalancer counts the objects in memory as they move
+  const state = createPlan(members, { maxMovesPerRound: Math.max(maxPlannedMoves, maxMovesPerRound), round })
   planEvacuation(state)
   planRelief(state, { maxReliefMovesPerRound, busyUtilization })
   planBalance(state, tolerance)
