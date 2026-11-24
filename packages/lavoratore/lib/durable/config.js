@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { defaultCaposquadra } from './caposquadra.js'
 import { exportsDeclaration, migrationsDeclaration, planCatalog } from './catalog.js'
 import { createApplicationKey, defaultSecret, namespaceKeyId } from './ids.js'
-import { kMemoryInterval } from './memory.js'
+import { kMemoryInterval, kPressureCalm, kPressureFloor, kPressureMargin, kPressurePeakChecks, kPressureStep } from './memory.js'
 
 export const defaultStoragePath = '.lavoratore/durable-objects'
 
@@ -358,6 +358,12 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
     memory: {
       maxObjects: options.memory?.maxObjects ?? null,
       pressure: options.memory?.pressure === undefined ? 0.8 : options.memory.pressure,
+      limit: options.memory?.limit ?? null,
+      step: options.memory?.step ?? kPressureStep,
+      margin: options.memory?.margin ?? kPressureMargin,
+      minObjects: options.memory?.minObjects ?? kPressureFloor,
+      calmChecks: options.memory?.calmChecks ?? kPressureCalm,
+      peakChecks: options.memory?.peakChecks ?? kPressurePeakChecks,
       checkInterval: options.memory?.checkInterval ?? kMemoryInterval
     },
     leaseTtl: options.placement?.leaseTtl ?? 10000,

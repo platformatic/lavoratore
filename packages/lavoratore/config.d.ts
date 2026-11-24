@@ -1445,9 +1445,33 @@ export interface PlatformaticLavoratoreConfig {
          */
         maxObjects?: number | null;
         /**
-         * Fraction of the memory limit of the container above which the Watt instance is under memory pressure: each thread then keeps a tenth fewer objects than it holds, and again while its memory keeps growing. null disables it, and so does a container without a memory limit.
+         * Fraction of the memory limit above which the Watt instance is under memory pressure: each thread then keeps a tenth fewer objects than it holds, and again while its memory keeps growing. null disables it.
          */
         pressure?: number | null;
+        /**
+         * Memory limit of the Watt instance, in bytes, for the memory pressure. Default: the limit of the container, or the total memory of the machine where there is none, as in local development or on macOS: the resident set of the process is then compared with it. In a container the lower of this and its limit applies.
+         */
+        limit?: number | null;
+        /**
+         * Fraction of the objects a thread holds by which its cap is lowered under memory pressure, and raised again later.
+         */
+        step?: number;
+        /**
+         * Fraction of the memory limit the memory must grow by, above the level the cap was last lowered at, before the cap is lowered again.
+         */
+        margin?: number;
+        /**
+         * Objects a thread always keeps under memory pressure.
+         */
+        minObjects?: number;
+        /**
+         * Reads of the memory in a row without a new high after which the cap set under memory pressure is raised by one step.
+         */
+        calmChecks?: number;
+        /**
+         * Reads of the memory the cap is raised or removed on: their highest value counts, over this many reads at least and twice as many at most.
+         */
+        peakChecks?: number;
         /**
          * Milliseconds between two reads of the memory.
          */

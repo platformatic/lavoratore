@@ -341,7 +341,7 @@ export class DurableObjectHost {
     this.#waiters = new Map()
     this.#sampler = new UtilizationSampler()
     this.#utilization = { value: null, at: 0 }
-    this.#memory = new MemoryGovernor(config.memory)
+    this.#memory = new MemoryGovernor({ ...config.memory, logger })
     this.#evicting = 0
     this.#utilizationTimer = null
     this.#drainCutoff = null

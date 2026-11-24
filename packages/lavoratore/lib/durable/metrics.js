@@ -45,7 +45,7 @@ export function createMetrics (prometheus) {
 
   metric(client.Gauge, {
     name: 'lavoratore_do_memory_utilization',
-    help: 'Memory of the Watt instance as a fraction of the limit of its container, as last read by this thread. Missing without a limit.',
+    help: 'Memory the Watt instance uses and does not give back, as a fraction of its memory limit, as last read by this thread: without what the kernel keeps for it, which counts for raising the cap on the objects. Missing without a limit.',
     collect () {
       const { ratio } = getMemory()
 
