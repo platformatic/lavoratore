@@ -86,6 +86,27 @@ export function selectObjects ({ owned, activity, recent, count, evacuation = tr
   return { selected, skipped: owned.length - candidates.length, kept: wanted.length - selected.length }
 }
 
+// The choice of the objects a saturated member moves away to make room, see docs/design/saturation-relief.md: leftOut
+// is the Set of the objects it left out for lack of room, i.e. evicted to make room or refused. They go first, since
+// they are the ones its clients wait for and only their placement moves; then the objects in memory nobody uses, the
+// least recently used first, which leave room for the others. The objects in use stay, as activeObjects says, and the
+// other objects which are not in memory are not candidates: moving them makes no room.
+//
+// Returns { selected, skipped, kept } as selectObjects().
+export function selectRelief ({ owned, activity, recent, count, leftOut, activeObjects = 'idle' }) {
+  const candidates = owned.filter(objectKey => !recent.has(objectKey) && !activity.get(objectKey)?.moving && (activity.has(objectKey) || leftOut.has(objectKey)))
+
+  candidates.sort((a, b) => {
+    return rankOf(activity, a) - rankOf(activity, b) || (activity.get(a)?.lastUsed ?? 0) - (activity.get(b)?.lastUsed ?? 0) || a.localeCompare(b)
+  })
+
+  const highest = highestRank({ evacuation: false, activeObjects })
+  const wanted = candidates.slice(0, count)
+  const selected = wanted.filter(objectKey => rankOf(activity, objectKey) <= highest)
+
+  return { selected, skipped: owned.length - candidates.length, kept: wanted.length - selected.length }
+}
+
 // The choice of the objects a member moves to give away some of its load, for the "load" policy: load is the load to
 // give, in cores, maxLoad the most it may give, and count the most objects to move for it. Only the objects in memory
 // have a load, so the others are not candidates. The most loaded ones which fit in what is left to give go first.

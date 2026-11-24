@@ -181,6 +181,7 @@ export const durableObjects = {
             interval: { description: 'Milliseconds between two rounds of moves.', type: 'integer', minimum: 100, default: 30000 },
             tolerance: { description: 'The share of the mean number of objects per instance within which the instances are left alone.', type: 'number', minimum: 0, default: 0.2 },
             maxMovesPerRound: { description: 'The objects moved per round, for all the classes together.', type: 'integer', minimum: 1, default: 20 },
+            maxReliefMovesPerRound: { description: 'The objects moved per round, on top of "maxMovesPerRound", from the Watt instances which are saturated, i.e. hold as many objects as they may, to the ones with room.', type: 'integer', minimum: 1, default: 100 },
             minMembers: { description: 'The number of live instances below which nothing is rebalanced.', type: 'integer', minimum: 1, default: 2 },
             cooldown: { description: 'Milliseconds after a move during which the object is not moved again by the rebalancer.', type: 'integer', minimum: 0, default: 300000 },
             minLoad: { description: 'With the "load" policy, the difference of load between two instances, in cores, below which they are left alone.', type: 'number', minimum: 0, default: 0.05 },

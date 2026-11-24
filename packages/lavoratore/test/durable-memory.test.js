@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { resolveDurableObjectsConfig, resolveLimits } from '../lib/durable/config.js'
 import { Instance } from '../lib/durable/instance.js'
-import { cgroupFolder, createMemoryReader, kPressureCalm, kPressurePeakChecks, kSaturationObjects, kSaturationThreshold, kSaturationWindow, MemoryGovernor, readCgroupMemory, Saturation } from '../lib/durable/memory.js'
+import { cgroupFolder, createMemoryReader, kPressureCalm, kPressurePeakChecks, kSaturationObjects, kSaturationThreshold, kSaturationWindow, MemoryGovernor, readCgroupMemory, Saturation, kPressureMaxAge, memberPressure, threadPressure } from '../lib/durable/memory.js'
 import { createMetrics } from '../lib/durable/metrics.js'
 import { createRuntime } from './helper.js'
 
@@ -539,6 +539,30 @@ test('the saturation counts the objects which are missing, not the events', () =
   const resolve = memory => resolveDurableObjectsConfig({ application: 'app', applications: [], root: tmpdir(), wrangler: {}, options: { memory } }).memory.saturation
   deepStrictEqual(resolve(undefined), { threshold: 0.9, window: 60000, maxObjects: 10000 })
   deepStrictEqual(resolve({ saturation: { threshold: 0.7 } }), { threshold: 0.7, window: 60000, maxObjects: 10000 })
+})
+
+test('a thread tells what it gives when it is saturated, and its room otherwise', () => {
+  const held = { ns: 90, other: 30 }
+
+  // Nothing bounds its objects
+  deepStrictEqual(threadPressure({ cap: null, saturation: 0, threshold: 0.9, held, leftOut: [] }), { give: {}, room: null })
+
+  // Under the threshold: room up to a tenth under it, i.e. 0.8 of the cap
+  deepStrictEqual(threadPressure({ cap: 200, saturation: 0.6, threshold: 0.9, held, leftOut: [] }), { give: {}, room: 40 })
+  deepStrictEqual(threadPressure({ cap: 140, saturation: 0.86, threshold: 0.9, held, leftOut: [] }), { give: {}, room: 0 })
+
+  // Saturated: the objects left out, and what it holds above 0.8 of the cap, by the objects of each namespace
+  deepStrictEqual(threadPressure({ cap: 120, saturation: 1.02, threshold: 0.9, held, leftOut: ['app/ns/a', 'app/ns/b', 'app/other/c'] }), { give: { ns: 20, other: 7 }, room: 0 })
+  deepStrictEqual(threadPressure({ cap: 130, saturation: 0.92, threshold: 0.9, held, leftOut: [] }), { give: { ns: 12, other: 4 }, room: 0 })
+
+  // A member: what its threads give, or the room of the one with the least for each of them
+  const now = 100000
+  deepStrictEqual(memberPressure([{ give: {}, room: 40, at: now }, { give: {}, room: 10, at: now - 1000 }], now), { give: {}, room: 20 })
+  deepStrictEqual(memberPressure([{ give: { ns: 3 }, room: 0, at: now }, { give: { ns: 2, other: 1 }, room: 0, at: now }, { give: {}, room: 50, at: now }], now), { give: { ns: 5, other: 1 }, room: 0 })
+  deepStrictEqual(memberPressure([{ give: {}, room: null, at: now }, { give: {}, room: null, at: now }], now), { give: {}, room: Infinity })
+  // Not known when no thread told lately
+  strictEqual(memberPressure([], now), null)
+  strictEqual(memberPressure([null, { give: {}, room: 5, at: now - kPressureMaxAge - 1 }], now), null)
 })
 
 test('the gauges of the memory have no sample when there is nothing to report', async () => {

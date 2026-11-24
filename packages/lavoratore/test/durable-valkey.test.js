@@ -388,6 +388,29 @@ test('Valkey leases follow the placement of the objects', { skip }, async t => {
   deepStrictEqual(await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000, 'a'), { misrouted: true })
 })
 
+test('the threads of a member tell the room of their objects, which the rebalancer reads for the member', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const [a, b] = [createRegistry(t, { keyPrefix }), createRegistry(t, { keyPrefix })]
+  const now = Date.now()
+
+  // A member which tells nothing, as one of a version before
+  strictEqual(await a.getPressure('m'), null)
+
+  // Each thread writes its own, from its own connection
+  await a.setPressure('m', 1, { give: {}, room: 30 }, now)
+  await b.setPressure('m', 2, { give: {}, room: 12 }, now)
+  deepStrictEqual(await a.getPressure('m', now), { give: {}, room: 24 })
+  strictEqual(await a.getPressure('other', now), null)
+
+  // A saturated thread makes the member one which gives, with no room
+  await b.setPressure('m', 2, { give: { ns: 7 }, room: 0 }, now + 1000)
+  deepStrictEqual(await a.getPressure('m', now + 1000), { give: { ns: 7 }, room: 0 })
+
+  // What a thread told long ago is not counted, e.g. one which stopped
+  deepStrictEqual(await a.getPressure('m', now + 20500), { give: { ns: 7 }, room: 0 })
+  strictEqual(await a.getPressure('m', now + 60000), null)
+})
+
 test('Valkey indexes the objects placed on each member', { skip }, async t => {
   const keyPrefix = `lavoratore-test-${randomUUID()}`
   const [a, b] = [createRegistry(t, { keyPrefix }), createRegistry(t, { keyPrefix })]

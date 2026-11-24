@@ -8,13 +8,13 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { threadId } from 'node:worker_threads'
 import { PortAdapter } from '../port.js'
 import { Rebalancer } from './balance/rebalancer.js'
-import { isCold, isMovable, selectByLoad, selectObjects } from './balance/select.js'
+import { isCold, isMovable, selectByLoad, selectObjects, selectRelief } from './balance/select.js'
 import { kUtilizationInterval, kUtilizationStaleIntervals, memberUtilization, UtilizationSampler } from './utilization.js'
 import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from './caposquadra.js'
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
 import { classDeleted, kOwnershipLost, kReservationExpired, misrouted, notOwner, overloaded, ownershipLost, unavailable } from './errors.js'
-import { MemoryGovernor, Saturation } from './memory.js'
+import { kPressureInterval, MemoryGovernor, Saturation, threadPressure } from './memory.js'
 import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
@@ -62,6 +62,9 @@ export const kUtilizationMessage = 'plt:lavoratore:durable-objects:utilization'
 export const kMemberUtilizationMessage = 'plt:lavoratore:durable-objects:member-utilization'
 // The objects active in a thread, with their activity, for the choice of the objects to move
 export const kInstancesMessage = 'plt:lavoratore:durable-objects:instances'
+// The objects a thread left out for lack of room, see Saturation, and those of them which moved to another member
+export const kLeftOutMessage = 'plt:lavoratore:durable-objects:left-out'
+export const kForgetLeftOutMessage = 'plt:lavoratore:durable-objects:forget-left-out'
 // Promotes a staged deployment: from then on the member receives objects
 export const kPromoteMessage = 'plt:lavoratore:promote'
 // Lists the objects of this member, see DurableObjectHost.listObjects()
@@ -228,8 +231,8 @@ class HostGateway extends RpcTarget {
     return this.#host.pendingMember()
   }
 
-  moveObjects (keyId, count, to, owner, evacuation, load, maxLoad, inactive) {
-    return this.#host.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive })
+  moveObjects (keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief) {
+    return this.#host.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief })
   }
 
   loads () {
@@ -294,6 +297,8 @@ export class DurableObjectHost {
   // The saturation of this thread, see Saturation in memory.js, and its last value
   #saturation
   #saturated
+  // When this thread last published its pressure, see #publishPressure()
+  #pressureAt
   #memoryTimer
   // The objects being evicted, which are still in #instances until they are closed
   #evicting
@@ -354,6 +359,7 @@ export class DurableObjectHost {
     this.#memory = new MemoryGovernor({ ...config.memory, logger })
     this.#saturation = new Saturation(config.memory.saturation)
     this.#saturated = 0
+    this.#pressureAt = 0
     this.#evicting = 0
     this.#resets = new ResetQueue()
     this.#resetLog = new ResetLog(logger)
@@ -485,6 +491,8 @@ export class DurableObjectHost {
         this.#utilizationTimer.unref()
       }
       messaging.handle(kInstancesMessage, ({ objectKey }) => this.#instancesHere(objectKey))
+      messaging.handle(kLeftOutMessage, () => this.#saturation.missing())
+      messaging.handle(kForgetLeftOutMessage, ({ objectKeys }) => this.#forgetLeftOutHere(objectKeys))
       messaging.handle(kPromoteMessage, message => this.promote(message ?? {}))
       messaging.handle(kResumeMessage, () => this.resumeMember())
       messaging.handle(kStopDrainMessage, () => this.#stopDrain())
@@ -1606,7 +1614,7 @@ export class DurableObjectHost {
   // being moved or evicted, are left alone. The rebalancer names itself as the owner of the rebalancing claim: no move
   // starts once it lost the claim, since another member plans from the current distribution then, and the moves not
   // started are counted as lost. Returns { requested, moved, refused, failed, skipped, lost }.
-  async moveObjects ({ keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false }) {
+  async moveObjects ({ keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false, relief = false }) {
     if (!this.#cluster) {
       throw new Error('Durable Objects can only be moved between Watt instances with the "coordinator" placement.')
     }
@@ -1630,9 +1638,16 @@ export class DurableObjectHost {
     // A move to a member which is busy, or whose utilization is not known, gives only the objects which are not in
     // memory, see docs/design/busy-members.md: inMemory counts those which stay for being in memory
     const onlyInactive = inactive === true && !limits.evacuation && !byLoad
-    const { selected, skipped, kept, inMemory = 0 } = byLoad
-      ? selectByLoad({ owned, activity, recent, count, load, maxLoad: maxLoad ?? load, activeObjects: limits.activeObjects })
-      : selectObjects({ owned, activity, recent, count, ...limits, cold, inactive: onlyInactive })
+    // A move which makes room on this member, which is saturated: the objects it left out for lack of room go first,
+    // then the ones in memory nobody uses, see selectRelief()
+    const forRoom = relief === true && !limits.evacuation && !byLoad
+    const { selected, skipped, kept, inMemory = 0 } = forRoom
+      ? selectRelief({ owned, activity, recent, count, leftOut: await this.#leftOutMember(), activeObjects: limits.activeObjects })
+      : byLoad
+        ? selectByLoad({ owned, activity, recent, count, load, maxLoad: maxLoad ?? load, activeObjects: limits.activeObjects })
+        : selectObjects({ owned, activity, recent, count, ...limits, cold, inactive: onlyInactive })
+    // The objects which moved to make room: the threads which left them out stop counting them
+    const relieved = []
     // deferred counts the objects which stay because their new member restores too much already, see performMove()
     const result = { requested: count, moved: 0, refused: 0, failed: 0, skipped, kept, lost: 0, deferred: 0, ...(byLoad ? { load: 0 } : {}), ...(onlyInactive ? { inMemory } : {}) }
     // The members other than the one asked which received objects, see below: the rebalancer planned without them
@@ -1750,6 +1765,10 @@ export class DurableObjectHost {
           if (outcome.outcome === 'moved') {
             result.moved++
 
+            if (forRoom) {
+              relieved.push(objectKey)
+            }
+
             if (outcome.to !== to) {
               others.add(outcome.to)
             }
@@ -1771,6 +1790,10 @@ export class DurableObjectHost {
 
     await Promise.all(Array.from({ length: Math.min(4, selected.length) }, worker))
 
+    if (relieved.length > 0) {
+      await this.#forgetLeftOut(relieved)
+    }
+
     if (others.size > 0) {
       result.others = Array.from(others)
     }
@@ -1780,9 +1803,9 @@ export class DurableObjectHost {
 
   // Asks a member to move objects away, see moveObjects(): this member directly, another one through its gateway. For
   // the rebalancer, in this thread or in lavoratore-caposquadra. Returns { moved, refused, failed, lost }.
-  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false }) {
+  async requestMoves ({ from, keyId, count, to, owner = null, evacuation = true, load = null, maxLoad = null, inactive = false, relief = false }) {
     if (from === this.#memberId) {
-      return this.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive })
+      return this.moveObjects({ keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief })
     }
 
     const member = await this.#registry.getMember(from)
@@ -1791,7 +1814,7 @@ export class DurableObjectHost {
       return { requested: count, moved: 0, refused: count, failed: 0, skipped: 0, kept: 0, lost: 0 }
     }
 
-    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation, load, maxLoad, inactive)
+    return this.#cluster.moveObjects(member, keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief)
   }
 
   // The load of the objects in memory in this thread, by namespace key: { [keyId]: cores }, see Instance.sampleLoad()
@@ -1905,6 +1928,51 @@ export class DurableObjectHost {
       }
     }
     return instances
+  }
+
+  // The objects the threads of this member left out for lack of room, see Saturation, as a Set of their keys
+  async #leftOutMember () {
+    const messaging = getMessaging()
+    const leftOut = new Set(this.#saturation.missing())
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      const affinity = affinityFor(messaging, this.#application, worker)
+
+      for (const objectKey of await messaging.send(this.#application, kLeftOutMessage, {}, { affinity })) {
+        leftOut.add(objectKey)
+      }
+    }
+
+    return leftOut
+  }
+
+  #forgetLeftOutHere (objectKeys) {
+    for (const objectKey of objectKeys) {
+      this.#saturation.kept(objectKey)
+    }
+  }
+
+  // The objects moved to another member are not left out anymore, in whichever thread counted them: the saturation of
+  // this member goes down at once, and not when they are forgotten, a minute later
+  async #forgetLeftOut (objectKeys) {
+    const messaging = getMessaging()
+    this.#forgetLeftOutHere(objectKeys)
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      try {
+        await messaging.send(this.#application, kForgetLeftOutMessage, { objectKeys }, { affinity: affinityFor(messaging, this.#application, worker) })
+      } catch (err) {
+        this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot tell a thread the Durable Objects which moved to make room.')
+      }
+    }
   }
 
   // Query a single key when rechecking a move. Only the initial selection needs every object's activity.
@@ -2552,12 +2620,38 @@ export class DurableObjectHost {
     this.#reportSaturation(cap)
   }
 
+  // Tells the rebalancer the room of the objects of this thread, every kPressureInterval: what it wants on another
+  // member when it is saturated, and how many objects it can receive otherwise, see threadPressure(). The rebalancer
+  // moves the first to the members which have the second, see docs/design/saturation-relief.md.
+  #publishPressure (cap) {
+    const now = Date.now()
+
+    if (!this.#cluster || now - this.#pressureAt < kPressureInterval) {
+      return
+    }
+
+    this.#pressureAt = now
+    const held = {}
+
+    for (const objectKey of this.#instances.keys()) {
+      const keyId = objectKey.split('/')[1]
+      held[keyId] = (held[keyId] ?? 0) + 1
+    }
+
+    const pressure = threadPressure({ cap, saturation: this.#saturated, threshold: this.#config.memory.saturation.threshold, held, leftOut: this.#saturation.missing() })
+
+    this.#registry.setPressure(this.#memberId, threadId, pressure, now).catch(err => {
+      this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot publish the room of the Durable Objects of this thread.')
+    })
+  }
+
   // Sends the saturation of this thread to Watt as a health signal, see Saturation in memory.js. ICC scales the
   // application up on it: it cannot see the memory of the objects otherwise, which is outside the heap of JavaScript.
   // A thread which never had a cap sends nothing. Outside Watt there is nobody to send it to.
   #reportSaturation (cap) {
     const previous = this.#saturated
     this.#saturated = this.#saturation.value(this.#held, cap)
+    this.#publishPressure(cap)
 
     if (cap === null && previous === 0) {
       return

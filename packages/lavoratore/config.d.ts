@@ -1356,6 +1356,10 @@ export interface PlatformaticLavoratoreConfig {
            */
           maxMovesPerRound?: number;
           /**
+           * The objects moved per round, on top of "maxMovesPerRound", from the Watt instances which are saturated, i.e. hold as many objects as they may, to the ones with room.
+           */
+          maxReliefMovesPerRound?: number;
+          /**
            * The number of live instances below which nothing is rebalanced.
            */
           minMembers?: number;

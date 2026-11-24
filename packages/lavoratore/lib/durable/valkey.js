@@ -1,6 +1,7 @@
 import { ensureLoggableError } from '@platformatic/foundation'
 import { createStrategy, Member, Registry } from '@platformatic/coordinator'
 import { Redis } from 'iovalkey'
+import { kPressureMaxAge, memberPressure } from './memory.js'
 import { isRestricted } from './utilization.js'
 
 // Every script runs atomically, so leases, fencing tokens, claims and destinations never race
@@ -848,6 +849,31 @@ export class ValkeyRegistry {
     return this.#coordinator.listOwned(memberId)
   }
 
+  // Writes what a thread of a member tells about the room of its objects, { give, room }, see threadPressure(). Each
+  // thread writes its own, in a hash of the member which expires when no thread writes anymore.
+  async setPressure (memberId, thread, pressure, now = Date.now()) {
+    const key = this.#pressureKey(memberId)
+    await this.#redis.multi().hset(key, String(thread), JSON.stringify({ ...pressure, at: now })).pexpire(key, kPressureMaxAge * 3).exec()
+  }
+
+  // The pressure of a member, from the ones of its threads, see memberPressure(): null when it tells none, as a member
+  // of a version of Lavoratore before it
+  async getPressure (memberId, now = Date.now()) {
+    const threads = []
+
+    for (const value of Object.values(await this.#redis.hgetall(this.#pressureKey(memberId)))) {
+      try {
+        threads.push(JSON.parse(value))
+      } catch (err) {
+        // Not written by this version: the thread tells nothing
+        this.#logger?.debug({ err: ensureLoggableError(err), memberId }, 'Cannot read the pressure of a thread of a member.')
+        threads.push(null)
+      }
+    }
+
+    return memberPressure(threads, now)
+  }
+
   // The number of objects placed on a member, from its owned set
   countOwned (memberId) {
     return this.#redis.scard(this.#ownedKey(memberId))
@@ -1408,6 +1434,10 @@ export class ValkeyRegistry {
   // The record of a member, as @platformatic/coordinator keys it
   #memberKey (memberId) {
     return `${this.#prefix}:member:${memberId}`
+  }
+
+  #pressureKey (memberId) {
+    return `${this.#prefix}:do:pressure:${memberId}`
   }
 
   // The placement of an object, as @platformatic/coordinator keys it

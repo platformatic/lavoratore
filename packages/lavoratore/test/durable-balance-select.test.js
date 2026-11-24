@@ -1,6 +1,6 @@
 import { deepStrictEqual, strictEqual } from 'node:assert'
 import { test } from 'node:test'
-import { isMovable, selectObjects } from '../lib/durable/balance/select.js'
+import { isMovable, selectObjects, selectRelief } from '../lib/durable/balance/select.js'
 
 // Six objects of a member: two not in memory, two idle, one with an event in flight and one with an open WebSocket
 const owned = ['busy', 'evicted-b', 'idle-new', 'socket', 'evicted-a', 'idle-old']
@@ -68,4 +68,16 @@ test('an object is checked again as its move begins', () => {
   // An evacuation moves it whatever happened, and nothing moves an object being moved
   strictEqual(isMovable({ ...idle, inflight: 1, webSockets: 1 }, { evacuation: true, activeObjects: 'keep' }), true)
   strictEqual(isMovable({ ...idle, moving: true }, { evacuation: true, activeObjects: 'move' }), false)
+})
+
+test('to make room a member gives the objects it left out first, then the ones in memory nobody uses', () => {
+  const leftOut = new Set(['evicted-b'])
+  const relief = options => selectRelief({ owned, activity, recent: none, leftOut, ...options })
+
+  // evicted-a is not in memory and was not left out: moving it makes no room
+  deepStrictEqual(relief({ count: 10 }), { selected: ['evicted-b', 'idle-old', 'idle-new'], skipped: 1, kept: 2 })
+  deepStrictEqual(relief({ count: 2 }).selected, ['evicted-b', 'idle-old'])
+  deepStrictEqual(relief({ count: 10, activeObjects: 'keep' }).selected, ['evicted-b'])
+  deepStrictEqual(relief({ count: 10, activeObjects: 'move' }).selected.length, 5)
+  deepStrictEqual(selectRelief({ owned, activity, recent: new Set(['evicted-b']), leftOut, count: 1 }).selected, ['idle-old'])
 })

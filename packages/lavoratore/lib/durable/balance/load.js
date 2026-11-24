@@ -31,7 +31,7 @@
 // which keeps its busy objects thus leaves the moves of the round to the objects nobody uses, and one which gives them
 // is not asked for the same objects twice.
 import { isRestricted } from '../utilization.js'
-import { createPlan, defaults as evenDefaults, planBalance, planEvacuation, validate } from './even.js'
+import { createPlan, defaults as evenDefaults, planBalance, planEvacuation, validate, planRelief } from './even.js'
 
 export const defaults = { ...evenDefaults, minLoad: 0.05, maxObjectsPerLoadMove: 4, busyUtilization: 0.8 }
 
@@ -155,7 +155,7 @@ function planLoad (state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesP
 // restricted, and the moves by count to a restricted member from a source which cannot give only the objects which are
 // not in memory.
 export function plan (members, options = {}) {
-  const { tolerance, maxMovesPerRound, round, minLoad, maxObjectsPerLoadMove, busyUtilization, report = { load: 0, count: 0 } } = { ...defaults, ...options }
+  const { tolerance, maxMovesPerRound, maxReliefMovesPerRound, round, minLoad, maxObjectsPerLoadMove, busyUtilization, report = { load: 0, count: 0 } } = { ...defaults, ...options }
   validate({ tolerance, maxMovesPerRound, round }, 'load')
 
   if (!(minLoad >= 0) || !(Number.isInteger(maxObjectsPerLoadMove) && maxObjectsPerLoadMove > 0)) {
@@ -176,9 +176,10 @@ export function plan (members, options = {}) {
 
   const state = createPlan(members, { maxMovesPerRound, round })
   planEvacuation(state, { avoid: restricted })
+  planRelief(state, { maxReliefMovesPerRound, busyUtilization })
   // The members which receive the objects of an evacuation receive their load too, which nobody knows yet: they are
-  // given no more load in this round
-  const evacuated = new Set(state.moves().filter(move => move.evacuation).map(move => move.to))
+  // given no more load in this round. So are the ones which receive the objects a saturated member makes room with.
+  const evacuated = new Set(state.moves().filter(move => move.evacuation || move.relief).map(move => move.to))
   planLoad(state, { tolerance, minLoad, maxObjectsPerLoadMove, maxMovesPerRound, evacuated, restricted, busy, report })
   planBalance(state, tolerance, { cold: true, restricted, canGiveInactive: member => member.features?.includes('inactive-moves') === true, report })
 

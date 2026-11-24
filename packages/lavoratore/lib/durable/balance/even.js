@@ -1,3 +1,5 @@
+import { isRestricted } from '../utilization.js'
+
 // The "even" policy of the rebalancer, see docs/design/move-and-rebalance.md: it plans the moves which spread the objects
 // of each namespace evenly over the members which can receive them, preferring the newest deployment.
 //
@@ -21,7 +23,10 @@
 //
 // A namespace whose only eligible host is the member holding its objects is left alone. The policy chooses counts, not
 // objects: the source picks the objects to move, see Rebalancer.
-export const defaults = { tolerance: 0.2, maxMovesPerRound: 20, round: 0 }
+export const defaults = { tolerance: 0.2, maxMovesPerRound: 20, maxReliefMovesPerRound: 100, busyUtilization: 0.8, round: 0 }
+
+// The objects of one move of the pass which makes room, see planRelief()
+const kReliefTurn = 10
 
 function hosts (member, keyId) {
   return member.namespaces === null || member.namespaces === undefined || member.namespaces.includes(keyId)
@@ -134,6 +139,58 @@ export function planEvacuation (state, { avoid = null } = {}) {
   }
 }
 
+// The pass which makes room on the saturated members, after the evacuation and before any balance, see
+// docs/design/saturation-relief.md. Each member tells its pressure, { give, room }, see memberPressure(): give counts,
+// by namespace, the objects a saturated member wants elsewhere, i.e. the ones it left out for lack of room and the
+// ones it holds above the level it should come down to, and room how many objects a member can receive.
+//
+// A member which gives sends them to the targets of the namespace which have room, the one with the most first. A
+// target which is busy, or whose utilization is not known, receives none: these objects are in use. A member whose
+// pressure is not known, i.e. of a version before it, neither gives nor receives.
+//
+// The moves have their own limit for the round, maxReliefMovesPerRound: most of them move a placement and nothing
+// else, and they are what ends the evictions of the members which give.
+export function planRelief (state, { maxReliefMovesPerRound, busyUtilization }) {
+  let budget = maxReliefMovesPerRound
+  const room = new Map()
+
+  for (const member of state.members) {
+    if (member.pressure && !isRestricted(member.utilization, busyUtilization)) {
+      room.set(member.memberId, member.pressure.room ?? Infinity)
+    }
+  }
+
+  for (const { keyId, targets, targetIds, loads } of state.namespaces) {
+    // The members which are emptied give everything away already
+    const sources = state.members
+      .filter(member => targetIds.has(member.memberId) && member.pressure?.give?.[keyId] > 0)
+      .sort((a, b) => b.pressure.give[keyId] - a.pressure.give[keyId] || a.memberId.localeCompare(b.memberId))
+
+    for (const source of sources) {
+      let left = Math.min(source.pressure.give[keyId], loads.get(source.memberId))
+
+      while (budget > 0 && left > 0) {
+        const target = targets
+          .filter(member => member.memberId !== source.memberId && room.get(member.memberId) > 0)
+          .sort((a, b) => room.get(b.memberId) - room.get(a.memberId) || a.memberId.localeCompare(b.memberId))[0]
+
+        if (!target) {
+          break
+        }
+
+        // In turns of a few objects, so that the members with room fill up together
+        const count = Math.min(left, budget, room.get(target.memberId), kReliefTurn)
+        loads.set(source.memberId, loads.get(source.memberId) - count)
+        loads.set(target.memberId, loads.get(target.memberId) + count)
+        room.set(target.memberId, room.get(target.memberId) - count)
+        state.move(source.memberId, target.memberId, keyId, 'relief', count, false).relief = true
+        left -= count
+        budget -= count
+      }
+    }
+  }
+}
+
 // Pass 2: the targets even out their objects, counting what the first pass gives them. With cold, for the "load"
 // policy, the moves carry a load of zero: their sources give only the objects without load.
 //
@@ -141,7 +198,11 @@ export function planEvacuation (state, { avoid = null } = {}) {
 // still be work, so a move to one of them is inactive, i.e. its source gives only the objects which are not in memory,
 // whose move changes their placement and nothing else. A source which cannot do that, see canGiveInactive(member), is
 // not asked: the namespace is left for a round in which its member is not restricted, and report.count counts it.
+//
+// The members which are saturated, see planRelief(), receive nothing here: they are giving objects away to make room.
 export function planBalance (state, tolerance, { cold = false, restricted = null, canGiveInactive = () => true, report = null } = {}) {
+  const saturated = new Set(state.members.filter(member => Object.keys(member.pressure?.give ?? {}).length > 0).map(member => member.memberId))
+
   for (const { keyId, targets, loads } of state.namespaces) {
     if (state.budget === 0) {
       break
@@ -158,8 +219,14 @@ export function planBalance (state, tolerance, { cold = false, restricted = null
 
     while (state.budget > 0) {
       const ranked = targets.slice().sort(byLoad(loads, false))
+      const open = ranked.filter(member => !saturated.has(member.memberId))
       const most = ranked[0]
-      const least = ranked[ranked.length - 1]
+      const least = open[open.length - 1]
+
+      if (!least) {
+        break
+      }
+
       const difference = loads.get(most.memberId) - loads.get(least.memberId)
 
       if (!(loads.get(most.memberId) > high && loads.get(least.memberId) < low && difference > 1)) {
@@ -198,11 +265,12 @@ export function validate ({ tolerance, maxMovesPerRound, round }, policy) {
 }
 
 export function plan (members, options = {}) {
-  const { tolerance, maxMovesPerRound, round } = { ...defaults, ...options }
+  const { tolerance, maxMovesPerRound, maxReliefMovesPerRound, busyUtilization, round } = { ...defaults, ...options }
   validate({ tolerance, maxMovesPerRound, round }, 'even')
 
   const state = createPlan(members, { maxMovesPerRound, round })
   planEvacuation(state)
+  planRelief(state, { maxReliefMovesPerRound, busyUtilization })
   planBalance(state, tolerance)
 
   return state.moves()

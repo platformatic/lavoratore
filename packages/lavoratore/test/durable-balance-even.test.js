@@ -1,6 +1,6 @@
 import { deepStrictEqual, throws } from 'node:assert'
 import { test } from 'node:test'
-import { plan } from '../lib/durable/balance/even.js'
+import { createPlan, plan, planRelief } from '../lib/durable/balance/even.js'
 
 function member (memberId, objects, { draining = false, promoted = true, namespaces = null, admission = 1 } = {}) {
   return { memberId, draining, promoted, namespaces, deployment: { id: `d${admission}`, admission }, objects }
@@ -102,4 +102,52 @@ test('the namespace the plan starts from changes with the round', () => {
 test('the options are validated', () => {
   throws(() => plan([], { tolerance: -1 }), TypeError)
   throws(() => plan([], { maxMovesPerRound: 0 }), TypeError)
+})
+
+test('a saturated member gives the objects it has no room for to the members with room', () => {
+  const pressed = (memberId, objects, pressure, extra = {}) => ({ ...member(memberId, objects, extra), pressure, utilization: extra.utilization ?? 0.1 })
+  const relief = (members, options = {}) => {
+    const state = createPlan(members, { maxMovesPerRound: 20, round: 0 })
+    planRelief(state, { maxReliefMovesPerRound: 100, busyUtilization: 0.8, ...options })
+    return state.moves().map(({ from, to, keyId, count, relief }) => ({ from, to, keyId, count, relief }))
+  }
+
+  // The members with room fill up together, a few objects at a time, the one with the most room first
+  deepStrictEqual(relief([
+    pressed('a', { ns: 100 }, { give: { ns: 30 }, room: 0 }),
+    pressed('b', { ns: 100 }, { give: {}, room: 25 }),
+    pressed('c', { ns: 100 }, { give: {}, room: 20 })
+  ]), [
+    { from: 'a', to: 'b', keyId: 'ns', count: 20, relief: true },
+    { from: 'a', to: 'c', keyId: 'ns', count: 10, relief: true }
+  ])
+
+  // No more than the room there is, nor than the limit of the round
+  deepStrictEqual(relief([pressed('a', { ns: 100 }, { give: { ns: 30 }, room: 0 }), pressed('b', {}, { give: {}, room: 4 })]), [{ from: 'a', to: 'b', keyId: 'ns', count: 4, relief: true }])
+  deepStrictEqual(relief([pressed('a', { ns: 100 }, { give: { ns: 30 }, room: 0 }), pressed('b', {}, { give: {}, room: Infinity })], { maxReliefMovesPerRound: 12 }), [{ from: 'a', to: 'b', keyId: 'ns', count: 12, relief: true }])
+
+  // Not to a member which is busy, whose utilization is not known, which is saturated too, or which does not tell
+  deepStrictEqual(relief([
+    pressed('a', { ns: 100 }, { give: { ns: 30 }, room: 0 }),
+    pressed('busy', {}, { give: {}, room: 50 }, { utilization: 0.9 }),
+    { ...pressed('started', {}, { give: {}, room: 50 }), utilization: null },
+    pressed('full', { ns: 100 }, { give: { ns: 5 }, room: 0 }),
+    member('old', {})
+  ]), [])
+
+  // A member which is emptied is evacuated, and a member of an older deployment receives nothing
+  deepStrictEqual(relief([
+    pressed('a', { ns: 100 }, { give: { ns: 30 }, room: 0 }, { draining: true }),
+    pressed('b', {}, { give: {}, room: 50 })
+  ]), [])
+  deepStrictEqual(relief([
+    pressed('a', { ns: 100 }, { give: { ns: 30 }, room: 0 }, { admission: 2 }),
+    pressed('b', {}, { give: {}, room: 50 }, { admission: 1 })
+  ]), [])
+
+  // The policy plans it after the evacuation and before the balance, which counts what it moves
+  deepStrictEqual(plan([
+    pressed('a', { ns: 10 }, { give: { ns: 4 }, room: 0 }),
+    pressed('b', { ns: 10 }, { give: {}, room: 50 })
+  ]), [{ from: 'a', to: 'b', keyId: 'ns', count: 4, evacuation: false, relief: true }])
 })
