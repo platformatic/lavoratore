@@ -251,11 +251,49 @@ export const durableObjects = {
         },
         pressure: {
           description:
-            'Fraction of the memory limit of the container above which the Watt instance is under memory pressure: each thread then keeps a tenth fewer objects than it holds, and again while its memory keeps growing. null disables it, and so does a container without a memory limit.',
+            'Fraction of the memory limit above which the Watt instance is under memory pressure: each thread then keeps a tenth fewer objects than it holds, and again while its memory keeps growing. null disables it, and so does a missing limit: no container limit and no "limit".',
           type: ['number', 'null'],
           exclusiveMinimum: 0,
           maximum: 1,
           default: 0.8
+        },
+        limit: {
+          description:
+            'Memory limit of the Watt instance, in bytes, for the memory pressure. Default: the limit of the container. Where there is none, as in local development or on macOS, it is compared with the resident set of the process. In a container the lower of the two applies.',
+          type: ['integer', 'null'],
+          minimum: 1
+        },
+        step: {
+          description: 'Fraction of the objects a thread holds by which its cap is lowered under memory pressure, and raised again later.',
+          type: 'number',
+          exclusiveMinimum: 0,
+          exclusiveMaximum: 1,
+          default: 0.1
+        },
+        margin: {
+          description: 'Fraction of the memory limit the memory must grow by, above the level the cap was last lowered at, before the cap is lowered again.',
+          type: 'number',
+          exclusiveMinimum: 0,
+          exclusiveMaximum: 1,
+          default: 0.02
+        },
+        minObjects: {
+          description: 'Objects a thread always keeps under memory pressure.',
+          type: 'integer',
+          minimum: 1,
+          default: 1
+        },
+        calmChecks: {
+          description: 'Reads of the memory in a row without a new high after which the cap set under memory pressure is raised by one step.',
+          type: 'integer',
+          minimum: 1,
+          default: 30
+        },
+        peakChecks: {
+          description: 'Reads of the memory the cap is raised or removed on: their highest value counts, over this many reads at least and twice as many at most.',
+          type: 'integer',
+          minimum: 1,
+          default: 150
         },
         checkInterval: {
           description: 'Milliseconds between two reads of the memory.',

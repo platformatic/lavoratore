@@ -1,27 +1,24 @@
 // How many Durable Objects a thread keeps in memory, see docs/design/memory-limits.md.
 //
-// Each object in memory costs a few hundred kilobytes, most of them of its SQLite connection, outside the heap of
-// JavaScript: a Watt instance which keeps activating objects runs out of memory, and is killed with all of them. Two
-// things bound them: a number of objects per thread, and the memory of the Watt instance, read from its container
-// and compared with its limit.
+// An object in memory costs a few hundred kilobytes, mostly outside the heap of JavaScript. Two things bound them: a
+// number of objects per thread, and the memory of the Watt instance compared with its limit.
 
 import { ensureLoggableError } from '@platformatic/foundation'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+// The defaults of the settings of `durableObjects.memory`, see docs/durable-objects.md
 export const kMemoryInterval = 1000
-// Under pressure the thread keeps this fraction fewer objects than it holds, and again while its memory keeps growing
+// `step`: under pressure the cap is lowered by this fraction of the objects held, and raised by the same fraction later
 export const kPressureStep = 0.1
-// The memory must grow by this fraction of the limit for the cap to be lowered again, and come down by it under the
-// threshold for the cap to be lifted: by half the threshold when that is less, so that a low threshold can be left
+// `margin`: the memory must grow by this fraction of the limit before the cap is lowered again
 export const kPressureMargin = 0.02
-// A thread under pressure keeps at least this many objects: with none it would refuse every event
+// `minObjects`: the cap is never lowered under this many objects. With none a thread would refuse every event
 export const kPressureFloor = 1
-// After this many checks in a row without the memory growing, the cap is raised by one step
+// `calmChecks`: checks in a row without a new high before the cap is raised by one step
 export const kPressureCalm = 30
-// The cap is raised, and lifted, only when the highest memory of the last checks leaves room: up to twice this many
-// of them, and at least this many once the cap is that old. The memory of a process swings by a few percent of the limit over a minute or two with the same
-// objects, so its last reading alone can be a low which does not last.
+// `peakChecks`: the cap is raised or removed on the highest memory of the last checks, between this many and twice as
+// many, and not on the last reading: the memory swings by a few percent of the limit with the same objects
 export const kPressurePeakChecks = kPressureCalm * 5
 
 // The folder of the control group of this process, in the unified hierarchy (cgroup v2). In a container it is the
@@ -36,17 +33,12 @@ export function cgroupFolder (membership = '/proc/self/cgroup', root = '/sys/fs/
   throw new Error(`No control group of the unified hierarchy (cgroup v2) in ${membership}.`)
 }
 
-// An estimate of the memory of a control group, in bytes, as { used, charged }.
+// The memory of a control group, in bytes, as { used, charged }. Throws when it cannot be read.
 //
-// `charged` is what the kernel counts against the limit and cannot drop at once: everything charged, i.e. the memory
-// of the processes and the one the kernel uses for them, without the cache of the files which can be dropped. The
-// pages of that cache waiting to be written, or being written, cannot be dropped before the storage takes them, and
-// stay counted: so do the pages of shared memory, which are counted with the files.
-//
-// `used` is the part of it which is not given back: `charged` without the entries of the files the kernel keeps
-// (slab_reclaimable). That cache grows with every file ever written, whether its object is in memory or not, and the
-// kernel shrinks it under pressure, but not always in time: it is room which cannot be counted on, and memory which
-// evicting objects does not free. Throws when the memory cannot be read.
+// - `charged` is what counts against the limit and cannot be dropped at once: memory.current without the clean cache
+//   of the files.
+// - `used` is `charged` without the entries of the files the kernel keeps (slab_reclaimable): evicting objects does
+//   not free them.
 export function readCgroupMemory (folder) {
   const text = readFileSync(join(folder, 'memory.current'), 'utf8').trim()
   const current = Number(text)
@@ -71,30 +63,28 @@ export function readCgroupMemory (folder) {
   return { used, charged }
 }
 
-// Returns the function a thread reads the memory of the Watt instance with: it returns { used, charged, limit }, with
-// a null limit when the container has none, and a null used when the memory could not be read this time. `used` is
-// what the Watt instance does not give back, and `charged` adds what the kernel keeps for it and may give back, see
-// readCgroupMemory(): they are the same where the resident set of the process is all there is to read.
+// Returns the function which reads the memory of the Watt instance, as { used, charged, limit }.
 //
-// What is counted is what the kernel counts against the limit, see readCgroupMemory(): the resident set of the process
-// misses the memory the kernel uses for it, a tenth of the limit of a small container with thousands of open
-// databases. The resident set is used where the control group was never read, as outside Linux: all the threads of a
-// Watt instance are in the same process. Once the control group was read, a read which fails is a sample missed, and
-// not a sample of the resident set: the two are not the same measure, and a lower one would lift a cap set from the
-// other. So is a limit which cannot be read, once the container had one: with none, the cap would be lifted, as it is
-// when the limit is reported as removed. All of these are logged, once each: the memory is read every second.
-export function createMemoryReader ({ constrained = () => process.constrainedMemory(), folder, logger } = {}) {
+// - In a container with a memory limit (Linux, cgroup v2), the memory is the one of its control group, see
+//   readCgroupMemory(). `limit` is the limit of the container, or `memory.limit` when that is lower.
+// - Without a container limit, as on macOS or in local development, the memory is the resident set of the process and
+//   `limit` is `memory.limit`: null when it is not set, and then there is no memory pressure.
+// - With a container limit and a control group which cannot be read, the resident set is used, with a warning.
+// - Once a read succeeded, one which fails returns a null `used`, and the caller keeps its cap. The resident set is a
+//   lower measure, and would remove a cap set from the control group.
+export function createMemoryReader ({ constrained = () => process.constrainedMemory(), folder, limit: configured = null, logger } = {}) {
   let wasRead = false
   let lastLimit = null
   let fallbackLogged = false
   let missLogged = false
   let limitLogged = false
+  const bound = limit => configured === null ? limit : Math.min(limit, configured)
 
   return function readMemory () {
     const constraint = constrained()
-    const limit = constraint > 0 && Number.isSafeInteger(constraint) ? constraint : null
+    const contained = constraint > 0 && Number.isSafeInteger(constraint) ? constraint : null
 
-    if (limit === null) {
+    if (contained === null) {
       // A number too large to be a size is how a container without a limit is reported: the limit was removed. Any
       // other value, such as 0, tells that the limit could not be read.
       if (constraint > Number.MAX_SAFE_INTEGER) {
@@ -102,7 +92,7 @@ export function createMemoryReader ({ constrained = () => process.constrainedMem
       }
 
       if (lastLimit === null) {
-        return { used: process.memoryUsage.rss(), limit }
+        return { used: process.memoryUsage.rss(), limit: configured }
       }
 
       if (!limitLogged) {
@@ -110,10 +100,11 @@ export function createMemoryReader ({ constrained = () => process.constrainedMem
         logger?.warn({ limit: constraint }, 'Cannot read the memory limit of the Watt instance, which it had: the cap on the Durable Objects in memory stays as it is until it is read again.')
       }
 
-      return { used: null, limit: lastLimit }
+      return { used: null, limit: bound(lastLimit) }
     }
 
-    lastLimit = limit
+    lastLimit = contained
+    const limit = bound(contained)
 
     try {
       // Not looked for again when the process has none
@@ -147,44 +138,50 @@ export function createMemoryReader ({ constrained = () => process.constrainedMem
   }
 }
 
-// Decides the cap on the objects in memory of a thread: the lower of the number configured and the one set under
-// memory pressure.
+// Decides how many objects a thread may hold: the lower of `maxObjects` and a cap set under memory pressure.
 //
-// Under pressure, i.e. with the memory the Watt instance uses above `pressure` of its limit, the cap is set to a step
-// under the objects the thread holds: the least recently used idle ones are then evicted. Memory given back by an
-// object is not returned to the system, it is used again by the next one: so the memory does not come down, and the
-// cap is what keeps it from growing. When it reaches a new high all the same, a margin above the one the cap was last
-// lowered at, i.e. the objects left are larger or busier, the cap is lowered by one more step: at most ten times
-// between the threshold and the limit, with the default margin. Memory which swings under that high lowers nothing.
-// The cap is lifted when the memory stayed under the threshold for a few minutes.
+// - Above `pressure` of the limit, the cap is set one step under the objects held: the idle ones are evicted.
+// - Each time the memory reaches a new high after that, the cap is lowered by one more step.
+// - After some checks without a new high, and with room left, the cap is raised by one step.
+// - The cap is removed once the memory stayed under the threshold for a few minutes.
 //
-// The memory of the process is not only the one of the objects of this thread, and it may never come down: so the
-// cap is never lowered under a floor, and it is raised again, one step at a time, after enough checks without a new
-// high, when the highest memory of the last few minutes is under a quarter of the way from the threshold to the
-// limit, 0.85 by default. The objects added then use the memory given back by the ones evicted, and what they add
-// stays under the level where the kernel is left too little: a container whose process takes more than about nine
-// tenths of the limit is killed while the kernel still holds memory it could give back. The checks are counted, not
-// the time: 30 seconds with the default interval.
-//
-// Two readings are compared with the limit, see readCgroupMemory(). What the Watt instance uses and does not give back
-// is the one above, and the one reported as its utilization. All that is charged to the container, with what the
-// kernel keeps for it, decides whether there is room to go without a cap: without room the cap is not lifted, and a
-// thread without a cap gets one at the objects it holds, with nothing evicted.
+// The reasons and the measurements behind each rule are in docs/design/memory-limits.md.
 export class MemoryGovernor {
   #maxObjects
   #pressure
+  #step
+  #margin
+  #minObjects
+  #calmChecks
+  #peakWindow
   #read
   #dynamic
   #usedAtCut
   #calm
   #ratio
-  // The highest memory of the checks of the current window and of the previous one, see kPressurePeakChecks
+  // The highest memory of the checks of the current window and of the previous one, see `peakChecks`
   #peaks
   #peakChecks
 
-  constructor ({ maxObjects = null, pressure = 0.8, logger, read = createMemoryReader({ logger }) } = {}) {
+  constructor ({
+    maxObjects = null,
+    pressure = 0.8,
+    limit = null,
+    step = kPressureStep,
+    margin = kPressureMargin,
+    minObjects = kPressureFloor,
+    calmChecks = kPressureCalm,
+    peakChecks = kPressurePeakChecks,
+    logger,
+    read = createMemoryReader({ limit, logger })
+  } = {}) {
     this.#maxObjects = maxObjects ?? null
     this.#pressure = pressure ?? null
+    this.#step = step
+    this.#margin = margin
+    this.#minObjects = minObjects
+    this.#calmChecks = calmChecks
+    this.#peakWindow = peakChecks
     this.#read = read
     this.#dynamic = null
     this.#usedAtCut = 0
@@ -243,7 +240,7 @@ export class MemoryGovernor {
         this.#lower(objects, used)
       } else if (!room) {
         // Nothing is evicted: the thread keeps the objects it holds, and takes no more
-        this.#hold(Math.max(objects, kPressureFloor), used)
+        this.#hold(Math.max(objects, this.#minObjects), used)
       }
 
       return this.cap
@@ -253,12 +250,12 @@ export class MemoryGovernor {
 
     // Lifted when the memory stayed under the threshold for a while: at a low of its swings, a thread without a cap
     // takes as many objects as it is sent, and the memory comes back higher than it was
-    if (room && Math.max(...this.#peaks) / limit < this.#pressure - Math.min(kPressureMargin, this.#pressure / 2)) {
+    if (room && Math.max(...this.#peaks) / limit < this.#pressure - Math.min(this.#margin, this.#pressure / 2)) {
       this.#dynamic = null
       return this.cap
     }
 
-    if (used > this.#usedAtCut + limit * kPressureMargin) {
+    if (used > this.#usedAtCut + limit * this.#margin) {
       // A new high since the cap was last lowered. Under the threshold, i.e. within the margin kept to leave it, the
       // cap stays as it is.
       this.#calm = 0
@@ -266,15 +263,15 @@ export class MemoryGovernor {
       if (this.#ratio >= this.#pressure) {
         this.#lower(objects, used)
       }
-    } else if (++this.#calm >= kPressureCalm) {
+    } else if (++this.#calm >= this.#calmChecks) {
       this.#calm = 0
 
       // Only a cap the thread is at: one it is far from would be raised for ever. And only when the memory left room
       // for a while, not at a low of its swings.
       const ceiling = this.#pressure + (1 - this.#pressure) / 4
 
-      if (Math.max(...this.#peaks) / limit < ceiling && objects * (1 + kPressureStep) >= this.#dynamic) {
-        this.#dynamic += Math.max(Math.ceil(this.#dynamic * kPressureStep), 1)
+      if (Math.max(...this.#peaks) / limit < ceiling && objects * (1 + this.#step) >= this.#dynamic) {
+        this.#dynamic += Math.max(Math.ceil(this.#dynamic * this.#step), 1)
       }
     }
 
@@ -283,7 +280,7 @@ export class MemoryGovernor {
 
   // Keeps the highest memory of the last checks, in two windows: the one being filled and the one before it
   #track (used) {
-    if (++this.#peakChecks > kPressurePeakChecks) {
+    if (++this.#peakChecks > this.#peakWindow) {
       this.#peaks = [this.#peaks[1], used]
       this.#peakChecks = 1
     } else {
@@ -293,7 +290,7 @@ export class MemoryGovernor {
 
   #lower (objects, used) {
     const held = Math.min(objects, this.#dynamic ?? Infinity)
-    this.#hold(Math.max(Math.floor(held * (1 - kPressureStep)), kPressureFloor), used)
+    this.#hold(Math.max(Math.floor(held * (1 - this.#step)), this.#minObjects), used)
   }
 
   #hold (cap, used) {

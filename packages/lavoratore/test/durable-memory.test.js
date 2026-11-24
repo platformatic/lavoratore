@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
-import { resolveLimits } from '../lib/durable/config.js'
+import { resolveDurableObjectsConfig, resolveLimits } from '../lib/durable/config.js'
 import { Instance } from '../lib/durable/instance.js'
 import { cgroupFolder, createMemoryReader, kPressureCalm, kPressurePeakChecks, MemoryGovernor, readCgroupMemory } from '../lib/durable/memory.js'
 import { createMetrics } from '../lib/durable/metrics.js'
@@ -155,6 +155,38 @@ test('the cap set under memory pressure has a floor, and is raised again when th
   strictEqual(stays(governor, 7), null)
 })
 
+test('the step, the margin, the floor and the checks of the memory pressure are the ones configured', () => {
+  const memory = { used: 850, limit: 1000 }
+  const governor = new MemoryGovernor({ pressure: 0.8, step: 0.5, margin: 0.1, minObjects: 20, calmChecks: 2, peakChecks: 3, read: () => memory })
+
+  // Half the objects, and not under the floor
+  strictEqual(governor.check(100), 50)
+  strictEqual(governor.cap, 50)
+
+  // 5% more is under the margin: nothing is lowered. 10% more is a new high
+  memory.used = 900
+  strictEqual(governor.check(50), 50)
+  memory.used = 960
+  strictEqual(governor.check(50), 25)
+  memory.used = 1000
+  strictEqual(governor.check(25), 25)
+  strictEqual(new MemoryGovernor({ pressure: 0.8, step: 0.9, minObjects: 20, read: () => memory }).check(100), 20)
+
+  // With room, the cap is raised by a half every two checks, once the high is out of the last three to six
+  memory.used = 820
+  const caps = []
+
+  for (let i = 0; i < 10; i++) {
+    caps.push(governor.check(governor.cap))
+  }
+
+  deepStrictEqual(caps, [25, 25, 25, 25, 25, 25, 25, 38, 38, 57])
+
+  // And removed once the highest of the last checks is a margin under the threshold
+  memory.used = 690
+  deepStrictEqual([1, 2, 3, 4, 5, 6].map(() => governor.check(10)).at(-1), null)
+})
+
 test('the memory is not looked at without a limit, or when the pressure is disabled', () => {
   let reads = 0
   const unlimited = new MemoryGovernor({ maxObjects: 10, read: () => { reads++; return { used: 10 ** 12, limit: null } } })
@@ -242,6 +274,33 @@ test('the memory is the one charged to the container, with the one of the kernel
   strictEqual(createMemoryReader({ constrained: () => 0, folder: join(root, 'missing'), logger })().limit, null)
   strictEqual(warnings.length, 2)
   ok(createMemoryReader()().used > 0)
+})
+
+test('a limit which is configured gives the memory pressure where the container has none, on the resident set of the process', () => {
+  const rss = process.memoryUsage.rss()
+
+  // No container limit, as on macOS: nothing to compare with unless a limit is configured
+  strictEqual(createMemoryReader({ constrained: () => 0 })().limit, null)
+  const read = createMemoryReader({ constrained: () => 0, limit: rss * 4 })()
+  strictEqual(read.limit, rss * 4)
+  ok(read.used > 0 && read.used <= rss * 2, `${read.used}`)
+
+  // In a container the lower of the two applies
+  strictEqual(createMemoryReader({ constrained: () => 1000, folder: '/missing', limit: 400 })().limit, 400)
+  strictEqual(createMemoryReader({ constrained: () => 1000, folder: '/missing', limit: 4000 })().limit, 1000)
+
+  // The governor reads it by itself: under the limit there is no cap, above it there is one
+  const calm = new MemoryGovernor({ limit: rss * 100 })
+  strictEqual(calm.check(1000), null)
+  ok(calm.ratio > 0 && calm.ratio < 0.8, `${calm.ratio}`)
+
+  const pressed = new MemoryGovernor({ limit: Math.ceil(rss / 2) })
+  strictEqual(pressed.check(1000), 900)
+  strictEqual(pressed.underPressure, true)
+
+  const resolve = memory => resolveDurableObjectsConfig({ application: 'app', applications: [], root: tmpdir(), wrangler: {}, options: { memory } }).memory
+  deepStrictEqual(resolve({ limit: 1024 }), { maxObjects: null, pressure: 0.8, limit: 1024, step: 0.1, margin: 0.02, minObjects: 1, calmChecks: 30, peakChecks: 150, checkInterval: 1000 })
+  strictEqual(resolve(undefined).limit, null)
 })
 
 test('a cap set under memory pressure stays through a reading of the memory which is missed', async t => {

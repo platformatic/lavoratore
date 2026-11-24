@@ -85,6 +85,11 @@ in the log. Once it was read, a reading which fails changes nothing: the cap sta
 the resident set is a lower measure and would lift it. The same holds when the limit itself cannot be read, once the
 container had one; a limit reported as removed lifts the cap.
 
+Outside a container with a memory limit, as in local development or on macOS, there is no limit to compare with. The
+setting `memory.limit`, in bytes, gives one: the resident set of the process is then compared with it, and the same
+rules apply. In a container the lower of `memory.limit` and the limit of the container applies, and the memory read is
+still the one of the control group.
+
 The memory read is the one of the whole Watt instance: the heap, the buffers and the other threads grow it too, and
 it may never come down. So the cap has a floor, one object, and it is raised again by a tenth after 30 checks in a
 row without a new high, when the thread holds about as many objects as it may: the objects added use the memory given
@@ -124,6 +129,7 @@ reasons `capacity` and `pressure`.
   next event. Evicting the object does the same and more, so this is left for when the numbers ask for it.
 - **Sending the object elsewhere.** A thread at its cap does not place the object on another Watt instance: it
   fails the activation. The rebalancer evens the objects out over time.
-- **A pod without a memory limit.** There is nothing to compare the memory with, so only `maxObjects` applies.
+- **A pod without a memory limit.** There is nothing to compare the memory with, so only `maxObjects` applies,
+  unless `memory.limit` is set.
 - **The threads are not equal.** The memory is the one of the whole Watt instance, and each thread lowers its own
   cap from it: a thread with few large objects and one with many small ones are cut by the same tenth.
