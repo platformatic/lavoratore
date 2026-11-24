@@ -3,7 +3,7 @@ import { fork } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:net'
+import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -274,6 +274,58 @@ export async function runCommand (t, member, cluster, name, args, { fixture = 'd
       } else {
         process.env.PLT_DEPLOYMENT_ID = previousDeployment
       }
+    }
+  }
+}
+
+// A TCP proxy between a member and Valkey, which can simulate a network partition
+export async function createProxy (t) {
+  const target = new URL(valkeyUrl)
+  const sockets = new Set()
+  let blocked = false
+
+  const server = createServer(client => {
+    if (blocked) {
+      client.destroy()
+      return
+    }
+
+    const upstream = connect(Number(target.port || 6379), target.hostname)
+
+    for (const socket of [client, upstream]) {
+      sockets.add(socket)
+      socket.on('close', () => sockets.delete(socket))
+      socket.on('error', () => {})
+    }
+
+    client.pipe(upstream).pipe(client)
+    client.on('close', () => upstream.destroy())
+    upstream.on('close', () => client.destroy())
+  })
+
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+
+  t.after(() => {
+    for (const socket of sockets) {
+      socket.destroy()
+    }
+
+    server.close()
+  })
+
+  return {
+    // With the credentials of the Valkey server, if any
+    url: `redis://${target.username || target.password ? `${target.username}:${target.password}@` : ''}127.0.0.1:${server.address().port}`,
+    cut () {
+      blocked = true
+
+      for (const socket of sockets) {
+        socket.destroy()
+      }
+    },
+    heal () {
+      blocked = false
     }
   }
 }

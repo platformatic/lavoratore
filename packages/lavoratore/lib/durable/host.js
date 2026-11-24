@@ -24,6 +24,7 @@ import { DurableObjectId } from './namespace.js'
 import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
+import { ResetLog, ResetQueue } from './resets.js'
 import { memberFeatures, namespacesInterval, ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
@@ -296,6 +297,9 @@ export class DurableObjectHost {
   #memoryTimer
   // The objects being evicted, which are still in #instances until they are closed
   #evicting
+  // The objects which were reset and wait to be closed, see ResetQueue, and the log of the resets
+  #resets
+  #resetLog
   #utilizationTimer
   #drainCutoff
   #waiterTimer
@@ -351,6 +355,8 @@ export class DurableObjectHost {
     this.#saturation = new Saturation(config.memory.saturation)
     this.#saturated = 0
     this.#evicting = 0
+    this.#resets = new ResetQueue()
+    this.#resetLog = new ResetLog(logger)
     this.#utilizationTimer = null
     this.#drainCutoff = null
     this.#waiterTimer = null
@@ -1344,6 +1350,10 @@ export class DurableObjectHost {
 
     const instances = Array.from(this.#instances.values())
 
+    // The objects which were reset do not wait for their turn anymore
+    this.#resets.lift()
+    this.#resetLog.flush()
+
     // Let in-flight events, and calls forwarded to or from other members, complete, up to the lease duration
     const timeout = sleep(this.#config.leaseTtl, null, { ref: false })
     const idle = [...instances.map(instance => instance.idle()), this.#cluster?.idle()]
@@ -2152,6 +2162,11 @@ export class DurableObjectHost {
     const memberId = this.#memberId
     await this.#registry.setMemberDraining(memberId, true)
 
+    // Active objects are known to this thread when it moves its own, and by their lease otherwise
+    const isActive = async objectKey => own
+      ? this.#instances.has(objectKey) || this.#hibernations.get(objectKey)?.hibernated === true
+      : (await this.#registry.getLease(objectKey)) !== null
+
     const result = await drainObjects({
       logger: this.#logger,
       deadline,
@@ -2182,16 +2197,17 @@ export class DurableObjectHost {
       force,
       // The members which refused the object are left out once the deployment it goes to is chosen, and the member it
       // waits on comes first
+      // An object which is not in memory goes to a member which just started as to any other: its move is no work for
+      // the member, see ValkeyRegistry.pickMember(). A member which is emptied when a new version
+      // is rolled out would send all of them to the first member of the new one whose utilization is known otherwise.
       pick: async (objectKey, exclude = [], { restrictedOnly = false } = {}) => {
-        const member = await this.#registry.pickMember(objectKey, [memberId], { refused: exclude, prefer: this.#waiters.get(objectKey)?.to ?? null, restrictedOnly })
+        const inactive = !(await isActive(objectKey))
+        const member = await this.#registry.pickMember(objectKey, [memberId], { refused: exclude, prefer: this.#waiters.get(objectKey)?.to ?? null, restrictedOnly, inactive })
         return member === null ? null : { to: member.memberId, restricted: member.restricted }
       },
       move: async (objectKey, to, { forced = false, isCutoff = null, alternate = false } = {}) => {
         const keyId = objectKey.split('/')[1]
-        // Active objects are known to this thread when it moves its own, and by their lease otherwise
-        const active = own
-          ? this.#instances.has(objectKey) || this.#hibernations.get(objectKey)?.hibernated === true
-          : (await this.#registry.getLease(objectKey)) !== null
+        const active = await isActive(objectKey)
         // A forced move rebinds the object and leaves its restore to its next event, see drainObjects()
         const prepare = active && !forced
         let bytes = null
@@ -2326,6 +2342,7 @@ export class DurableObjectHost {
     let instance = this.#instances.get(objectKey)
 
     while (instance?.closing) {
+      this.#resets.hurry(objectKey)
       await instance.closed
       instance = this.#instances.get(objectKey)
     }
@@ -2404,6 +2421,7 @@ export class DurableObjectHost {
 
     // Wait for an instance which is being evicted, then start a new one
     while (instance?.closing) {
+      this.#resets.hurry(key)
       await instance.closed
       instance = this.#instances.get(key)
     }
@@ -2447,6 +2465,7 @@ export class DurableObjectHost {
     let active = this.#instances.get(key)
 
     while (active?.closing) {
+      this.#resets.hurry(key)
       await active.closed
       active = this.#instances.get(key)
     }
@@ -2650,7 +2669,7 @@ export class DurableObjectHost {
       onIdle: instance => this.#evict(instance, instance.draining ? instance.drainReason : 'idle'),
       onReset: (instance, reason, err) => {
         if (!err.notStarted) {
-          this.#logger.warn({ err: ensureLoggableError(err), objectKey: instance.objectKey }, 'Resetting a Durable Object.')
+          this.#resetLog.add(instance.objectKey, reason, ensureLoggableError(err))
         }
 
         this.#evict(instance, reason)
@@ -2851,11 +2870,13 @@ export class DurableObjectHost {
     }
   }
 
-  async #releaseLease (objectKey) {
+  // With lost, the lease was lost already, i.e. the registry could not be reached: it expires on its own, and a
+  // release which fails too is not an error of each object
+  async #releaseLease (objectKey, lost = false) {
     try {
       await this.#registry.releaseLease(objectKey, this.#owner)
     } catch (err) {
-      this.#logger.error({ err: ensureLoggableError(err), objectKey }, 'Cannot release the lease of a Durable Object.')
+      this.#logger[lost ? 'debug' : 'error']({ err: ensureLoggableError(err), objectKey }, 'Cannot release the lease of a Durable Object.')
     }
   }
 
@@ -2864,7 +2885,19 @@ export class DurableObjectHost {
     // Counted as on its way out from now, see #held
     const counted = !instance.closing && this.#instances.get(instance.objectKey) === instance
 
-    if (counted) {
+    // An object which was reset is closed at its turn, see ResetQueue: until then it is counted as in memory, where
+    // its database is. Its events failed already, and so do the next ones.
+    const queued = counted && instance.failed && instance.started && !this.#closing
+    let turn = null
+    let waiting = queued
+
+    if (queued) {
+      turn = async () => {
+        await this.#resets.acquire(instance.objectKey)
+        waiting = false
+        this.#evicting++
+      }
+    } else if (counted) {
       this.#evicting++
     }
 
@@ -2879,7 +2912,9 @@ export class DurableObjectHost {
 
     return instance.close(() => {
       if (instance.token !== null) {
-        const releasing = hibernate ? this.#replicateLast(instance) : this.#release(instance)
+        // The next reset object is closed once the last writes of this one are replicated
+        const replicated = queued ? this.#replicateLast(instance).finally(() => this.#resets.release()) : null
+        const releasing = queued ? replicated.then(() => this.#releaseLease(instance.objectKey, reason === 'lease_lost')) : hibernate ? this.#replicateLast(instance) : this.#release(instance)
         this.#releasing.add(releasing)
         this.#releases.set(instance.objectKey, releasing)
         releasing.finally(() => {
@@ -2902,15 +2937,17 @@ export class DurableObjectHost {
       if (this.#instances.get(instance.objectKey) === instance) {
         this.#instances.delete(instance.objectKey)
 
-        if (counted) {
+        if (counted && !waiting) {
           this.#evicting--
         }
       }
 
       if (instance.token !== null) {
         this.#metrics.evicted(instance.record.className, reason)
+      } else if (queued) {
+        this.#resets.release()
       }
-    })
+    }, turn)
   }
 
   // The record of the hibernatable WebSockets of an instance, created by the first ctx.acceptWebSocket()

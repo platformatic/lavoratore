@@ -82,3 +82,38 @@ test('among the restricted members the least busy comes first, and those whose u
   strictEqual(waiting.pick(candidates, { avoidRestricted: true, prefer: 'new-1' }), 'new-2')
   strictEqual(waiting.pick(candidates, { avoidRestricted: true, prefer: 'new-1', refused: ['new-2'] }), 'new-1')
 })
+
+test('an object which is not in memory goes to a member which just started as to any other, and still avoids the busy ones', () => {
+  const { pick } = setup({ 'new-1': null, 'new-2': 0.2 })
+  const candidates = ['old-1', 'new-1', 'new-2']
+
+  // In memory: new-1, whose utilization is not known, is avoided. Not in memory: it is the first candidate.
+  strictEqual(pick(candidates, { avoidRestricted: true }), 'new-2')
+  strictEqual(pick(candidates, { avoidRestricted: true, inactive: true }), 'new-1')
+  strictEqual(pick(candidates, { avoidRestricted: true, inactive: true, refused: ['new-1'] }), 'new-2')
+
+  // A busy member is avoided either way, and taken when there is no other
+  const busy = setup({ 'new-1': 0.9, 'new-2': null })
+  strictEqual(busy.pick(candidates, { avoidRestricted: true, inactive: true }), 'new-2')
+  strictEqual(busy.pick(candidates, { avoidRestricted: true, inactive: true, refused: ['new-2'] }), 'new-1')
+})
+
+test('the member chosen for a new object is told once, and not the one of an object which moves', () => {
+  const members = new Map([['a', { promoted: true, hosted: null, admission: 1, utilization: 0.1 }]])
+  const strategy = new NamespaceStrategy(first, members)
+  const candidates = [{ memberId: 'a' }]
+
+  // As the coordinator asks, for an object it is about to place
+  strategy.pick(candidates, { destinationId: 'app/ns/new' })
+  strictEqual(strategy.chosen('app/ns/new'), 'a')
+  strictEqual(strategy.chosen('app/ns/new'), null)
+
+  // As a move asks, in memory or not
+  strategy.pick(candidates, { destinationId: 'app/ns/moved', avoidRestricted: true })
+  strategy.pick(candidates, { destinationId: 'app/ns/moved', avoidRestricted: true, inactive: true })
+  strictEqual(strategy.chosen('app/ns/moved'), null)
+
+  // Nothing to tell when no member can take the object
+  strategy.pick([], { destinationId: 'app/ns/none' })
+  strictEqual(strategy.chosen('app/ns/none'), null)
+})

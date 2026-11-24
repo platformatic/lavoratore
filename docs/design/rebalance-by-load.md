@@ -109,7 +109,8 @@ source which predates the load ignores it and moves `count` objects as it always
 ## Not done
 
 - **Placement.** `least-loaded` still places a new object by the objects in memory of each member, from the load of
-  the member record. A burst of new objects still lands on one member, and is spread afterwards.
+  the member record. A burst of new objects still lands on one member, and is spread afterwards. (Fixed later:
+  each placement counts in the load of its member at once, see [busy members](busy-members.md).)
 - **Which objects make a member busy.** The CPU time does not see the work after the first `await` of an event: an
   object which spends its time in awaited work looks lighter than it is, and its member may give others.
 

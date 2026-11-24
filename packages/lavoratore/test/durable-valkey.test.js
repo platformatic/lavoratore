@@ -193,7 +193,8 @@ test('Valkey places new objects on the members hosting their namespace', { skip 
   await sleep(1100)
   const members = new Set()
 
-  for (let i = 0; i < 12; i++) {
+  // d, which has no object, catches up with c first
+  for (let i = 0; i < 40; i++) {
     members.add((await registry.resolve(`app/ns2/later-${i}`, false)).memberId)
   }
 
@@ -559,3 +560,96 @@ test('the record of a member has the features of its application and the utiliza
   const fresh = createRegistry(t, { keyPrefix, busyUtilization: 0.8 })
   strictEqual(await fresh.isMemberRestricted('a'), true)
 })
+
+test('the objects placed on a member count in its load at once, for every sender, and those not in memory go by the objects placed', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const redis = new Redis(url)
+  t.after(() => redis.quit())
+  const loadOf = async memberId => Number(await redis.hget(`${keyPrefix}:app:member:${memberId}`, 'load'))
+
+  // The loads as the last heartbeats wrote them: a just started, with no object, and no heartbeat follows
+  const loads = { a: 0, b: 100, c: 100, d: 0 }
+  const utilization = { a: 0.2, b: 0.2, c: 0.2, d: null }
+  const registries = {}
+
+  const join = async memberId => {
+    const registry = createRegistry(t, { keyPrefix })
+    registries[memberId] = registry
+    await registry.setMemberNamespaces(memberId, ['ns1'])
+    registry.member({ memberId, address: `ws://${memberId}`, ttl: 60, getLoad: () => loads[memberId], getUtilization: () => utilization[memberId] })
+    await registry.heartbeat()
+  }
+
+  for (const memberId of ['a', 'b', 'c']) {
+    await join(memberId)
+  }
+
+  // Twelve threads place 1200 new objects, each knowing only what it placed: a catches up with the others, then they
+  // share. Without the count a would take them all, see countPlacementScript.
+  const senders = Array.from({ length: 12 }, () => createRegistry(t, { keyPrefix }))
+  const placed = { a: 0, b: 0, c: 0 }
+
+  for (let i = 0; i < 100; i++) {
+    const owners = await Promise.all(senders.map((sender, s) => sender.resolve(`app/ns1/${i}-${s}`, false)))
+
+    for (const { memberId } of owners) {
+      placed[memberId]++
+    }
+  }
+
+  ok(placed.a >= 440 && placed.a <= 500, JSON.stringify(placed))
+  ok(placed.b >= 330 && placed.b <= 390 && placed.c >= 330 && placed.c <= 390, JSON.stringify(placed))
+  // The count of a placement is not awaited by its sender
+  ok(await waitUntil(async () => (await loadOf('a')) === placed.a && (await loadOf('b')) === 100 + placed.b), 'The loads do not count the objects placed')
+
+  // An object which was placed already is not counted again
+  strictEqual((await senders[0].resolve('app/ns1/0-0', false)).memberId, (await senders[1].resolve('app/ns1/0-0', false)).memberId)
+  strictEqual((await loadOf('a')) + (await loadOf('b')) + (await loadOf('c')), 1400)
+
+  // The heartbeat of a member writes its real load: the objects of a which are in memory by now
+  loads.a = 40
+  await registries.a.heartbeat()
+  strictEqual(await loadOf('a'), 40)
+
+  // d just started: its utilization is not known. An object in memory which moves avoids it, one which is not in
+  // memory does not, and goes to the member with the fewest objects placed.
+  await join('d')
+  await sleep(1100)
+  await senders[0].rebuildIndex()
+  strictEqual(await senders[0].indexReady(), true)
+  ok(['b', 'c'].includes((await senders[0].pickMember('app/ns1/0-0', ['a'])).memberId))
+  deepStrictEqual(await senders[0].pickMember('app/ns1/0-0', ['a'], { inactive: true }).then(member => [member.memberId, member.restricted]), ['d', true])
+
+  // a is emptied by twelve threads, none of its objects being in memory: d takes them until it has as many as the
+  // others, then the three share, although the load of d never counted any
+  const owned = await senders[0].listOwned('a')
+  strictEqual(owned.length, placed.a)
+
+  for (let i = 0; i < owned.length; i += senders.length) {
+    await Promise.all(owned.slice(i, i + senders.length).map(async (objectKey, s) => {
+      const target = await senders[s].pickMember(objectKey, ['a'], { inactive: true })
+      strictEqual((await senders[s].rebindDestination(objectKey, 'a', target.memberId)).outcome, 'rebound')
+    }))
+  }
+
+  const counts = await Promise.all(['a', 'b', 'c', 'd'].map(memberId => senders[0].countOwned(memberId)))
+  strictEqual(counts[0], 0)
+
+  for (const count of counts.slice(1)) {
+    ok(Math.abs(count - 400) <= 15, JSON.stringify(counts))
+  }
+})
+
+async function waitUntil (fn, timeout = 5000) {
+  const deadline = Date.now() + timeout
+
+  while (Date.now() < deadline) {
+    if (await fn()) {
+      return true
+    }
+
+    await sleep(50)
+  }
+
+  return false
+}

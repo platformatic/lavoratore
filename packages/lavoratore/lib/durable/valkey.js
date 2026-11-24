@@ -161,7 +161,8 @@ const commitCatalogScript = `
 // (KEYS[2]) must be live, host the namespace of the object (ARGV[3]), be promoted and not be draining. The checks and the
 // update are atomic, so a move committed while the target starts draining is included in its drain, and one arriving
 // afterward is refused. The owned sets of the source (KEYS[4]) and of the target (KEYS[5]) are updated with the
-// destination, see indexDestinationScript.
+// destination, see indexDestinationScript. The object counts in the load of the target from now, see
+// countPlacementScript.
 const rebindDestinationScript = `
   local members = redis.call('SMEMBERS', KEYS[1])
 
@@ -201,7 +202,28 @@ const rebindDestinationScript = `
   redis.call('SADD', KEYS[1], ARGV[2])
   redis.call('SREM', KEYS[4], ARGV[4])
   redis.call('SADD', KEYS[5], ARGV[4])
+  -- Never fails the move, which is made: a load which is not a number is left to the next heartbeat
+  redis.pcall('HINCRBY', KEYS[2], 'load', 1)
   return { 'rebound', tonumber(redis.call('HGET', KEYS[3], 'token')) or 0 }
+`
+
+// Counts an object which was just placed on a member (KEYS[1] is its record) in its load.
+//
+// The load of a member is the number of its objects in memory, which it writes with each heartbeat, every few
+// seconds. Between two heartbeats the member with the lowest load is chosen for every new object, by every thread of
+// every member, and each of them knows only what it sent itself: a member which just started, with no object, takes
+// hundreds before its load says so. So whoever places an object adds it to the load of its member at once, in the
+// record every choice reads: the next choice, of any thread, sees it. The next heartbeat of the member writes its
+// real load over it, which has these objects once they are in memory.
+//
+// A record which expired is left alone: the field alone would create it again, without an expiry.
+const countPlacementScript = `
+  if redis.call('HEXISTS', KEYS[1], 'address') == 1 then
+    redis.pcall('HINCRBY', KEYS[1], 'load', 1)
+    return 1
+  end
+
+  return 0
 `
 
 // Deletes the placement of an object (KEYS[1]), removing it from the owned sets (ARGV[1] is their prefix) of the members
@@ -343,16 +365,28 @@ const renewClaimScript = `
 // The members also publish the event loop utilization of their busiest thread, see utilization.js. A member which is
 // busy, or whose utilization is not known, is restricted: the objects which move, with avoidRestricted, go to the
 // members which are not, and to a restricted one only when there is no other. The placement of new objects does not
-// look at it.
+// look at it. The move of an object which is not in memory, with inactive, changes its placement and nothing else:
+// it avoids the members which are busy, and not those whose utilization is not known, i.e. which just started.
 export class NamespaceStrategy {
   #strategy
   #members
   #busyUtilization
+  // The member chosen for each new object, by destination, until its placement is known: see chosen()
+  #chosen
 
   constructor (strategy, members, busyUtilization = 0.8) {
     this.#strategy = typeof strategy === 'object' && strategy !== null ? strategy : createStrategy(strategy ?? 'least-loaded')
     this.#members = members
     this.#busyUtilization = busyUtilization
+    this.#chosen = new Map()
+  }
+
+  // The member this strategy chose for a new object, once: null when the object was placed already, and nothing was
+  // chosen
+  chosen (destinationId) {
+    const memberId = this.#chosen.get(destinationId) ?? null
+    this.#chosen.delete(destinationId)
+    return memberId
   }
 
   // Whether a member is sent no work it would have to do at once: it is busy, or its utilization is not known
@@ -370,19 +404,30 @@ export class NamespaceStrategy {
     const preferredOf = candidates => (ctx.prefer ? candidates.find(candidate => candidate.memberId === ctx.prefer) : undefined)
 
     if (!ctx.avoidRestricted) {
-      return preferredOf(open) ?? this.#strategy.pick(open, ctx)
+      const picked = preferredOf(open) ?? this.#strategy.pick(open, ctx)
+
+      // Asked by the coordinator, which is about to place the object there
+      if (ctx.avoidRestricted === undefined && ctx.destinationId !== undefined && picked) {
+        this.#chosen.set(ctx.destinationId, picked.memberId)
+      }
+
+      return picked
     }
 
     // The members which are not restricted come first, chosen by the strategy; then the restricted ones, from the
-    // lowest utilization, those whose utilization is not known last. With restrictedOnly, only the latter.
-    const free = ctx.restrictedOnly ? [] : open.filter(candidate => !this.isRestricted(candidate.memberId))
+    // lowest utilization, those whose utilization is not known last. With restrictedOnly, only the latter. With
+    // inactive, a member whose utilization is not known is not restricted.
+    const avoided = ctx.inactive
+      ? candidate => Number.isFinite(this.#members.get(candidate.memberId)?.utilization) && this.isRestricted(candidate.memberId)
+      : candidate => this.isRestricted(candidate.memberId)
+    const free = ctx.restrictedOnly ? [] : open.filter(candidate => !avoided(candidate))
 
     if (free.length > 0) {
       return preferredOf(free) ?? this.#strategy.pick(free, ctx)
     }
 
     const utilizationOf = candidate => this.#members.get(candidate.memberId)?.utilization ?? Infinity
-    const restricted = open.filter(candidate => this.isRestricted(candidate.memberId)).sort((a, b) => utilizationOf(a) - utilizationOf(b) || a.memberId.localeCompare(b.memberId))
+    const restricted = open.filter(avoided).sort((a, b) => utilizationOf(a) - utilizationOf(b) || a.memberId.localeCompare(b.memberId))
     return preferredOf(restricted) ?? restricted[0] ?? null
   }
 
@@ -435,6 +480,7 @@ export function sameIncarnation (a, b) {
 // alarm index are stored next to them, using the same connection, which can be shared with other registries.
 export class ValkeyRegistry {
   #redis
+  #logger
   #ownsRedis
   #prefix
   #coordinator
@@ -454,6 +500,7 @@ export class ValkeyRegistry {
     this.#prefix = `${keyPrefix}:${application}`
     this.#ownsRedis = !redis
     this.#redis = redis ?? ValkeyRegistry.connect(url, commandTimeout, logger)
+    this.#logger = logger
 
     this.#redis.defineCommand('doAcquireLease', { numberOfKeys: 3, lua: acquireLeaseScript })
     this.#redis.defineCommand('doRenewLeases', { lua: renewLeasesScript })
@@ -466,6 +513,7 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doClaimDueAlarms', { numberOfKeys: 1, lua: claimDueAlarmsScript })
     this.#redis.defineCommand('doCommitCatalog', { numberOfKeys: 1, lua: commitCatalogScript })
     this.#redis.defineCommand('doRebindDestination', { numberOfKeys: 5, lua: rebindDestinationScript })
+    this.#redis.defineCommand('doCountPlacement', { numberOfKeys: 1, lua: countPlacementScript })
     this.#redis.defineCommand('doDeleteDestination', { numberOfKeys: 1, lua: deleteDestinationScript })
     this.#redis.defineCommand('doIndexDestination', { numberOfKeys: 1, lua: indexDestinationScript })
     this.#redis.defineCommand('doPruneOwned', { numberOfKeys: 1, lua: pruneOwnedScript })
@@ -1045,10 +1093,29 @@ export class ValkeyRegistry {
   // The object moves, so the members which are restricted, i.e. busy or of unknown utilization, are avoided, see
   // NamespaceStrategy: the member returned says whether it is restricted. With restrictedOnly only such a member is
   // returned.
-  async pickMember (objectKey, exclude = [], { refused = [], prefer = null, restrictedOnly = false } = {}) {
+  //
+  // With inactive the object is not in memory: its move changes its placement and nothing else, so a member whose
+  // utilization is not known, i.e. one which just started, receives it as any other: only the busy ones are avoided.
+  // And the members are compared by the objects placed on them, from their owned sets, which count it as soon as it is placed: their loads count the
+  // objects in memory only, and would send every such object to the same member.
+  async pickMember (objectKey, exclude = [], { refused = [], prefer = null, restrictedOnly = false, inactive = false } = {}) {
     await this.#loadNamespaces()
-    const candidates = (await this.listLiveMembers()).filter(member => !exclude.includes(member.memberId))
-    const member = this.#strategy.pick(candidates, { destinationId: objectKey, refused, prefer, restrictedOnly, avoidRestricted: true }) ?? null
+    let candidates = (await this.listLiveMembers()).filter(member => !exclude.includes(member.memberId))
+
+    inactive &&= !restrictedOnly
+
+    if (inactive && candidates.length > 1 && (await this.indexReady())) {
+      const pipeline = this.#redis.pipeline()
+
+      for (const { memberId } of candidates) {
+        pipeline.scard(this.#ownedKey(memberId))
+      }
+
+      const counts = await pipeline.exec()
+      candidates = candidates.map((candidate, i) => ({ ...candidate, load: Number(counts[i][1]) || 0 }))
+    }
+
+    const member = this.#strategy.pick(candidates, { destinationId: objectKey, refused, prefer, restrictedOnly, avoidRestricted: true, inactive }) ?? null
     return member === null ? null : { ...member, restricted: this.#strategy.isRestricted(member.memberId) }
   }
 
@@ -1188,10 +1255,25 @@ export class ValkeyRegistry {
   // new object. Concurrent resolutions agree on a single owner.
   async resolve (objectKey, reassign) {
     await this.#loadNamespaces()
-    const owner = await this.#coordinator.resolveDestination(objectKey, { claimOnMiss: true, reassignOrphans: reassign })
+    let owner
+    let chosen = null
+
+    try {
+      owner = await this.#coordinator.resolveDestination(objectKey, { claimOnMiss: true, reassignOrphans: reassign })
+    } finally {
+      chosen = this.#strategy.chosen(objectKey)
+    }
 
     if (!owner) {
       return null
+    }
+
+    // The object was placed now, on the member chosen here: it counts in its load at once, see countPlacementScript.
+    // Not awaited: the next choice of this thread is sent after it, on the same connection.
+    if (chosen === owner.memberId) {
+      this.#redis.doCountPlacement(this.#memberKey(chosen)).catch(err => {
+        this.#logger.debug({ err: ensureLoggableError(err), memberId: chosen }, 'Cannot count a new Durable Object in the load of its member.')
+      })
     }
 
     // The coordinator binds no new object to a draining member, atomically with the flag. An object placed on the member

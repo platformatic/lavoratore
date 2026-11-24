@@ -1,65 +1,11 @@
 import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert'
-import { once } from 'node:events'
-import { createServer, connect } from 'node:net'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { call, createCluster, getJSON, valkeyUrl, waitFor } from './cluster.js'
+import { call, createCluster, createProxy, getJSON, valkeyUrl, waitFor } from './cluster.js'
 import { connectWebSocket, joinChat } from './helper.js'
 
 // Members listen on the same port from all their threads, which requires SO_REUSEPORT
 const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : process.platform !== 'linux' ? 'Linux only' : false
-
-// A TCP proxy between a member and Valkey, which can simulate a network partition
-async function createProxy (t) {
-  const target = new URL(valkeyUrl)
-  const sockets = new Set()
-  let blocked = false
-
-  const server = createServer(client => {
-    if (blocked) {
-      client.destroy()
-      return
-    }
-
-    const upstream = connect(Number(target.port || 6379), target.hostname)
-
-    for (const socket of [client, upstream]) {
-      sockets.add(socket)
-      socket.on('close', () => sockets.delete(socket))
-      socket.on('error', () => {})
-    }
-
-    client.pipe(upstream).pipe(client)
-    client.on('close', () => upstream.destroy())
-    upstream.on('close', () => client.destroy())
-  })
-
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-
-  t.after(() => {
-    for (const socket of sockets) {
-      socket.destroy()
-    }
-
-    server.close()
-  })
-
-  return {
-    // With the credentials of the Valkey server, if any
-    url: `redis://${target.username || target.password ? `${target.username}:${target.password}@` : ''}127.0.0.1:${server.address().port}`,
-    cut () {
-      blocked = true
-
-      for (const socket of sockets) {
-        socket.destroy()
-      }
-    },
-    heal () {
-      blocked = false
-    }
-  }
-}
 
 test('Durable Objects have a single owner across members', { skip }, async t => {
   const cluster = await createCluster(t)
