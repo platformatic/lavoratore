@@ -205,11 +205,12 @@ The `load` policy adds a pass by load between the two, and its moves carry the l
 `lib/durable/balance/rebalancer.js` runs from the alarm scheduler's location: the worker with the lowest index, or
 lavoratore-caposquadra. A Valkey claim allows one member per application to rebalance at a time.
 
-On each interval it reads member records and owned sets, calls `plan`, then
-asks each source to `moveObjects(keyId, count, to)` over the member session. The source knows which objects are
-busy: it chooses the objects which are not active first, since only their placement moves, then the active ones
-with no in-flight events or open WebSockets, the least recently used first, then the others, skipping those already
-moving or moved within the cooldown. The scheduler logs and counts the results.
+Each round, the scheduler reads member records and owned sets, calls `plan`, and asks each source to move the selected
+number of objects. For ordinary balancing by count, the source tries objects that are out of memory first. Moving
+one updates its placement and leaves the restore to its next event. The default `activeObjects: "idle"` also allows
+resident objects with no event in flight or open WebSocket to move, least recently used first. Use `"keep"` to
+leave all resident objects in place or `"move"` to allow busy ones to move too. Evacuation can move busy objects
+under any of these settings. The scheduler skips objects already moving or within their cooldown.
 
 Configuration under `placement.rebalance`:
 
@@ -346,9 +347,15 @@ drain bounded by `placement.drainTimeout` (10 seconds by default, to keep below 
 pod), followed by on-demand recovery. Background evacuation reduces the remaining work but cannot remove that
 deadline.
 
+For a scale-down, ICC's scaler can choose pods of the active deployment with the fewest objects and give them up to
+20 seconds to drain before asking Machinist to remove those pods. If a chosen pod stays, ICC resumes it. When ICC
+cannot steer removal, it lowers the replica count and the pods drain during shutdown.
+See [ICC's scale-down behavior](https://github.com/platformatic/icc-3/pull/1170) and
+[how Machinist requests removal](https://github.com/platformatic/machinist/pull/89).
+
 Without ICC, the pipeline applies before rollout and plain rolling updates use the shutdown drain;
 `minReadySeconds` gives evacuation more overlap. Applying first avoids moves among old pods while B has no
-advertised namespaces. Scale-down also uses the shutdown drain, unless an operator completes a manual drain with
+advertised namespaces. Scale-down without ICC also uses the shutdown drain, unless an operator completes a manual drain with
 `durable-objects:move --from <memberId>` first.
 
 ### Database changes and rollbacks
@@ -379,17 +386,9 @@ a class deleted by B and re-declared by A is created empty, as on Cloudflare.
 
 ## Open work
 
-Everything above is implemented and released, in Lavoratore, watt-extra and ICC (see the status at the top). What is
-left:
-
-- **Scale-down ordered by ICC.** A scale-down still relies on the shutdown drain of the pods Kubernetes removes,
-  bounded by `placement.drainTimeout`. ICC choosing and draining the pods before the replica count changes, then
-  steering the ReplicaSet with the deletion cost annotation (or ECS scale-in protection), is future work in the
-  scaler and machinist.
 - **Automated end-to-end tests against a cluster**: replacement and scale-up after an approval, lost promotion
   messages, and replacement pods during a retirement. So far a new version, scale-up and scale-down were run by
   hand on the local cluster of lavoratore-demo.
-- **Rebalancing by load, further.** The `load` policy evens out the CPU time of the events of the objects, see
-  [Rebalancing by load](rebalance-by-load.md). That note lists what it leaves open: the placement of new objects,
-  which still counts the objects in memory, the size of the databases, and a measure of how busy a member is
-  which sees more than the events of its objects.
+- **CPU load estimates.** The load policy undercounts work after an event's first `await`. It can also miss a busy
+  member whose CPU load comes from many objects that each fall below the threshold for a move.
+  See [the remaining load-policy work](rebalance-by-load.md#not-done).

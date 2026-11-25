@@ -45,7 +45,7 @@ In short, Lavoratore is "Durable Objects as one capability of a Node.js app serv
 
 **Lavoratore: decided by a registry.** Placement has two levels.
 
-1. *Pod.* On first touch, the object key becomes a coordinator destination. A Lua script claims it for a pod chosen by `placement.strategy` (default `least-loaded`, where load is the active and hibernated objects of the pod, summed by caposquadra from the `lavoratore_do_active_instances` and `lavoratore_do_hibernated_instances` metrics). The claim is atomic, so racing first touches from different pods agree. After that the object has a *home* pod, and the owner is cached for 5 seconds.
+1. *Pod.* On first touch, a Lua script binds the object to a pod chosen by `placement.strategy`. The default, `least-loaded`, uses caposquadra's count of active and hibernated objects across the pod's workers. Each new placement or move increments the destination's recorded load until its next heartbeat refreshes the count. Racing first touches agree on the owner, which callers cache for 5 seconds.
 2. *Thread.* Inside the pod, rendezvous hashing over the application's workers picks the host thread, using Watt's messaging affinity. It needs no coordination, and only the objects of an added or removed worker move.
 
 A caller never resolves the remote pod itself. It always calls the rendezvous winner in its own pod, which resolves the owner and forwards the call. As a result, applications that only call objects of another application need no Valkey settings.
@@ -59,7 +59,7 @@ A caller never resolves the remote pod itself. It always calls the rendezvous wi
 **Differences that matter.**
 
 - Whether Lavoratore moves objects between pods depends on the storage. With local storage an object stays on its home pod, because its data is on that pod's disk, and scaling out only helps new objects. If the pod dies, `orphanPolicy: wait` keeps the object unavailable until the pod comes back, and `reassign` starts it on another pod with empty storage; `restore`, which brings the data back on another pod, needs a replica and is rejected without one. With coordinator placement and a replica (`storage.replica`), a rebalancer, enabled by default, moves existing objects between pods every 30 seconds: away from draining pods and older deployments, and toward under-loaded pods, by number of objects or, with the `load` policy, by the CPU time of their events. A new pod then receives existing objects too. Objects in use can move, which restores them from the replica and closes their WebSockets, unless `placement.rebalance.activeObjects` says otherwise.
-- celld treats every node as interchangeable, because the data is in the bucket. Moving a cell costs one record write plus a restore, so the fleet can rebalance continuously and drain nodes cleanly. Lavoratore with a replica is in the same position, at the cost of a restore from the replica for each move.
+- celld treats every node as interchangeable, because the data is in the bucket. Moving a cell costs one record write plus a restore, so the fleet can rebalance continuously and drain nodes cleanly. With a replica, Lavoratore can rebind an object that is out of memory and defer the restore until its next event. Moving a resident object normally restores it on the destination during the handoff.
 - Lavoratore has a second, cheap placement level (threads) that celld does not need: celld runs one multi-threaded tokio runtime with isolates that "belong to no thread", so any worker thread can run a turn in any isolate.
 
 ## 3. Exclusive ownership and fencing
@@ -191,7 +191,7 @@ Both rely on a private network for node-to-node traffic. Lavoratore authenticate
 3. **Rebalancing idle objects.** Done for the replicated mode: with a replica, objects no longer need a home pod, and the rebalancer moves them toward under-loaded pods, so scale-out is useful for existing objects and not only new ones. See [rebalancing](docs/durable-objects.md#rebalancing).
 4. **Paged restore.** Added in 0.5.0. An eligible object can serve requests while the rest of its database is restored.
 5. **Durable alarm hints.** Added in 0.5.0. The event that schedules an alarm waits for the index update before acknowledging the caller.
-6. **Operational hooks for autoscalers.** celld exposes a per-node load block, a `capacity_waiting` signal, and a readiness gate that waits for the fleet to settle. Lavoratore has metrics, and since 0.6.0 a rollout contract for object placement, i.e. staged deployments, promotion and drain driven by ICC, and since 0.8.0 the list of the objects of each pod; it has no readiness gate which waits for the fleet to settle.
+6. **Operational hooks for autoscalers.** celld exposes a per-node load block, a `capacity_waiting` signal, and a readiness gate that waits for the fleet to settle. Lavoratore exposes a per-thread [saturation signal](docs/durable-objects.md#saturation-and-scaling) that ICC can use to scale up when demand for objects exceeds memory capacity. ICC also uses object listings, promotion and drain to manage rollouts and scale-downs. Lavoratore has no fleet-wide readiness gate.
 
 ## What celld gives up compared to Lavoratore
 
