@@ -16,7 +16,7 @@ import { ClusterNode } from './cluster.js'
 import { classDeleted, kOwnershipLost, kReservationExpired, misrouted, notOwner, overloaded, ownershipLost, unavailable } from './errors.js'
 import { kPressureInterval, MemoryGovernor, Saturation, threadPressure } from './memory.js'
 import { HibernationRecord } from './hibernation.js'
-import { isValidId, objectKey as objectKeyOf } from './ids.js'
+import { idFromName, isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
 import { Instance } from './instance.js'
 import { drainObjects, performMove } from './move.js'
@@ -25,7 +25,7 @@ import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
 import { BurstLog, ResetLog, ResetQueue } from './resets.js'
-import { memberFeatures, namespacesInterval, ValkeyRegistry } from './valkey.js'
+import { featuresOf, kIndexPageLimit, namespacesInterval, ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
@@ -71,6 +71,12 @@ export const kPromoteMessage = 'plt:lavoratore:promote'
 export const kObjectsMessage = 'plt:lavoratore:objects'
 // The objects of a thread, see DurableObjectHost.listObjects()
 export const kThreadObjectsMessage = 'plt:lavoratore:durable-objects:objects'
+// A page of the objects of a namespace, from the index in Valkey, see DurableObjectHost.listIndex()
+export const kObjectsIndexMessage = 'plt:lavoratore:objects:index'
+// The live members, with the objects placed on each, see DurableObjectHost.listMembers()
+export const kMembersMessage = 'plt:lavoratore:members'
+// What this member reaches, see DurableObjectHost.diagnoseMember()
+export const kDiagnoseMessage = 'plt:lavoratore:diagnose'
 // Stops the drain of this member and lets it receive objects again, see DurableObjectHost.resumeMember()
 export const kResumeMessage = 'plt:lavoratore:resume'
 // Stops the drain a thread runs, without resuming the member: the first step of a resume, see resumeMember()
@@ -96,10 +102,32 @@ export function handleOrchestration (host) {
   itc.handle(kResumeMessage, () => (placed ? host.resumeMember() : { resumed: false, status: 'unsupported' }))
   // The objects are listed with any placement: only an application without Durable Objects has none to list
   itc.handle(kObjectsMessage, message => (host ? host.listObjects(message ?? {}) : { status: 'unsupported' }))
+  itc.handle(kObjectsIndexMessage, message => (host ? host.listIndex(message ?? {}) : { status: 'unsupported' }))
+  itc.handle(kMembersMessage, () => (placed ? host.listMembers() : { status: 'unsupported' }))
+  itc.handle(kDiagnoseMessage, () => (placed ? host.diagnoseMember() : { status: 'unsupported' }))
+}
+
+// Runs a check, and tells whether it passed and how long it took, in milliseconds, or why it failed
+async function check (fn) {
+  const start = process.hrtime.bigint()
+
+  try {
+    await fn()
+    return { ok: true, ms: Math.round(Number(process.hrtime.bigint() - start) / 1e4) / 100 }
+  } catch (err) {
+    return { ok: false, error: err.message }
+  }
 }
 
 // The most objects a member lists, unless asked for fewer
 const maxListedObjects = 1000
+
+// Orders the objects by name, those without one first, as the index in Valkey does
+function compareNames (a, b) {
+  const left = a ?? ''
+  const right = b ?? ''
+  return left < right ? -1 : left > right ? 1 : 0
+}
 
 // Why objects are moved, i.e. by whom
 const moveReasons = new Set(['command', 'drain', 'rebalance'])
@@ -229,6 +257,10 @@ class HostGateway extends RpcTarget {
 
   pending () {
     return this.#host.pendingMember()
+  }
+
+  diagnose () {
+    return this.#host.diagnoseMember()
   }
 
   moveObjects (keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief, active) {
@@ -430,7 +462,8 @@ export class DurableObjectHost {
         strategy: placement.strategy,
         commandTimeout,
         logger: this.#logger,
-        busyUtilization: placement.rebalance.busyUtilization
+        busyUtilization: placement.rebalance.busyUtilization,
+        objectsIndex: placement.objectsIndex
       })
     }
 
@@ -468,6 +501,7 @@ export class DurableObjectHost {
     // With any placement: for the other applications of the Watt instance, as handleOrchestration() for its runtime
     messaging.handle(kObjectsMessage, message => this.listObjects(message ?? {}))
     messaging.handle(kThreadObjectsMessage, () => this.#objectsHere())
+    messaging.handle(kObjectsIndexMessage, message => this.listIndex(message ?? {}))
 
     if (this.#cluster) {
       messaging.handle(kMoveMessage, message => this.moveObject(message))
@@ -497,6 +531,8 @@ export class DurableObjectHost {
       messaging.handle(kForgetLeftOutMessage, ({ objectKeys }) => this.#forgetLeftOutHere(objectKeys))
       messaging.handle(kPromoteMessage, message => this.promote(message ?? {}))
       messaging.handle(kResumeMessage, () => this.resumeMember())
+      messaging.handle(kMembersMessage, () => this.listMembers())
+      messaging.handle(kDiagnoseMessage, () => this.diagnoseMember())
       messaging.handle(kStopDrainMessage, () => this.#stopDrain())
       messaging.handle(kRefreshMessage, message => {
         // The member was promoted by another thread: this one is not staged anymore
@@ -768,7 +804,7 @@ export class DurableObjectHost {
   // What the member advertises with its record, see ValkeyRegistry.setMemberNamespaces()
   #advertisement () {
     // The features are those of this version of Lavoratore, which is the one which serves the requests of the others
-    return { namespaces: this.#hostedNamespaces(), deployment: this.#deploymentInfo, features: memberFeatures }
+    return { namespaces: this.#hostedNamespaces(), deployment: this.#deploymentInfo, features: featuresOf(this.#config.placement) }
   }
 
   // Whether the objects are placed across members, i.e. the placement is "coordinator": only then is there something
@@ -2058,7 +2094,41 @@ export class DurableObjectHost {
   // name when it is known, its state (active, or hibernated), the size of its database, its open WebSockets, its calls
   // in flight and when it was last used. An object evicted with no WebSocket open is on no member, and is not listed.
   // At most limit objects are returned, the most recently used first, and total counts them all.
-  async listObjects ({ limit = maxListedObjects } = {}) {
+  //
+  // The list can be narrowed, for whoever shows a page of the objects of this member, or one object: objects keeps
+  // the given ones, as { className, id }; className the objects of a class; prefix those whose name starts with it, or
+  // whose ID is it. order is "lastUsed", or "name", and offset skips the first objects. total then counts the objects
+  // which match.
+  async listObjects ({ limit = maxListedObjects, objects: wanted = null, className = null, prefix = null, order = 'lastUsed', offset = 0 } = {}) {
+    let objects = await this.#memberObjects()
+
+    if (Array.isArray(wanted)) {
+      const keys = new Set(wanted.map(object => `${object?.className}/${object?.id}`))
+      objects = objects.filter(object => keys.has(`${object.className}/${object.id}`))
+    }
+
+    if (typeof className === 'string') {
+      objects = objects.filter(object => object.className === className)
+    }
+
+    if (typeof prefix === 'string' && prefix !== '') {
+      objects = objects.filter(object => object.name?.startsWith(prefix) || object.id === prefix)
+    }
+
+    if (order === 'name') {
+      objects.sort((a, b) => compareNames(a.name, b.name) || a.className.localeCompare(b.className) || a.id.localeCompare(b.id))
+    } else {
+      objects.sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0) || a.className.localeCompare(b.className) || a.id.localeCompare(b.id))
+    }
+
+    const max = Number.isInteger(limit) && limit > 0 ? Math.min(limit, maxListedObjects) : maxListedObjects
+    const from = Number.isInteger(offset) && offset > 0 ? offset : 0
+
+    return { status: 'ok', memberId: this.#memberId, total: objects.length, truncated: objects.length > from + max, objects: objects.slice(from, from + max) }
+  }
+
+  // The objects of this member, over its running threads, see #objectsHere()
+  async #memberObjects () {
     const messaging = getMessaging()
     const objects = this.#objectsHere()
 
@@ -2071,11 +2141,101 @@ export class DurableObjectHost {
       objects.push(...(await messaging.send(this.#application, kThreadObjectsMessage, {}, { affinity })))
     }
 
-    objects.sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0) || a.className.localeCompare(b.className) || a.id.localeCompare(b.id))
+    return objects
+  }
 
-    const max = Number.isInteger(limit) && limit > 0 ? Math.min(limit, maxListedObjects) : maxListedObjects
+  // A page of the objects of a class, for whoever lists them, i.e. ICC through watt-extra, see
+  // docs/design/objects-index.md. It is read from the index in Valkey, by any member: no member is asked for its
+  // objects, and the objects which are not in memory are listed too.
+  //
+  // className is the class. prefix keeps the objects whose name starts with it; name, or id, answers for one object.
+  // inMemory keeps the objects in memory, the newest activation first: the others are ordered by name. offset and
+  // limit, 100 at most, give the page.
+  //
+  // Returns { status: 'ok', className, total, inMemory, truncated, complete, objects }: total counts the objects which
+  // match, inMemory the objects of the class which are in memory, and complete tells whether every live member writes
+  // the index. Each object is { id, name, memberId, state, storageBytes, webSockets, activatedAt, evictedAt }. The
+  // status is "unknown_class" for a class the application does not have, "invalid_id" for an ID which is not one of
+  // the application, and "unsupported" when the index is turned off.
+  //
+  // Without the "coordinator" placement there is no index, and one member: its objects in memory are listed.
+  async listIndex ({ className, prefix = null, name = null, id = null, inMemory = false, offset = 0, limit = 20 } = {}) {
+    const record = typeof className === 'string' ? await this.#findRecord(className) : null
 
-    return { status: 'ok', memberId: this.#memberId, total: objects.length, truncated: objects.length > max, objects: objects.slice(0, max) }
+    if (!record) {
+      return { status: 'unknown_class' }
+    }
+
+    if (typeof name === 'string') {
+      id = idFromName(this.#key, name)
+    } else if (id !== null && !isValidId(this.#key, id)) {
+      return { status: 'invalid_id' }
+    }
+
+    if (!this.#cluster) {
+      return this.#listLocalIndex(record, { prefix, id, offset, limit })
+    }
+
+    if (!this.#registry.objectsIndex) {
+      return { status: 'unsupported' }
+    }
+
+    const page = await this.#registry.listIndex({ keyId: record.keyId, prefix, id, inMemory: inMemory === true, offset, limit })
+    return { status: 'ok', className: record.className, ...page, complete: await this.#registry.objectsIndexComplete() }
+  }
+
+  // The same from the objects this member has in memory, by name: all there is to list without Valkey
+  async #listLocalIndex (record, { prefix, id, offset, limit }) {
+    let objects = (await this.#memberObjects()).filter(object => object.className === record.className)
+    const inMemory = objects.length
+
+    if (id !== null) {
+      objects = objects.filter(object => object.id === id)
+    } else if (typeof prefix === 'string' && prefix !== '') {
+      objects = objects.filter(object => object.name?.startsWith(prefix))
+    }
+
+    objects.sort((a, b) => compareNames(a.name, b.name) || a.id.localeCompare(b.id))
+
+    const max = Number.isInteger(limit) && limit > 0 ? Math.min(limit, kIndexPageLimit) : kIndexPageLimit
+    const from = Number.isInteger(offset) && offset > 0 ? offset : 0
+    const page = []
+
+    for (const object of objects.slice(from, from + max)) {
+      page.push({ id: object.id, name: object.name, memberId: this.#memberId, state: object.state, storageBytes: object.storageBytes, webSockets: object.webSockets, activatedAt: null, evictedAt: null })
+    }
+
+    return { status: 'ok', className: record.className, total: objects.length, inMemory, truncated: false, complete: false, objects: page }
+  }
+
+  // The live members of the application, with the objects placed on each, from Valkey: what
+  // "wattpm <application>:durable-objects:status" prints, for whoever shows it, i.e. ICC through watt-extra
+  async listMembers () {
+    return { status: 'ok', memberId: this.#memberId, members: await this.#registry.membersStatus() }
+  }
+
+  // What this member reaches: Valkey, the replica, and each of the other live members, with the time each took to
+  // answer. For "wattpm <application>:durable-objects:diagnose", which asks every member, and for whoever watches the
+  // application. The members cannot be listed when Valkey is not reached: members is then null.
+  async diagnoseMember () {
+    const application = this.#application
+    const result = { status: 'ok', memberId: this.#memberId, valkey: await check(() => this.#registry.ping()), replica: null, members: null }
+
+    if (this.#replication) {
+      result.replica = await check(() => this.#replication.loadCatalog(application))
+    }
+
+    let members
+
+    try {
+      members = (await this.#registry.listLiveMembers()).filter(member => member.memberId !== this.#memberId)
+    } catch (err) {
+      this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot list the members to reach.')
+      return result
+    }
+
+    result.members = await Promise.all(members.map(async ({ memberId, address }) => ({ memberId, address, ...(await check(() => this.#cluster.ping({ memberId, address }))) })))
+    return result
   }
 
   // The work in flight in this thread which a drain of the member must wait for: the leases held by its active and
@@ -2869,7 +3029,7 @@ export class DurableObjectHost {
       let lease
 
       try {
-        lease = await this.#registry.acquireLease(instance.objectKey, this.#owner, leaseTtl, this.#memberId)
+        lease = await this.#registry.acquireLease(instance.objectKey, this.#owner, leaseTtl, this.#memberId, { name: instance.id.name ?? null })
       } catch (err) {
         // The cause is not attached, since errors are serialized across Cap'n Web sessions
         throw unavailable(`Cannot acquire the lease of the Durable Object "${instance.objectKey}": ${err.message}`, true)
@@ -2962,7 +3122,7 @@ export class DurableObjectHost {
     const { objectKey } = instance
 
     await this.#replicateLast(instance)
-    await this.#releaseLease(objectKey)
+    await this.#releaseLease(objectKey, false, instance.closedDatabaseSize ?? null)
   }
 
   async #replicateLast (instance) {
@@ -2978,10 +3138,11 @@ export class DurableObjectHost {
   }
 
   // With lost, the lease was lost already, i.e. the registry could not be reached: it expires on its own, and a
-  // release which fails too is not an error of each object
-  async #releaseLease (objectKey, lost = false) {
+  // release which fails too is not an error of each object. storageBytes is the size the database of the object had
+  // when it left memory, for the index of the objects.
+  async #releaseLease (objectKey, lost = false, storageBytes = null) {
     try {
-      await this.#registry.releaseLease(objectKey, this.#owner)
+      await this.#registry.releaseLease(objectKey, this.#owner, { storageBytes })
     } catch (err) {
       if (lost) {
         this.#logger.debug({ err: ensureLoggableError(err), objectKey }, 'Cannot release the lease of a Durable Object.')
@@ -3025,7 +3186,7 @@ export class DurableObjectHost {
       if (instance.token !== null) {
         // The next reset object is closed once the last writes of this one are replicated
         const replicated = queued ? this.#replicateLast(instance).finally(() => this.#resets.release()) : null
-        const releasing = queued ? replicated.then(() => this.#releaseLease(instance.objectKey, reason === 'lease_lost')) : hibernate ? this.#replicateLast(instance) : this.#release(instance)
+        const releasing = queued ? replicated.then(() => this.#releaseLease(instance.objectKey, reason === 'lease_lost', instance.closedDatabaseSize ?? null)) : hibernate ? this.#replicateLast(instance) : this.#release(instance)
         this.#releasing.add(releasing)
         this.#releases.set(instance.objectKey, releasing)
         releasing.finally(() => {
@@ -3042,6 +3203,9 @@ export class DurableObjectHost {
           record.token = instance.token
           record.leaseValidUntil = instance.leaseValidUntil
           record.releasing = releasing
+          // For the index of the objects, see #indexUpdates(): the next renewal says that the object hibernated
+          record.storageBytes = instance.closedDatabaseSize ?? null
+          record.indexed = undefined
         }
       }
 
@@ -3102,7 +3266,7 @@ export class DurableObjectHost {
     if (record.hibernated && record.token !== null) {
       record.hibernated = false
 
-      const releasing = Promise.resolve(record.releasing).then(() => this.#releaseLease(record.objectKey))
+      const releasing = Promise.resolve(record.releasing).then(() => this.#releaseLease(record.objectKey, false, record.storageBytes ?? null))
       this.#releasing.add(releasing)
       releasing.finally(() => this.#releasing.delete(releasing))
       return releasing
@@ -3236,6 +3400,7 @@ export class DurableObjectHost {
     }
 
     const renewedAt = Date.now()
+    const updates = this.#registry.objectsIndex ? this.#indexUpdates(instances) : []
     let renewed
     let moved
 
@@ -3243,13 +3408,20 @@ export class DurableObjectHost {
     this.#lastRenewal = renewedAt
 
     try {
-      ;({ renewed, moved } = await this.#registry.renewLeases(this.#owner, leaseTtl, instances.map(instance => instance.objectKey), this.#memberId))
+      ;({ renewed, moved } = await this.#registry.renewLeases(this.#owner, leaseTtl, instances.map(instance => instance.objectKey), this.#memberId, updates.map(({ update }) => update)))
     } catch (err) {
       // The instances stop writing on their own once the lease could have expired
       this.#logger.error({ err: ensureLoggableError(err) }, 'Cannot renew the leases of the Durable Objects.')
       return
     } finally {
       this.#renewing = false
+    }
+
+    // What the index of the objects has now
+    for (const { instance, signature } of updates) {
+      if (renewed.has(instance.objectKey)) {
+        instance.indexed = signature
+      }
     }
 
     for (const instance of instances) {
@@ -3270,6 +3442,28 @@ export class DurableObjectHost {
         instance.fail(ownershipLost(instance.objectKey), 'lease_lost')
       }
     }
+  }
+
+  // What changed since the renewal before in the objects whose leases are renewed, for the index of the objects, see
+  // docs/design/objects-index.md: their state, the size of their database and their open WebSockets go with the
+  // renewal, so that the index costs no command of its own. The objects are the active instances and the records of
+  // the hibernated ones. Returns [{ instance, signature, update }].
+  #indexUpdates (instances) {
+    const updates = []
+
+    for (const instance of instances) {
+      const hibernated = instance.hibernated === true
+      const state = hibernated ? 'hibernated' : 'active'
+      const storageBytes = hibernated ? (instance.storageBytes ?? null) : instance.knownDatabaseSize
+      const webSockets = hibernated ? instance.size : instance.webSockets + (this.#hibernations.get(instance.objectKey)?.size ?? 0)
+      const signature = `${state}|${storageBytes}|${webSockets}`
+
+      if (instance.indexed !== signature) {
+        updates.push({ instance, signature, update: { objectKey: instance.objectKey, state, storageBytes, webSockets } })
+      }
+    }
+
+    return updates
   }
 
   // Called by writes and by the output gate once the lease might have expired. Long synchronous work can delay the

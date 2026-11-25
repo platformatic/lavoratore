@@ -10,6 +10,11 @@ import { isRestricted } from './utilization.js'
 // member the object is placed on (KEYS[3] is its destination, ARGV[3] the member) can acquire it: after a move rebinds
 // the destination, the former member cannot activate the object again. A destination without members (local placement,
 // or an object which was never placed) does not restrict it.
+//
+// A new lease is an activation: with the index of the objects (ARGV[4] is "1"), it is written there, see
+// docs/design/objects-index.md. ARGV[5] is the index of the namespace by name, ARGV[6] the one of its objects in
+// memory, ARGV[7] the hash of the object, ARGV[8] its ID, ARGV[9] its name, empty when it is not known, and ARGV[10]
+// the time. The entry by name is written once, and again by the first lease which knows the name.
 const acquireLeaseScript = `
   if redis.call('SCARD', KEYS[3]) > 0 and redis.call('SISMEMBER', KEYS[3], ARGV[3]) == 0 then
     return { -1 }
@@ -21,6 +26,24 @@ const acquireLeaseScript = `
     local token = redis.call('INCR', KEYS[2])
     redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'token', token)
     redis.call('PEXPIRE', KEYS[1], ARGV[2])
+
+    if ARGV[4] == '1' then
+      local name = redis.call('HGET', ARGV[7], 'name')
+
+      if name == false or (name == '' and ARGV[9] ~= '') then
+        if name == '' then
+          redis.call('ZREM', ARGV[5], '\\0' .. ARGV[8])
+        end
+
+        redis.call('ZADD', ARGV[5], 0, ARGV[9] .. '\\0' .. ARGV[8])
+        redis.call('HSET', ARGV[7], 'name', ARGV[9])
+      end
+
+      redis.call('ZADD', ARGV[6], ARGV[10], ARGV[8])
+      redis.call('HSET', ARGV[7], 'state', 'active', 'activatedAt', ARGV[10])
+      redis.call('HDEL', ARGV[7], 'evictedAt')
+    end
+
     return { 1, token }
   end
 
@@ -36,9 +59,14 @@ const acquireLeaseScript = `
 // of the leases which the owner holds but whose object was moved to another member (ARGV[3]). KEYS holds the lease
 // keys, then the destination key of each object. The lease of a moved object is neither extended nor deleted: its
 // owner stops the object within the validity of the lease and releases it, see DurableObjectHost.
+//
+// The renewal carries what changed in the objects since the one before, for the index of the objects: from ARGV[4],
+// five values per object, i.e. its index in KEYS, its hash, its state, the size of its database and its open
+// WebSockets, the last two empty when they are not known. They are written for the leases which were renewed only.
 const renewLeasesScript = `
   local renewed = {}
   local moved = {}
+  local held = {}
   local count = #KEYS / 2
 
   for i = 1, count do
@@ -48,8 +76,24 @@ const renewLeasesScript = `
       if redis.call('SCARD', destination) == 0 or redis.call('SISMEMBER', destination, ARGV[3]) == 1 then
         redis.call('PEXPIRE', KEYS[i], ARGV[2])
         renewed[#renewed + 1] = i
+        held[i] = true
       else
         moved[#moved + 1] = i
+      end
+    end
+  end
+
+  for i = 4, #ARGV, 5 do
+    if held[tonumber(ARGV[i])] then
+      local info = ARGV[i + 1]
+      redis.call('HSET', info, 'state', ARGV[i + 2])
+
+      if ARGV[i + 3] ~= '' then
+        redis.call('HSET', info, 'storageBytes', ARGV[i + 3])
+      end
+
+      if ARGV[i + 4] ~= '' then
+        redis.call('HSET', info, 'webSockets', ARGV[i + 4])
       end
     end
   end
@@ -57,12 +101,54 @@ const renewLeasesScript = `
   return { renewed, moved }
 `
 
+// With the index of the objects (ARGV[2] is "1"), the object leaves the index of those in memory (ARGV[3]), and its
+// hash (ARGV[4]) says that it is idle since now (ARGV[6]), with the size of its database (ARGV[7]) when it is known.
+// ARGV[5] is the ID of the object.
 const releaseLeaseScript = `
   if redis.call('HGET', KEYS[1], 'owner') == ARGV[1] then
     redis.call('DEL', KEYS[1])
+
+    if ARGV[2] == '1' then
+      redis.call('ZREM', ARGV[3], ARGV[5])
+      redis.call('HSET', ARGV[4], 'state', 'idle', 'evictedAt', ARGV[6], 'webSockets', '0')
+
+      if ARGV[7] ~= '' then
+        redis.call('HSET', ARGV[4], 'storageBytes', ARGV[7])
+      end
+    end
   end
 
   return 0
+`
+
+// Writes as idle an object whose owner died without releasing its lease (KEYS[1]), which expired: the object leaves
+// the index of those in memory (ARGV[1]), and its hash (ARGV[2]) says that it is idle. ARGV[3] is its ID. Checked
+// with the lease atomically: an object activated meanwhile is left alone. Returns whether it was repaired.
+const repairObjectScript = `
+  if redis.call('EXISTS', KEYS[1]) == 1 then
+    return 0
+  end
+
+  redis.call('ZREM', ARGV[1], ARGV[3])
+
+  if redis.call('EXISTS', ARGV[2]) == 1 then
+    redis.call('HSET', ARGV[2], 'state', 'idle', 'webSockets', '0')
+  end
+
+  return 1
+`
+
+// Adds to the index by name (ARGV[1]) an object (ARGV[2] is its ID) which has no hash (KEYS[1]) yet, i.e. one placed
+// before the index, without a name: the ID of an object does not tell its name. Returns whether it was added.
+const indexObjectScript = `
+  if redis.call('HEXISTS', KEYS[1], 'name') == 1 then
+    return 0
+  end
+
+  redis.call('ZADD', ARGV[1], 0, '\\0' .. ARGV[2])
+  redis.call('HSET', KEYS[1], 'name', '')
+  redis.call('HSETNX', KEYS[1], 'state', 'idle')
+  return 1
 `
 
 // Moves the fencing counter past the token stored in an object database, i.e. after the counters were lost
@@ -296,7 +382,36 @@ export const namespacesInterval = 1000
 // "inactive-moves": a member asked to give objects to another gives only those which are not in memory when told to,
 // see DurableObjectHost.moveObjects()
 // "active-limit": the member moves at most the objects in memory a request allows, see DurableObjectHost.moveObjects()
-export const memberFeatures = ['owned-index', 'inactive-moves', 'active-limit']
+// "objects-index": the member writes the index of the objects of each namespace, see docs/design/objects-index.md,
+// unless its configuration turns it off, see featuresOf()
+export const memberFeatures = ['owned-index', 'inactive-moves', 'active-limit', 'objects-index']
+
+// The features a member advertises with its configuration
+export function featuresOf (placement) {
+  return placement?.objectsIndex === false ? memberFeatures.filter(feature => feature !== 'objects-index') : memberFeatures
+}
+
+// The most objects of a page of the index, and the most objects with a prefix which are read to keep the ones in
+// memory, see ValkeyRegistry.listIndex()
+export const kIndexPageLimit = 100
+export const kIndexScanLimit = 1000
+
+const kIdLength = 64
+
+// The namespace key and the ID of an object key, "<application>/<namespace key>/<id>"
+function splitObjectKey (objectKey) {
+  const parts = objectKey.split('/')
+  return { keyId: parts[parts.length - 2], id: parts[parts.length - 1] }
+}
+
+function numberOrNull (value) {
+  if (value === null || value === undefined || value === '') {
+    return null
+  }
+
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
 // What an application which does not tell its features has: it was written before they were advertised by the
 // application itself
 const legacyFeatures = ['owned-index']
@@ -496,10 +611,15 @@ export class ValkeyRegistry {
   #namespacesLoading
   #strategy
   #getUtilization
+  #application
+  #objectsIndex
 
-  // busyUtilization is the event loop utilization above which a member is busy, see NamespaceStrategy
-  constructor ({ url, redis, keyPrefix, application, strategy, commandTimeout, logger, busyUtilization = 0.8 }) {
+  // busyUtilization is the event loop utilization above which a member is busy, see NamespaceStrategy. With
+  // objectsIndex, the leases write the index of the objects of each namespace, see docs/design/objects-index.md
+  constructor ({ url, redis, keyPrefix, application, strategy, commandTimeout, logger, busyUtilization = 0.8, objectsIndex = false }) {
     this.#prefix = `${keyPrefix}:${application}`
+    this.#application = application
+    this.#objectsIndex = objectsIndex
     this.#ownsRedis = !redis
     this.#redis = redis ?? ValkeyRegistry.connect(url, commandTimeout, logger)
     this.#logger = logger
@@ -507,6 +627,8 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doAcquireLease', { numberOfKeys: 3, lua: acquireLeaseScript })
     this.#redis.defineCommand('doRenewLeases', { lua: renewLeasesScript })
     this.#redis.defineCommand('doReleaseLease', { numberOfKeys: 1, lua: releaseLeaseScript })
+    this.#redis.defineCommand('doRepairObject', { numberOfKeys: 1, lua: repairObjectScript })
+    this.#redis.defineCommand('doIndexObject', { numberOfKeys: 1, lua: indexObjectScript })
     this.#redis.defineCommand('doRaiseFence', { numberOfKeys: 2, lua: raiseFenceScript })
     this.#redis.defineCommand('doSetAlarm', { numberOfKeys: 3, lua: setAlarmScript })
     this.#redis.defineCommand('doDeleteAlarm', { numberOfKeys: 3, lua: deleteAlarmScript })
@@ -633,9 +755,17 @@ export class ValkeyRegistry {
   }
 
   // Returns { token } when the lease is acquired (or already held by the owner), { owner, expiresAt } when another owner
-  // holds it, and { misrouted: true } when the object is placed on another member than the owner's
-  async acquireLease (objectKey, owner, ttl, memberId = ownerMember(owner)) {
-    const [acquired, value, pttl] = await this.#redis.doAcquireLease(this.#leaseKey(objectKey), this.#fenceKey(objectKey), this.#destinationKey(objectKey), owner, ttl, memberId)
+  // holds it, and { misrouted: true } when the object is placed on another member than the owner's. name is the name
+  // of the object, when the owner knows it, for the index of the objects.
+  async acquireLease (objectKey, owner, ttl, memberId = ownerMember(owner), { name = null } = {}) {
+    const index = []
+
+    if (this.#objectsIndex) {
+      const { keyId, id } = splitObjectKey(objectKey)
+      index.push('1', this.#namesKey(keyId), this.#activeKey(keyId), this.#infoKey(objectKey), id, name ?? '', Date.now())
+    }
+
+    const [acquired, value, pttl] = await this.#redis.doAcquireLease(this.#leaseKey(objectKey), this.#fenceKey(objectKey), this.#destinationKey(objectKey), owner, ttl, memberId, ...index)
 
     if (acquired === -1) {
       return { misrouted: true }
@@ -645,14 +775,32 @@ export class ValkeyRegistry {
   }
 
   // Extends the leases of the owner. Returns { renewed, moved }: the keys of the objects whose lease was extended, and
-  // those of the objects whose lease the owner still holds, but which were moved to another member
-  async renewLeases (owner, ttl, objectKeys, memberId = ownerMember(owner)) {
+  // those of the objects whose lease the owner still holds, but which were moved to another member.
+  //
+  // updates is what changed in some of the objects since the renewal before, for the index of the objects, as
+  // { objectKey, state, storageBytes, webSockets }, where the last two are null when they are not known. They are
+  // written with the leases, for those which were renewed.
+  async renewLeases (owner, ttl, objectKeys, memberId = ownerMember(owner), updates = []) {
     if (objectKeys.length === 0) {
       return { renewed: new Set(), moved: new Set() }
     }
 
     const keys = [...objectKeys.map(key => this.#leaseKey(key)), ...objectKeys.map(key => this.#destinationKey(key))]
-    const [renewed, moved] = await this.#redis.doRenewLeases(keys.length, ...keys, owner, ttl, memberId)
+    const changes = []
+
+    if (this.#objectsIndex && updates.length > 0) {
+      const indexes = new Map(objectKeys.map((key, i) => [key, i + 1]))
+
+      for (const { objectKey, state, storageBytes = null, webSockets = null } of updates) {
+        const index = indexes.get(objectKey)
+
+        if (index !== undefined) {
+          changes.push(index, this.#infoKey(objectKey), state, storageBytes ?? '', webSockets ?? '')
+        }
+      }
+    }
+
+    const [renewed, moved] = await this.#redis.doRenewLeases(keys.length, ...keys, owner, ttl, memberId, ...changes)
     return { renewed: new Set(renewed.map(index => objectKeys[index - 1])), moved: new Set(moved.map(index => objectKeys[index - 1])) }
   }
 
@@ -663,8 +811,257 @@ export class ValkeyRegistry {
     return owner === null ? null : { owner, token: Number(token) }
   }
 
-  async releaseLease (objectKey, owner) {
-    await this.#redis.doReleaseLease(this.#leaseKey(objectKey), owner)
+  // storageBytes is the size of the database of the object when it left memory, when the owner knows it, for the
+  // index of the objects
+  async releaseLease (objectKey, owner, { storageBytes = null } = {}) {
+    if (!this.#objectsIndex) {
+      await this.#redis.doReleaseLease(this.#leaseKey(objectKey), owner)
+      return
+    }
+
+    const { keyId, id } = splitObjectKey(objectKey)
+    await this.#redis.doReleaseLease(this.#leaseKey(objectKey), owner, '1', this.#activeKey(keyId), this.#infoKey(objectKey), id, Date.now(), storageBytes ?? '')
+  }
+
+  // Whether this registry writes the index of the objects, see docs/design/objects-index.md
+  get objectsIndex () {
+    return this.#objectsIndex
+  }
+
+  // Whether every live member writes the index of the objects: while one does not, the objects it activates are
+  // missing or late in the index
+  async objectsIndexComplete () {
+    const members = await this.listLiveMembers()
+    const pipeline = this.#redis.pipeline()
+
+    for (const { memberId } of members) {
+      pipeline.hget(this.#memberKey(memberId), 'features')
+    }
+
+    for (const [err, features] of await pipeline.exec()) {
+      if (err) {
+        throw err
+      }
+
+      if (features === null || !JSON.parse(features).includes('objects-index')) {
+        return false
+      }
+    }
+
+    return members.length > 0
+  }
+
+  // A page of the objects of a namespace (keyId is its key), from the index, see docs/design/objects-index.md.
+  //
+  // Without inMemory the objects are read by name: all of them, or those whose name starts with prefix. With it, the
+  // objects in memory are read by activation, the newest first; with a prefix too, the first kIndexScanLimit objects
+  // with the prefix are read by name, and the ones in memory are kept: truncated tells that there were more. An id
+  // answers for that object alone.
+  //
+  // Returns { total, inMemory, truncated, objects }: total is the number of the objects which match, inMemory the
+  // number of the objects of the namespace which are in memory, and each object is { id, name, memberId, state,
+  // storageBytes, webSockets, activatedAt, evictedAt }, where the state is "active", "hibernated" or "idle", the member
+  // is the one the object is placed on, and what is not known is null.
+  //
+  // An object which is in memory by the index, and has no lease, was left so by an owner which died: it is written as
+  // idle, and returned as such.
+  async listIndex ({ keyId, prefix = null, id = null, inMemory = false, offset = 0, limit = 20 }) {
+    const names = this.#namesKey(keyId)
+    const active = this.#activeKey(keyId)
+    const max = Math.min(Math.max(Math.trunc(limit) || 0, 1), kIndexPageLimit)
+    const from = Math.max(Math.trunc(offset) || 0, 0)
+    const byPrefix = typeof prefix === 'string' && prefix !== ''
+    const [[cardErr, card], [activeErr, activeCard]] = await this.#redis.pipeline().zcard(names).zcard(active).exec()
+
+    if (cardErr || activeErr) {
+      throw cardErr ?? activeErr
+    }
+
+    let ids
+    let total = null
+    let truncated = false
+
+    if (id !== null) {
+      ids = [id]
+    } else if (byPrefix) {
+      // The names are ordered by their bytes, and no byte of a name is 0xff
+      const min = `[${prefix}`
+      const end = Buffer.concat([Buffer.from(`[${prefix}`), Buffer.from([0xff])])
+
+      if (inMemory) {
+        const entries = await this.#redis.zrangebylex(names, min, end, 'LIMIT', 0, kIndexScanLimit + 1)
+        truncated = entries.length > kIndexScanLimit
+        const scanned = entries.slice(0, kIndexScanLimit).map(entry => entry.slice(-kIdLength))
+        const pipeline = this.#redis.pipeline()
+
+        for (const scannedId of scanned) {
+          pipeline.zscore(active, scannedId)
+        }
+
+        const scores = scanned.length > 0 ? await pipeline.exec() : []
+        const kept = scanned.filter((_, i) => scores[i][1] !== null)
+        total = kept.length
+        ids = kept.slice(from, from + max)
+      } else {
+        total = await this.#redis.zlexcount(names, min, end)
+        ids = (await this.#redis.zrangebylex(names, min, end, 'LIMIT', from, max)).map(entry => entry.slice(-kIdLength))
+      }
+    } else if (inMemory) {
+      total = activeCard
+      ids = await this.#redis.zrevrange(active, from, from + max - 1)
+    } else {
+      total = card
+      ids = (await this.#redis.zrange(names, from, from + max - 1)).map(entry => entry.slice(-kIdLength))
+    }
+
+    const objects = await this.#readObjects(keyId, ids)
+
+    if (id !== null) {
+      total = objects.length
+    }
+
+    return { total, inMemory: activeCard, truncated, objects }
+  }
+
+  // The objects of a namespace with the given IDs, as listIndex() returns them, without those the index does not have
+  async #readObjects (keyId, ids) {
+    if (ids.length === 0) {
+      return []
+    }
+
+    const pipeline = this.#redis.pipeline()
+    const objectKeys = ids.map(id => `${this.#application}/${keyId}/${id}`)
+
+    for (const objectKey of objectKeys) {
+      pipeline.hgetall(this.#infoKey(objectKey)).smembers(this.#destinationKey(objectKey)).hget(this.#leaseKey(objectKey), 'owner').zscore(this.#activeKey(keyId), splitObjectKey(objectKey).id)
+    }
+
+    const results = await pipeline.exec()
+    const objects = []
+    const dead = []
+
+    for (let i = 0; i < ids.length; i++) {
+      const [[infoErr, info], [membersErr, members], [leaseErr, owner], [activeErr, score]] = results.slice(i * 4, i * 4 + 4)
+
+      if (infoErr || membersErr || leaseErr || activeErr) {
+        throw infoErr ?? membersErr ?? leaseErr ?? activeErr
+      }
+
+      if (info.name === undefined) {
+        continue
+      }
+
+      // A lease tells that the object is in memory, whatever its hash says: its owner can run a version of
+      // Lavoratore which does not write it
+      const state = owner === null ? 'idle' : info.state === 'hibernated' ? 'hibernated' : 'active'
+
+      if (owner === null && (info.state !== 'idle' || score !== null)) {
+        dead.push(objectKeys[i])
+      }
+
+      objects.push({
+        id: ids[i],
+        name: info.name === '' ? null : info.name,
+        memberId: members[0] ?? null,
+        state,
+        storageBytes: numberOrNull(info.storageBytes),
+        webSockets: state === 'idle' ? 0 : (numberOrNull(info.webSockets) ?? 0),
+        activatedAt: numberOrNull(info.activatedAt),
+        evictedAt: state === 'idle' ? numberOrNull(info.evictedAt) : null
+      })
+    }
+
+    if (dead.length > 0) {
+      try {
+        await this.#repairObjects(keyId, dead)
+      } catch (err) {
+        this.#logger?.debug({ err: ensureLoggableError(err) }, 'Cannot repair the index of the Durable Objects.')
+      }
+    }
+
+    return objects
+  }
+
+  // Writes as idle the objects without a lease, see repairObjectScript. Returns how many were.
+  async #repairObjects (keyId, objectKeys) {
+    const pipeline = this.#redis.pipeline()
+
+    for (const objectKey of objectKeys) {
+      pipeline.doRepairObject(this.#leaseKey(objectKey), this.#activeKey(keyId), this.#infoKey(objectKey), splitObjectKey(objectKey).id)
+    }
+
+    let repaired = 0
+
+    for (const [err, result] of await pipeline.exec()) {
+      if (err) {
+        throw err
+      }
+
+      repaired += result
+    }
+
+    return repaired
+  }
+
+  // The live members with what is placed on each, as { memberId, address, placed, inMemory, promoted, draining,
+  // utilization, room, giving, deployment, features }: placed counts the objects placed on the member, from its owned
+  // set, and inMemory the ones it has in memory, i.e. its load. room is the number of objects the member can still
+  // take in memory, null when it has no cap or does not tell, and giving the objects it has to give away for lack of
+  // room, see memberPressure(): a member which gives, or has no room, is saturated.
+  async membersStatus () {
+    const members = await this.listLiveMembers()
+    const pipeline = this.#redis.pipeline()
+
+    for (const { memberId } of members) {
+      pipeline.scard(this.#ownedKey(memberId))
+    }
+
+    const counts = members.length > 0 ? await pipeline.exec() : []
+    const status = []
+
+    for (let i = 0; i < members.length; i++) {
+      const { memberId, address, load } = members[i]
+      const record = await this.getMember(memberId)
+
+      if (counts[i][0]) {
+        throw counts[i][0]
+      }
+
+      // The record expired meanwhile
+      if (record === null) {
+        continue
+      }
+
+      const pressure = await this.getPressure(memberId)
+      let giving = 0
+
+      for (const count of Object.values(pressure?.give ?? {})) {
+        giving += count
+      }
+
+      status.push({
+        memberId,
+        address,
+        placed: Number(counts[i][1]) || 0,
+        inMemory: Number(load) || 0,
+        promoted: record.promoted,
+        draining: record.draining,
+        utilization: record.utilization,
+        room: pressure !== null && Number.isFinite(pressure.room) ? pressure.room : null,
+        giving,
+        deployment: record.deployment,
+        features: record.features
+      })
+    }
+
+    return status.sort((a, b) => a.memberId.localeCompare(b.memberId))
+  }
+
+  // The time Valkey takes to answer, in milliseconds
+  async ping () {
+    const start = process.hrtime.bigint()
+    await this.#redis.ping()
+    return Number(process.hrtime.bigint() - start) / 1e6
   }
 
   // Returns the new token, or null when the owner does not hold the lease anymore
@@ -757,7 +1154,7 @@ export class ValkeyRegistry {
     const pattern = escapeGlob(objectKeyPrefix)
     const destinations = `${this.#prefix}:destination:`
 
-    for (const match of [`${destinations}${pattern}*`, `${this.#prefix}:do:lease:${pattern}*`, `${this.#prefix}:do:fence:${pattern}*`]) {
+    for (const match of [`${destinations}${pattern}*`, `${this.#prefix}:do:lease:${pattern}*`, `${this.#prefix}:do:fence:${pattern}*`, `${this.#prefix}:do:info:${pattern}*`]) {
       let cursor = '0'
 
       do {
@@ -785,6 +1182,13 @@ export class ValkeyRegistry {
           await this.#redis.del(...keys)
         }
       } while (cursor !== '0')
+    }
+
+    // The index of the objects of the namespace, see docs/design/objects-index.md
+    const keyId = objectKeyPrefix.split('/').filter(part => part !== '').at(-1)
+
+    if (keyId !== undefined) {
+      await this.#redis.del(this.#namesKey(keyId), this.#activeKey(keyId))
     }
 
     await this.deleteAlarms(objectKeyPrefix)
@@ -1009,7 +1413,11 @@ export class ValkeyRegistry {
   // one builder runs at a time: the others return { status: 'claimed' } at once. A build interrupted leaves no marker,
   // and the next one starts over. Returns { status, destinations, removed }: the placements indexed and the stale
   // entries removed.
-  async rebuildIndex ({ claim = true } = {}) {
+  //
+  // With objects, the index of the objects of each namespace is completed too, see docs/design/objects-index.md: the
+  // placed objects it does not have are added, without a name, and the objects it has in memory which have no lease
+  // are written as idle. The result then has { objects, repaired }, how many were added and how many repaired.
+  async rebuildIndex ({ claim = true, objects = false } = {}) {
     const claimKey = `${this.#indexKey()}:claim`
     const owner = `${process.pid}-${Math.random().toString(36).slice(2)}`
 
@@ -1018,6 +1426,12 @@ export class ValkeyRegistry {
     }
 
     const result = { status: 'built', destinations: 0, removed: 0 }
+    const keyIds = new Set()
+
+    if (objects) {
+      result.objects = 0
+      result.repaired = 0
+    }
 
     try {
       const memberIds = await this.#redis.smembers(`${this.#prefix}:members`)
@@ -1041,13 +1455,30 @@ export class ValkeyRegistry {
           pipeline.doIndexDestination(key, this.#ownedPrefix(), key.slice(prefix.length), ...memberIds)
         }
 
+        if (objects) {
+          for (const key of fresh) {
+            const objectKey = key.slice(prefix.length)
+            const { keyId, id } = splitObjectKey(objectKey)
+            keyIds.add(keyId)
+            pipeline.doIndexObject(this.#infoKey(objectKey), this.#namesKey(keyId), id)
+          }
+        }
+
         if (claim) {
           pipeline.pexpire(claimKey, indexClaimTtl)
         }
 
-        for (const [err] of await pipeline.exec()) {
+        const results = await pipeline.exec()
+
+        for (let i = 0; i < results.length; i++) {
+          const [err, value] = results[i]
+
           if (err) {
             throw err
+          }
+
+          if (objects && i >= fresh.length && i < fresh.length * 2) {
+            result.objects += value
           }
         }
 
@@ -1065,6 +1496,15 @@ export class ValkeyRegistry {
       }
 
       await this.#redis.set(this.#indexKey(), String(Date.now()))
+
+      // The objects in memory by the index which have no lease: their owner died
+      for (const keyId of keyIds) {
+        const ids = await this.#redis.zrange(this.#activeKey(keyId), 0, -1)
+
+        for (let i = 0; i < ids.length; i += 500) {
+          result.repaired += await this.#repairObjects(keyId, ids.slice(i, i + 500).map(id => `${this.#application}/${keyId}/${id}`))
+        }
+      }
     } finally {
       if (claim) {
         await this.#redis.del(claimKey)
@@ -1462,6 +1902,20 @@ export class ValkeyRegistry {
 
   #leaseKey (objectKey) {
     return `${this.#prefix}:do:lease:${objectKey}`
+  }
+
+  // The index of the objects of a namespace, see docs/design/objects-index.md: the objects by name, the objects in
+  // memory by activation, and what is shown of each object
+  #namesKey (keyId) {
+    return `${this.#prefix}:do:names:${keyId}`
+  }
+
+  #activeKey (keyId) {
+    return `${this.#prefix}:do:active:${keyId}`
+  }
+
+  #infoKey (objectKey) {
+    return `${this.#prefix}:do:info:${objectKey}`
   }
 
   #movedKey (objectKey) {

@@ -167,6 +167,72 @@ It indexes every placement and removes the entries whose object is not placed on
 
 The `plt:lavoratore:objects` message, sent to the application by another application of the Watt instance or by ICC through watt-extra, lists the objects the Watt instance holds, over its threads: `{ status: "ok", memberId, total, truncated, objects }`. Each object has its `className`, its `id`, its `name` when it is known, its `state` (`active`, or `hibernated` when it was evicted while its hibernatable WebSockets stay open), the size of its database as `storageBytes`, its open `webSockets`, its calls `inflight`, `lastUsed`, and its `load`, the CPU time of its events in cores, averaged over a minute. An object evicted with no WebSocket open is on no member, and is not listed. At most `limit` objects are returned, 1000 by default and at most, the most recently used first, and `total` counts them all. The message works with any placement. ICC, which reaches every Lavoratore application of the Watt instance, gets `{ status: "unsupported" }` from one without Durable Objects; such an application does not handle the message of another application.
 
+The list can be narrowed, to show a page of the objects of a Watt instance, or one object: `objects` keeps the given ones, as `{ className, id }`; `className` the objects of a class; `prefix` those whose name starts with it, or whose ID is it. `order` is `lastUsed`, the default, or `name`, and `offset` skips the first objects. `total` then counts the objects which match. Send it to one Watt instance, for what somebody looks at: to list the objects of a class over all the Watt instances, use the index below.
+
+### Listing the objects of a class
+
+With the coordinator placement, the objects of each class are indexed in Valkey: every object which was ever activated, by name, and the objects in memory, by activation. The `plt:lavoratore:objects:index` message, sent to the application of any Watt instance, reads a page of it: no Watt instance is asked for its objects, whatever their number, and the objects which are not in memory are listed too.
+
+```json
+{ "className": "Counter", "prefix": "cart-", "inMemory": false, "offset": 0, "limit": 20 }
+```
+
+```json
+{
+  "status": "ok",
+  "className": "Counter",
+  "total": 12400,
+  "inMemory": 126,
+  "truncated": false,
+  "complete": true,
+  "objects": [
+    { "id": "5855...b4c0", "name": "cart-42", "memberId": "pod-1", "state": "active", "storageBytes": 12288, "webSockets": 0, "activatedAt": 1794999600000, "evictedAt": null }
+  ]
+}
+```
+
+- Without `inMemory` the objects are read by name, those without a name first: all of them, or those whose name starts with `prefix`. With it, the objects in memory are read by activation, the newest first.
+- `name`, or `id`, answers for that object alone.
+- `limit` is 100 at most.
+- `total` counts the objects which match, and `inMemory` the objects of the class which are in memory.
+- With `inMemory` and a `prefix`, the first 1000 objects with the prefix are read, and the ones in memory are kept: `truncated` tells that more have the prefix.
+- The `state` of an object is `active`, `hibernated` (evicted while its hibernatable WebSockets stay open) or `idle`. `memberId` is the Watt instance it is placed on. `activatedAt` is when it was last activated, and `evictedAt` when it left memory: an idle object was last used between the two.
+- `complete` is false while a live Watt instance does not write the index: the objects it activates are missing or late.
+- The `status` is `unknown_class` for a class the application does not have, `invalid_id` for an ID which is not one of the application, and `unsupported` when `placement.objectsIndex` is false.
+
+The index is written with the leases of the objects, i.e. when an object is activated, when it leaves memory, and every few seconds for the objects in memory whose size or WebSockets changed: no call writes it, and the list is late by a few seconds at most. When an object was last used, its calls in flight and its load are not there: ask the Watt instance of the object, with `plt:lavoratore:objects` and `objects`.
+
+A Watt instance which is killed does not say that its objects left memory. Whoever reads a page finds them without a lease, writes them as idle and returns them as such; until their page is read, they count in `inMemory`.
+
+The objects placed before the index existed are added by `wattpm <application>:durable-objects:rebuild-index`, without a name: the ID of an object does not tell its name, which is written when the object is activated again by its name. An object reached by its ID alone has no name either.
+
+Without the coordinator placement there is no index, and one Watt instance: the message lists the objects it has in memory.
+
+`wattpm <application>:durable-objects:objects --class <name>` prints the same list, with `--prefix`, `--name` or `--id`, `--in-memory`, `--offset` and `--limit`.
+
+See [the design](design/objects-index.md).
+
+### Listing the members
+
+The `plt:lavoratore:members` message, sent to the application of any Watt instance, lists the live Watt instances from Valkey: `{ status: "ok", memberId, members }`, where each member has its `memberId`, its `address`, the objects `placed` on it, the ones it has `inMemory`, whether it is `promoted` and `draining`, the event loop `utilization` of its busiest thread, its `room` (the objects it can still take in memory, null when it has no cap) and the objects it is `giving` away for lack of room, see [saturation and scaling](#saturation-and-scaling).
+
+### Diagnosing a cluster
+
+`wattpm <application>:durable-objects:diagnose` checks that everything reaches what it needs. It reaches Valkey and the replica from where it runs, then asks every live Watt instance what it reaches: Valkey, the replica, and each of the other Watt instances, with the time each took to answer. It prints the members as above, and warns when none of them can take more objects, i.e. each is draining, not promoted, saturated or busy: the application then needs more Watt instances. It exits with an error when a check fails.
+
+```
+Valkey answers from here in 0.8 ms.
+The replica answers from here in 31 ms.
+Live members of the application "objects":
+  pod-1: ws://10.0.1.4:3043, 4120 Durable Objects placed, 310 in memory, room for 690 more in memory, utilization 12%
+    reaches Valkey (0.6 ms), the replica (24 ms), "pod-2" (1.9 ms)
+  pod-2: ws://10.0.2.7:3043, 4098 Durable Objects placed, 295 in memory, room for 705 more in memory, utilization 9%
+    reaches Valkey (0.7 ms), the replica (27 ms), "pod-1" (2.1 ms)
+Every member reaches Valkey, the replica and the other members.
+```
+
+The command runs from a place which reaches Valkey and the Watt instances, i.e. a pod of the application. The `plt:lavoratore:diagnose` message asks one Watt instance what it reaches: `{ status: "ok", memberId, valkey, replica, members }`, where each check is `{ ok: true, ms }` or `{ ok: false, error }`, `replica` is null without one, and `members` has a check per other live Watt instance.
+
 ### Rebalancing
 
 With a [replica](#replication), the objects are moved between the members so that each class is spread evenly, and leaves the members which are draining or belong to an older deployment: a member which joins receives objects within a few rounds, instead of only the new ones, and a new deployment receives the objects of the previous one while both run, so that the shutdown drain of the old pods has less to move. The rebalancer runs from the thread which delivers the alarms, the worker with the lowest index of the application or [lavoratore-caposquadra](#lavoratore-caposquadra), and one member per application rebalances at a time, under a claim in Valkey. It needs the [index](#the-index-of-the-objects-of-each-member).

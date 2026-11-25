@@ -1332,6 +1332,10 @@ export interface PlatformaticLavoratoreConfig {
          */
         promoted?: boolean;
         /**
+         * Whether the objects of each class are indexed in Valkey, by name, to be listed and searched without asking every Watt instance. The index takes some hundreds of bytes of Valkey per object which was ever activated: turn it off for an application with more objects than its Valkey should hold.
+         */
+        objectsIndex?: boolean;
+        /**
          * How the objects are moved between the Watt instances to spread them evenly, and away from the draining ones and the older deployments. Requires "storage.replica".
          */
         rebalance?: {

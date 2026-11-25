@@ -55,7 +55,7 @@ test('lavoratore-caposquadra writes the features the application gives, and publ
   const member = await cluster.start({ ttl: 60 })
 
   // The features are those of the application, which joined with them, not the ones of this package
-  deepStrictEqual(JSON.parse((await record('objects', member)).features), ['owned-index', 'inactive-moves', 'active-limit'])
+  deepStrictEqual(JSON.parse((await record('objects', member)).features), ['owned-index', 'inactive-moves', 'active-limit', 'objects-index'])
 
   // The threads of the application have no history at first: it is not known. Once they have, a figure is published
   // by the heartbeat which follows.

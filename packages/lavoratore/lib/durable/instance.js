@@ -717,6 +717,10 @@ export class Instance {
       return this.#closed
     }
 
+    // The size of the database when the object leaves memory, for the index of the objects: it cannot be told once
+    // the storage is closed
+    this.closedDatabaseSize = this.knownDatabaseSize
+
     this.#stopIdleTimer()
 
     for (const ws of this.#sockets) {

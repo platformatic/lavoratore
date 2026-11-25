@@ -1,0 +1,266 @@
+import { deepStrictEqual, match, ok, strictEqual } from 'node:assert'
+import { randomUUID } from 'node:crypto'
+import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { Redis } from 'iovalkey'
+import { featuresOf, ValkeyRegistry } from '../lib/durable/valkey.js'
+import { createCluster, getJSON, runCommand, sendCommand, valkeyUrl, waitFor } from './cluster.js'
+
+const skip = valkeyUrl ? false : 'PLT_TESTS_VALKEY_URL is not set'
+const logger = { warn () {}, debug () {} }
+const run = randomUUID().slice(0, 8)
+const indexMessage = 'plt:lavoratore:objects:index'
+
+function createRegistry (t, options = {}) {
+  const registry = new ValkeyRegistry({ url: valkeyUrl, keyPrefix: `lavoratore-test-${randomUUID()}`, application: 'app', strategy: 'least-loaded', commandTimeout: 1000, logger, objectsIndex: true, ...options })
+  t.after(() => registry.close())
+  return registry
+}
+
+// IDs are 64 characters, as the index expects
+function idOf (n) {
+  return String(n).padStart(64, '0')
+}
+
+function keyOf (n, keyId = 'ns') {
+  return `app/${keyId}/${idOf(n)}`
+}
+
+test('the leases write the index of the objects, which lists them by name, by prefix and in memory', { skip }, async t => {
+  const registry = createRegistry(t)
+  const names = ['cart-2', 'cart-1', 'user-1', null]
+
+  for (let i = 0; i < names.length; i++) {
+    deepStrictEqual(await registry.acquireLease(keyOf(i), 'a#0', 60000, 'a', { name: names[i] }), { token: 1 })
+    await sleep(2)
+  }
+
+  // By name, the object without a name first
+  let page = await registry.listIndex({ keyId: 'ns' })
+  deepStrictEqual({ total: page.total, inMemory: page.inMemory, truncated: page.truncated }, { total: 4, inMemory: 4, truncated: false })
+  deepStrictEqual(page.objects.map(object => object.name), [null, 'cart-1', 'cart-2', 'user-1'])
+  deepStrictEqual(page.objects.map(object => object.id), [idOf(3), idOf(1), idOf(0), idOf(2)])
+  ok(page.objects.every(object => object.state === 'active' && object.activatedAt > 0 && object.evictedAt === null && object.storageBytes === null && object.memberId === null))
+
+  // By prefix, and in pages
+  page = await registry.listIndex({ keyId: 'ns', prefix: 'cart-' })
+  strictEqual(page.total, 2)
+  deepStrictEqual(page.objects.map(object => object.name), ['cart-1', 'cart-2'])
+  deepStrictEqual((await registry.listIndex({ keyId: 'ns', offset: 1, limit: 2 })).objects.map(object => object.name), ['cart-1', 'cart-2'])
+  deepStrictEqual((await registry.listIndex({ keyId: 'ns', prefix: 'nobody' })), { total: 0, inMemory: 4, truncated: false, objects: [] })
+
+  // One object, by its ID
+  page = await registry.listIndex({ keyId: 'ns', id: idOf(2) })
+  deepStrictEqual([page.total, page.objects[0].name], [1, 'user-1'])
+  strictEqual((await registry.listIndex({ keyId: 'ns', id: idOf(99) })).total, 0)
+
+  // The renewal carries what changed, for the leases the owner holds only
+  await registry.renewLeases('a#0', 60000, [keyOf(0), keyOf(1)], 'a', [
+    { objectKey: keyOf(0), state: 'active', storageBytes: 8192, webSockets: 2 },
+    { objectKey: keyOf(1), state: 'hibernated', storageBytes: null, webSockets: 1 }
+  ])
+  await registry.renewLeases('b#0', 60000, [keyOf(2)], 'b', [{ objectKey: keyOf(2), state: 'active', storageBytes: 1, webSockets: 9 }])
+
+  page = await registry.listIndex({ keyId: 'ns', prefix: 'cart-' })
+  deepStrictEqual(page.objects.map(({ state, storageBytes, webSockets }) => ({ state, storageBytes, webSockets })), [
+    { state: 'hibernated', storageBytes: null, webSockets: 1 },
+    { state: 'active', storageBytes: 8192, webSockets: 2 }
+  ])
+  strictEqual((await registry.listIndex({ keyId: 'ns', id: idOf(2) })).objects[0].webSockets, 0)
+
+  // A released object is idle, and stays in the list with the size it had
+  await registry.releaseLease(keyOf(0), 'a#0', { storageBytes: 12288 })
+  await registry.releaseLease(keyOf(2), 'b#0')
+  page = await registry.listIndex({ keyId: 'ns', id: idOf(0) })
+  deepStrictEqual({ ...page.objects[0], activatedAt: 0, evictedAt: page.objects[0].evictedAt > 0 }, { id: idOf(0), name: 'cart-2', memberId: null, state: 'idle', storageBytes: 12288, webSockets: 0, activatedAt: 0, evictedAt: true })
+  strictEqual((await registry.listIndex({ keyId: 'ns', id: idOf(2) })).objects[0].state, 'active')
+
+  // In memory, the newest activation first
+  page = await registry.listIndex({ keyId: 'ns', inMemory: true })
+  deepStrictEqual([page.total, page.inMemory], [3, 3])
+  deepStrictEqual(page.objects.map(object => object.id), [idOf(3), idOf(2), idOf(1)])
+  page = await registry.listIndex({ keyId: 'ns', inMemory: true, prefix: 'cart-' })
+  deepStrictEqual([page.total, page.objects.map(object => object.name)], [1, ['cart-1']])
+
+  // An object first reached by its ID learns its name from the first lease which has it
+  await registry.releaseLease(keyOf(3), 'a#0')
+  await registry.acquireLease(keyOf(3), 'a#0', 60000, 'a', { name: 'late' })
+  deepStrictEqual((await registry.listIndex({ keyId: 'ns' })).objects.map(object => object.name), ['cart-1', 'cart-2', 'late', 'user-1'])
+  await registry.releaseLease(keyOf(3), 'a#0')
+  await registry.acquireLease(keyOf(3), 'a#0', 60000, 'a')
+  strictEqual((await registry.listIndex({ keyId: 'ns', id: idOf(3) })).objects[0].name, 'late')
+
+  // The objects of another namespace are not listed, and the deletion of a namespace deletes its index
+  await registry.acquireLease(keyOf(0, 'other'), 'a#0', 60000, 'a', { name: 'elsewhere' })
+  strictEqual((await registry.listIndex({ keyId: 'ns' })).total, 4)
+  await registry.deleteObjects('app/ns/')
+  deepStrictEqual(await registry.listIndex({ keyId: 'ns' }), { total: 0, inMemory: 0, truncated: false, objects: [] })
+  strictEqual((await registry.listIndex({ keyId: 'ns', id: idOf(0) })).total, 0)
+  strictEqual((await registry.listIndex({ keyId: 'other' })).total, 1)
+})
+
+test('an object left in memory by an owner which died is listed as idle, and a registry without the index writes none', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const registry = createRegistry(t, { keyPrefix })
+  const plain = createRegistry(t, { keyPrefix, objectsIndex: false })
+
+  await registry.acquireLease(keyOf(1), 'a#0', 50, 'a', { name: 'dead' })
+  await registry.acquireLease(keyOf(2), 'a#0', 60000, 'a', { name: 'live' })
+  await sleep(100)
+
+  // The lease expired: the object is still in memory by the index, until somebody reads it
+  let page = await registry.listIndex({ keyId: 'ns', inMemory: true })
+  deepStrictEqual([page.inMemory, page.objects.map(({ name, state }) => `${name} ${state}`)], [2, ['live active', 'dead idle']])
+  page = await registry.listIndex({ keyId: 'ns', inMemory: true })
+  deepStrictEqual([page.inMemory, page.objects.map(object => object.name)], [1, ['live']])
+
+  // An owner without the index holds a lease: the object is in memory, whatever its hash says
+  await plain.acquireLease(keyOf(1), 'b#0', 60000, 'b', { name: 'dead' })
+  await plain.acquireLease(keyOf(3), 'b#0', 60000, 'b', { name: 'unlisted' })
+  page = await registry.listIndex({ keyId: 'ns' })
+  deepStrictEqual(page.objects.map(({ name, state }) => `${name} ${state}`), ['dead active', 'live active'])
+  await plain.releaseLease(keyOf(1), 'b#0')
+  strictEqual((await registry.listIndex({ keyId: 'ns', id: idOf(1) })).objects[0].state, 'idle')
+
+  // The features follow the setting, and the index is complete once every live member writes it
+  deepStrictEqual([featuresOf({ objectsIndex: true }).includes('objects-index'), featuresOf({ objectsIndex: false }).includes('objects-index')], [true, false])
+  strictEqual(await registry.objectsIndexComplete(), false)
+
+  for (const [memberId, placement] of [['a', { objectsIndex: true }], ['b', { objectsIndex: false }]]) {
+    await registry.setMemberNamespaces(memberId, ['ns'], { features: featuresOf(placement) })
+    await registry.member({ memberId, address: `ws://${memberId}`, ttl: 60, getLoad: () => 3 }).heartbeat()
+  }
+
+  strictEqual(await registry.objectsIndexComplete(), false)
+  await registry.setMemberNamespaces('b', ['ns'], { features: featuresOf({}) })
+  strictEqual(await registry.objectsIndexComplete(), true)
+
+  // The members, with what is placed on each
+  const placed = await registry.resolve(keyOf(7), false)
+  const members = await registry.membersStatus()
+  deepStrictEqual(members.map(({ memberId, placed, promoted, draining, room, giving }) => ({ memberId, placed, promoted, draining, room, giving })), [
+    { memberId: 'a', placed: placed.memberId === 'a' ? 1 : 0, promoted: true, draining: false, room: null, giving: 0 },
+    { memberId: 'b', placed: placed.memberId === 'b' ? 1 : 0, promoted: true, draining: false, room: null, giving: 0 }
+  ])
+  ok(members.every(member => member.inMemory >= 3))
+  ok((await registry.ping()) >= 0)
+})
+
+test('the build of the index adds the objects placed before it, and repairs those of the owners which died', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const registry = createRegistry(t, { keyPrefix })
+  const redis = new Redis(valkeyUrl)
+  t.after(() => redis.quit())
+
+  // Placed by a version without the index, one of them active
+  await redis.sadd(`${keyPrefix}:app:destination:${keyOf(1)}`, 'a')
+  await redis.sadd(`${keyPrefix}:app:destination:${keyOf(2)}`, 'a')
+  await createRegistry(t, { keyPrefix, objectsIndex: false }).acquireLease(keyOf(2), 'a#0', 60000, 'a')
+  // Indexed, and left in memory by an owner which died
+  await redis.sadd(`${keyPrefix}:app:destination:${keyOf(3)}`, 'a')
+  await registry.acquireLease(keyOf(3), 'a#0', 20, 'a', { name: 'known' })
+  await sleep(50)
+
+  deepStrictEqual(await registry.rebuildIndex({ claim: false, objects: true }), { status: 'built', destinations: 3, removed: 0, objects: 2, repaired: 1 })
+  deepStrictEqual(await registry.rebuildIndex({ claim: false, objects: true }), { status: 'built', destinations: 3, removed: 0, objects: 0, repaired: 0 })
+  deepStrictEqual(await registry.rebuildIndex({ claim: false }), { status: 'built', destinations: 3, removed: 0 })
+
+  const page = await registry.listIndex({ keyId: 'ns' })
+  deepStrictEqual([page.total, page.inMemory], [3, 0])
+  deepStrictEqual(page.objects.map(({ id, name, state, memberId }) => ({ id, name, state, memberId })), [
+    { id: idOf(1), name: null, state: 'idle', memberId: 'a' },
+    { id: idOf(2), name: null, state: 'active', memberId: 'a' },
+    { id: idOf(3), name: 'known', state: 'idle', memberId: 'a' }
+  ])
+})
+
+test('any member lists the objects of a class from the index, with the members and what each reaches', { skip }, async t => {
+  const cluster = await createCluster(t)
+  const a = await cluster.start({ idleTimeout: 4000 })
+  const b = await cluster.start({ idleTimeout: 4000 })
+  const carts = Array.from({ length: 12 }, (_, i) => `cart-${run}-${String(i).padStart(2, '0')}`)
+  const users = Array.from({ length: 3 }, (_, i) => `user-${run}-${i}`)
+  const list = (member, query) => sendCommand(member, 'objects', indexMessage, { className: 'Counter', ...query })
+
+  await Promise.all([...carts, ...users].map(name => getJSON(a, `/counter/${name}/increment`)))
+
+  // Any member answers, with the objects of both
+  let page = await list(b, {})
+  deepStrictEqual({ status: page.status, className: page.className, total: page.total, inMemory: page.inMemory, complete: page.complete }, { status: 'ok', className: 'Counter', total: 15, inMemory: 15, complete: true })
+  deepStrictEqual(page.objects.map(object => object.name), [...carts, ...users])
+  ok(page.objects.every(object => object.state === 'active' && [a.memberId, b.memberId].includes(object.memberId) && object.activatedAt > 0))
+  deepStrictEqual(new Set(page.objects.map(object => object.memberId)), new Set([a.memberId, b.memberId]))
+
+  page = await list(a, { prefix: `cart-${run}-`, offset: 5, limit: 5 })
+  deepStrictEqual([page.total, page.objects.map(object => object.name)], [12, carts.slice(5, 10)])
+  page = await list(a, { name: users[1] })
+  deepStrictEqual([page.total, page.objects[0].name], [1, users[1]])
+  deepStrictEqual((await list(a, { id: page.objects[0].id })).objects, page.objects)
+  strictEqual((await list(a, { inMemory: true, limit: 100 })).objects.length, 15)
+  deepStrictEqual(await list(a, { id: 'nope' }), { status: 'invalid_id' })
+  deepStrictEqual(await sendCommand(a, 'objects', indexMessage, { className: 'Missing' }), { status: 'unknown_class' })
+
+  // The size of the databases comes with the renewal of the leases
+  ok(await waitFor(async () => (await list(a, {})).objects.every(object => object.storageBytes > 0), 15000), 'The sizes were not written')
+
+  // The members, and what each is placed
+  const { status, members } = await sendCommand(b, 'objects', 'plt:lavoratore:members', {})
+  strictEqual(status, 'ok')
+  deepStrictEqual(members.map(member => member.memberId), [a.memberId, b.memberId].sort())
+  strictEqual(members.reduce((sum, member) => sum + member.placed, 0), 15)
+  ok(members.every(member => member.promoted && !member.draining))
+
+  // A member lists its own objects in pages, by name, and one of them
+  const own = await sendCommand(a, 'objects', 'plt:lavoratore:objects', { className: 'Counter', order: 'name', limit: 2, offset: 1 })
+  const all = await sendCommand(a, 'objects', 'plt:lavoratore:objects', { order: 'name' })
+  strictEqual(own.total, all.total)
+  deepStrictEqual(own.objects.map(object => object.name), all.objects.slice(1, 3).map(object => object.name))
+  deepStrictEqual(all.objects.map(object => object.name), all.objects.map(object => object.name).sort())
+  const [first] = all.objects
+  deepStrictEqual((await sendCommand(a, 'objects', 'plt:lavoratore:objects', { objects: [{ className: 'Counter', id: first.id }] })).objects.map(object => object.id), [first.id])
+  deepStrictEqual((await sendCommand(a, 'objects', 'plt:lavoratore:objects', { prefix: first.name })).objects.map(object => object.id), [first.id])
+
+  // Each member reaches Valkey and the other one
+  const report = await sendCommand(a, 'objects', 'plt:lavoratore:diagnose', {})
+  deepStrictEqual({ status: report.status, memberId: report.memberId, valkey: report.valkey.ok, replica: report.replica }, { status: 'ok', memberId: a.memberId, valkey: true, replica: null })
+  deepStrictEqual(report.members.map(({ memberId, ok }) => ({ memberId, ok })), [{ memberId: b.memberId, ok: true }])
+
+  // The commands, from outside the members
+  const listed = await runCommand(t, a, cluster, 'objects:durable-objects:objects', ['--class', 'Counter', '--prefix', `user-${run}-`], { fixture: 'durable-cluster' })
+  deepStrictEqual(listed.failures, [])
+  match(listed.messages[0], /3 which match, 15 of the class in memory/)
+  strictEqual(listed.messages.length, 4)
+  match(listed.messages[1], new RegExp(`"${users[0]}" \\([0-9a-f]{64}\\): active on "(${a.memberId}|${b.memberId})", .* KB, activated 20`))
+
+  const diagnosed = await runCommand(t, a, cluster, 'objects:durable-objects:diagnose', [], { fixture: 'durable-cluster' })
+  deepStrictEqual(diagnosed.failures, [])
+  deepStrictEqual(diagnosed.warnings, [])
+  ok(diagnosed.messages.some(message => message.includes('reaches Valkey') && message.includes(`"${b.memberId}"`)), diagnosed.messages.join('\n'))
+  match(diagnosed.messages.at(-1), /Every member reaches Valkey/)
+
+  // The objects of a member which is killed are idle once their leases expire, and stay in the list
+  const onB = (await list(a, { limit: 100 })).objects.filter(object => object.memberId === b.memberId)
+  await b.kill()
+
+  ok(await waitFor(async () => {
+    const { objects } = await list(a, { name: onB[0].name })
+    return objects[0].state === 'idle'
+  }, 30000), 'The object of the killed member stayed in memory')
+
+  // Only the objects somebody read are repaired: the others are when their page is read
+  page = await list(a, { inMemory: true, limit: 100 })
+  strictEqual(page.total, 15 - 1)
+  ok(await waitFor(async () => (await list(a, {})).inMemory === 15 - onB.length, 5000), 'The objects of the killed member stayed in memory')
+
+  // The objects of a member which stops leave memory, with the size of their databases and when they were evicted
+  const redis = new Redis(valkeyUrl)
+  t.after(() => redis.quit())
+  const [names] = await redis.keys(`${cluster.keyPrefix}:objects:do:names:*`)
+  const registry = createRegistry(t, { keyPrefix: cluster.keyPrefix, application: 'objects' })
+  await a.close()
+
+  page = await registry.listIndex({ keyId: names.split(':').at(-1), limit: 100 })
+  deepStrictEqual([page.total, page.inMemory], [15, 0])
+  ok(page.objects.every(object => object.state === 'idle' && object.storageBytes > 0))
+  ok(page.objects.filter(object => object.memberId === a.memberId).every(object => object.evictedAt >= object.activatedAt))
+})

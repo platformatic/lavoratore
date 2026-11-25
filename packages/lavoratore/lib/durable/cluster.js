@@ -90,6 +90,16 @@ class MemberGateway extends RpcTarget {
   loads () {
     return this.#node.handle(this.#session, router => router.loads(this.#node.application))
   }
+
+  // Answered by the thread which accepted the session: whoever asks reached this member
+  ping () {
+    return this.#node.memberId
+  }
+
+  // What this member reaches: Valkey, the replica and the other members, see DurableObjectHost.diagnoseMember()
+  diagnose () {
+    return this.#node.handle(this.#session, router => router.diagnose(this.#node.application))
+  }
 }
 
 // The namespace key of an object key, "<application>/<namespace key>/<id>"
@@ -307,6 +317,36 @@ export class ClusterNode {
   // Asks a member for the load of its objects by namespace
   loads (member) {
     return this.#send(member, 'loads', gateway => gateway.loads())
+  }
+
+  // Reaches a member, and throws when it cannot. A member of a version of Lavoratore without the method was reached
+  // too: it answered that it does not have it.
+  async ping (member) {
+    const gateway = await this.#connect(member)
+
+    try {
+      await gateway.ping()
+    } catch (err) {
+      if (!isMissingMethod(err, 'ping')) {
+        throw err
+      }
+    }
+  }
+
+  // Asks a member what it reaches, see DurableObjectHost.diagnoseMember(): null when it runs a version of Lavoratore
+  // which cannot tell
+  async diagnose (member) {
+    const gateway = await this.#connect(member)
+
+    try {
+      return await gateway.diagnose()
+    } catch (err) {
+      if (isMissingMethod(err, 'diagnose')) {
+        return null
+      }
+
+      throw err
+    }
   }
 
   async #send (member, method, fn) {

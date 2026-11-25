@@ -112,6 +112,11 @@ export class DurableObjectRouter {
     return this.#call(application, 'loads', false, gateway => gateway.loads())
   }
 
+  // What this member reaches, checked by any of its threads (see DurableObjectHost.diagnoseMember())
+  diagnose (application) {
+    return this.#call(application, 'diagnose', false, gateway => gateway.diagnose())
+  }
+
   close () {
     for (const port of this.#ports) {
       port.close()
