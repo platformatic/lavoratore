@@ -199,7 +199,7 @@ importers:
     dependencies:
       '@aws-sdk/client-s3':
         specifier: ^3.1161.0
-        version: 3.1175.0
+        version: 3.1176.0
       '@iarna/toml':
         specifier: ^2.2.5
         version: 2.2.5
@@ -303,7 +303,7 @@ importers:
     dependencies:
       '@aws-sdk/client-s3':
         specifier: ^3.1161.0
-        version: 3.1175.0
+        version: 3.1176.0
       '@platformatic/basic':
         specifier: ^3.75.0
         version: 3.80.2(supports-color@7.2.0)
@@ -346,8 +346,8 @@ packages:
     resolution: {integrity: sha512-OgxgE64MkHNGtt7YJc2Q+d1maGnYcEkCw5r+UO7cM78iVzyMhXFVMgm5un1FZzk4XB8lv436zYduIWLH9ibdBg==}
     engines: {node: '>=20.0.0'}
 
-  '@aws-sdk/client-s3@3.1175.0':
-    resolution: {integrity: sha512-vBbIL3dsLsCLfoq7M8PXAybnPkFz7hbGiy6l+RCA81z6vXS88HfxPuxT+e3iuNjR4gXS7QxRSJa/4oSbsEc/Ag==}
+  '@aws-sdk/client-s3@3.1176.0':
+    resolution: {integrity: sha512-ZD0T/34Rx8cyCF7KjT9DpKbeeUjPvdDTgcOzdn/NOHQIQ3GdMc7NIdfea3GUBI+rFaxvlLsQ4auV1eNR8pvkAQ==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/core@3.981.1':
@@ -768,6 +768,12 @@ packages:
   '@platformatic/runtime@3.80.2':
     resolution: {integrity: sha512-7fmKh/5UzIqEi0j1XTmaSnd2DS0aW5/M2Y2WiAhl1MNGrD0F8r1H5BjyebL09fMqjUYOSNGq4yUqXVPXWyegww==}
     engines: {node: '>=22.19.0'}
+
+  '@platformatic/sqlite-js-stream-paged-vfs-darwin-arm64@0.7.0':
+    resolution: {integrity: sha512-OF4YovlfjkbzwgkXT0fzYFsOQYMZwTAs2uspReEDT/QYpTbVZ1hcal8dEVhK4PXI9QthAGjexd2mKIS7g5S09w==}
+    engines: {node: '>=24'}
+    cpu: [arm64]
+    os: [darwin]
 
   '@platformatic/sqlite-js-stream-paged-vfs-darwin-x64@0.7.0':
     resolution: {integrity: sha512-nxzTzCda5Ak/ZB5g5SLog9PQgtIurlfg/wc+xfzMtvqJVFB9EmZvHK8y6evQXmSOu03uC2DeBBZJFwCoUNSUtg==}
@@ -2093,7 +2099,7 @@ snapshots:
       '@smithy/types': 4.20.0
       tslib: 2.8.1
 
-  '@aws-sdk/client-s3@3.1175.0':
+  '@aws-sdk/client-s3@3.1176.0':
     dependencies:
       '@aws-sdk/checksums': 3.1002.6
       '@aws-sdk/core': 3.981.1
@@ -2777,6 +2783,9 @@ snapshots:
       - supports-color
       - utf-8-validate
 
+  '@platformatic/sqlite-js-stream-paged-vfs-darwin-arm64@0.7.0':
+    optional: true
+
   '@platformatic/sqlite-js-stream-paged-vfs-darwin-x64@0.7.0':
     optional: true
 
@@ -2794,6 +2803,7 @@ snapshots:
 
   '@platformatic/sqlite-js-stream-paged-vfs@0.7.0':
     optionalDependencies:
+      '@platformatic/sqlite-js-stream-paged-vfs-darwin-arm64': 0.7.0
       '@platformatic/sqlite-js-stream-paged-vfs-darwin-x64': 0.7.0
       '@platformatic/sqlite-js-stream-paged-vfs-linux-arm64-gnu': 0.7.0
       '@platformatic/sqlite-js-stream-paged-vfs-linux-arm64-musl': 0.7.0
@@ -2809,7 +2819,7 @@ snapshots:
 
   '@platformatic/sqlite-js-stream-s3@0.7.0(@platformatic/sqlite-js-stream-paged-vfs@0.7.0)':
     dependencies:
-      '@aws-sdk/client-s3': 3.1175.0
+      '@aws-sdk/client-s3': 3.1176.0
       '@platformatic/sqlite-js-stream': 0.7.0(@platformatic/sqlite-js-stream-paged-vfs@0.7.0)
     transitivePeerDependencies:
       - '@platformatic/sqlite-js-stream-paged-vfs'
