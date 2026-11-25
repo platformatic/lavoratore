@@ -193,6 +193,7 @@ With the coordinator placement, the objects of each class are indexed in Valkey:
 
 - Without `inMemory` the objects are read by name, those without a name first: all of them, or those whose name starts with `prefix`. With it, the objects in memory are read by activation, the newest first.
 - `name`, or `id`, answers for that object alone.
+- `memberId` lists the objects of the class placed on that Watt instance instead, in memory or not, by ID: they are read from the set of the objects of the Watt instance, which has no order and no names, so `prefix` and `inMemory` do not apply. At most 10000 objects of the Watt instance are read, and `truncated` tells that it has more.
 - `limit` is 100 at most.
 - `total` counts the objects which match, and `inMemory` the objects of the class which are in memory.
 - With `inMemory` and a `prefix`, the first 1000 objects with the prefix are read, and the ones in memory are kept: `truncated` tells that more have the prefix.
@@ -208,13 +209,15 @@ The objects placed before the index existed are added by `wattpm <application>:d
 
 Without the coordinator placement there is no index, and one Watt instance: the message lists the objects it has in memory.
 
-`wattpm <application>:durable-objects:objects --class <name>` prints the same list, with `--prefix`, `--name` or `--id`, `--in-memory`, `--offset` and `--limit`.
+`wattpm <application>:durable-objects:objects --class <name>` prints the same list, with `--prefix`, `--name` or `--id`, `--in-memory`, `--member`, `--offset` and `--limit`.
 
 See [the design](design/objects-index.md).
 
 ### Listing the members
 
-The `plt:lavoratore:members` message, sent to the application of any Watt instance, lists the live Watt instances from Valkey: `{ status: "ok", memberId, members }`, where each member has its `memberId`, its `address`, the objects `placed` on it, the ones it has `inMemory`, whether it is `promoted` and `draining`, the event loop `utilization` of its busiest thread, its `room` (the objects it can still take in memory, null when it has no cap) and the objects it is `giving` away for lack of room, see [saturation and scaling](#saturation-and-scaling).
+The `plt:lavoratore:members` message, sent to the application of any Watt instance, lists the live Watt instances from Valkey: `{ status: "ok", memberId, members }`, where each member has its `memberId`, its `address`, the objects `placed` on it, the ones it has `inMemory`, whether it is `promoted` and `draining`, the event loop `utilization` of its busiest thread, its `room` (the objects it can still take in memory, null when it has no cap), the objects it is `giving` away for lack of room, and its `saturation`, the one of its fullest thread, null when it does not tell, see [saturation and scaling](#saturation-and-scaling).
+
+With `memberId`, only that Watt instance is returned, with `placedByClass` too: the objects placed on it, counted by class. It reads the whole set of the objects of the Watt instance, so ask it for the one somebody looks at, not for all.
 
 ### Diagnosing a cluster
 

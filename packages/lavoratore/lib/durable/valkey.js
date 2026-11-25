@@ -395,6 +395,8 @@ export function featuresOf (placement) {
 // memory, see ValkeyRegistry.listIndex()
 export const kIndexPageLimit = 100
 export const kIndexScanLimit = 1000
+// The most objects placed on a member which are read to list those of a class, see ValkeyRegistry.listIndex()
+export const kMemberScanLimit = 10000
 
 const kIdLength = 64
 
@@ -863,9 +865,13 @@ export class ValkeyRegistry {
   // storageBytes, webSockets, activatedAt, evictedAt }, where the state is "active", "hibernated" or "idle", the member
   // is the one the object is placed on, and what is not known is null.
   //
+  // With memberId, the objects of the namespace which are placed on that member are listed, in memory or not, by ID:
+  // they are read from the set of the objects of the member, which has no order and no names, so prefix and inMemory
+  // do not apply, and at most kMemberScanLimit objects of the member are read: truncated tells that it has more.
+  //
   // An object which is in memory by the index, and has no lease, was left so by an owner which died: it is written as
   // idle, and returned as such.
-  async listIndex ({ keyId, prefix = null, id = null, inMemory = false, offset = 0, limit = 20 }) {
+  async listIndex ({ keyId, prefix = null, id = null, inMemory = false, memberId = null, offset = 0, limit = 20 }) {
     const names = this.#namesKey(keyId)
     const active = this.#activeKey(keyId)
     const max = Math.min(Math.max(Math.trunc(limit) || 0, 1), kIndexPageLimit)
@@ -883,6 +889,28 @@ export class ValkeyRegistry {
 
     if (id !== null) {
       ids = [id]
+    } else if (memberId !== null) {
+      const placed = new Set()
+      let cursor = '0'
+      let scanned = 0
+
+      do {
+        const [next, objectKeys] = await this.#redis.sscan(this.#ownedKey(memberId), cursor, 'COUNT', 1000)
+        cursor = next
+        scanned += objectKeys.length
+
+        for (const objectKey of objectKeys) {
+          const object = splitObjectKey(objectKey)
+
+          if (object.keyId === keyId) {
+            placed.add(object.id)
+          }
+        }
+      } while (cursor !== '0' && scanned < kMemberScanLimit)
+
+      truncated = cursor !== '0'
+      total = placed.size
+      ids = Array.from(placed).sort().slice(from, from + max)
     } else if (byPrefix) {
       // The names are ordered by their bytes, and no byte of a name is 0xff
       const min = `[${prefix}`
@@ -914,9 +942,11 @@ export class ValkeyRegistry {
       ids = (await this.#redis.zrange(names, from, from + max - 1)).map(entry => entry.slice(-kIdLength))
     }
 
-    const objects = await this.#readObjects(keyId, ids)
+    let objects = await this.#readObjects(keyId, ids)
 
     if (id !== null) {
+      // With a member too, the object is listed only when it is placed there
+      objects = memberId === null ? objects : objects.filter(object => object.memberId === memberId)
       total = objects.length
     }
 
@@ -1007,9 +1037,13 @@ export class ValkeyRegistry {
   // utilization, room, giving, deployment, features }: placed counts the objects placed on the member, from its owned
   // set, and inMemory the ones it has in memory, i.e. its load. room is the number of objects the member can still
   // take in memory, null when it has no cap or does not tell, and giving the objects it has to give away for lack of
-  // room, see memberPressure(): a member which gives, or has no room, is saturated.
-  async membersStatus () {
-    const members = await this.listLiveMembers()
+  // room, see memberPressure(): a member which gives, or has no room, is saturated. saturation is the one of its
+  // fullest thread, see Saturation in memory.js, null when the member does not tell.
+  //
+  // With memberId, only that member is returned, with placedByNamespace too: the objects placed on it counted by
+  // namespace key, which reads the whole set of its objects.
+  async membersStatus ({ memberId: only = null } = {}) {
+    const members = (await this.listLiveMembers()).filter(member => only === null || member.memberId === only)
     const pipeline = this.#redis.pipeline()
 
     for (const { memberId } of members) {
@@ -1032,8 +1066,17 @@ export class ValkeyRegistry {
         continue
       }
 
-      const pressure = await this.getPressure(memberId)
+      const threads = await this.#readPressures(memberId)
+      const pressure = memberPressure(threads)
+      const now = Date.now()
+      let saturation = null
       let giving = 0
+
+      for (const thread of threads) {
+        if (thread && now - thread.at <= kPressureMaxAge && Number.isFinite(thread.saturation)) {
+          saturation = Math.max(saturation ?? 0, thread.saturation)
+        }
+      }
 
       for (const count of Object.values(pressure?.give ?? {})) {
         giving += count
@@ -1049,8 +1092,10 @@ export class ValkeyRegistry {
         utilization: record.utilization,
         room: pressure !== null && Number.isFinite(pressure.room) ? pressure.room : null,
         giving,
+        saturation,
         deployment: record.deployment,
-        features: record.features
+        features: record.features,
+        ...(only === null ? {} : { placedByNamespace: Object.fromEntries(await this.ownedCounts(memberId)) })
       })
     }
 
@@ -1264,6 +1309,11 @@ export class ValkeyRegistry {
   // The pressure of a member, from the ones of its threads, see memberPressure(): null when it tells none, as a member
   // of a version of Lavoratore before it
   async getPressure (memberId, now = Date.now()) {
+    return memberPressure(await this.#readPressures(memberId), now)
+  }
+
+  // What each thread of a member last told, see setPressure(): null for a thread whose value cannot be read
+  async #readPressures (memberId) {
     const threads = []
 
     for (const value of Object.values(await this.#redis.hgetall(this.#pressureKey(memberId)))) {
@@ -1276,7 +1326,7 @@ export class ValkeyRegistry {
       }
     }
 
-    return memberPressure(threads, now)
+    return threads
   }
 
   // The number of objects placed on a member, from its owned set

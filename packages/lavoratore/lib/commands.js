@@ -377,6 +377,7 @@ async function objects (logger, configFile, args, { application, parseArgs, logF
         name: { type: 'string' },
         id: { type: 'string' },
         'in-memory': { type: 'boolean', default: false },
+        member: { type: 'string' },
         offset: { type: 'string' },
         limit: { type: 'string' }
       },
@@ -391,7 +392,7 @@ async function objects (logger, configFile, args, { application, parseArgs, logF
   const limit = parseCount(values.limit, 20)
 
   if (values.class === undefined || [values.prefix, values.name, values.id].filter(value => value !== undefined).length > 1 || offset === null || !limit) {
-    logFatalError(logger, `Usage: ${application.id}:durable-objects:objects --class <name> [--prefix <start of the name> | --name <object name> | --id <id>] [--in-memory] [--offset <n>] [--limit <n>]`)
+    logFatalError(logger, `Usage: ${application.id}:durable-objects:objects --class <name> [--prefix <start of the name> | --name <object name> | --id <id>] [--in-memory] [--member <memberId>] [--offset <n>] [--limit <n>]`)
     return
   }
 
@@ -423,12 +424,12 @@ async function objects (logger, configFile, args, { application, parseArgs, logF
   let page
 
   try {
-    page = await mover.listObjects({ keyId, prefix: values.prefix ?? null, id, inMemory: values['in-memory'], offset, limit })
+    page = await mover.listObjects({ keyId, prefix: values.prefix ?? null, id, inMemory: values['in-memory'], memberId: values.member ?? null, offset, limit })
   } finally {
     await mover.close()
   }
 
-  const what = values['in-memory'] ? 'in memory' : 'which match'
+  const what = values.member !== undefined ? `placed on "${values.member}"` : values['in-memory'] ? 'in memory' : 'which match'
   logger.info(`Durable Objects of the class "${values.class}" of the application "${application.id}": ${page.total} ${what}, ${page.inMemory} of the class in memory. Showing ${page.objects.length} from ${offset}.`)
 
   for (const object of page.objects) {
@@ -440,7 +441,7 @@ async function objects (logger, configFile, args, { application, parseArgs, logF
   }
 
   if (page.truncated) {
-    logger.warn('More objects have the prefix than those read to find the ones in memory: the list is not complete. Use a longer prefix.')
+    logger.warn(values.member !== undefined ? 'The member has more objects than those read: the list is not complete.' : 'More objects have the prefix than those read to find the ones in memory: the list is not complete. Use a longer prefix.')
   }
 
   if (!page.complete) {
@@ -503,8 +504,8 @@ async function diagnose (logger, configFile, _args, { application, logFatalError
     let open = 0
 
     for (const member of members) {
-      const { memberId, address, placed, inMemory, utilization, room, giving, draining, promoted } = member
-      const saturated = giving > 0 || room === 0
+      const { memberId, address, placed, inMemory, utilization, room, giving, saturation, draining, promoted } = member
+      const saturated = giving > 0 || room === 0 || (saturation !== null && saturation >= config.memory.saturation.threshold)
       const busy = utilization !== null && utilization >= (config.placement.rebalance?.busyUtilization ?? 0.8)
       const flags = [draining ? 'draining' : null, promoted ? null : 'not promoted', saturated ? `saturated${giving > 0 ? `, ${giving} objects to give away` : ''}` : null, busy ? 'busy' : null].filter(Boolean)
       const usage = utilization === null ? 'utilization not known' : `utilization ${Math.round(utilization * 100)}%`
@@ -654,12 +655,13 @@ export function createCommands (id) {
     commands: { [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply, [moveCommand]: move, [indexCommand]: rebuildIndex, [objectsCommand]: objects, [diagnoseCommand]: diagnose },
     help: {
       [objectsCommand]: {
-        usage: `${objectsCommand} --class <name> [--prefix <start of the name> | --name <object name> | --id <id>] [--in-memory] [--offset <n>] [--limit <n>]`,
+        usage: `${objectsCommand} --class <name> [--prefix <start of the name> | --name <object name> | --id <id>] [--in-memory] [--member <memberId>] [--offset <n>] [--limit <n>]`,
         description: 'List the Durable Objects of a class, with the Watt instance each is placed on, with the coordinator placement',
         footer: `
 Lists the objects of a class from their index in Valkey, by name: all of them,
 those whose name starts with --prefix, or the one with the given name or ID.
-With --in-memory, the objects in memory, the newest activation first. Each
+With --in-memory, the objects in memory, the newest activation first. With
+--member, the objects placed on that member, in memory or not, by ID. Each
 object is shown with its state, the member it is placed on, the size of its
 database, its open WebSockets, and when it was activated and evicted. No Watt
 instance is asked for its objects. --limit is 100 at most.

@@ -103,6 +103,8 @@ test('an object left in memory by an owner which died is listed as idle, and a r
   const keyPrefix = `lavoratore-test-${randomUUID()}`
   const registry = createRegistry(t, { keyPrefix })
   const plain = createRegistry(t, { keyPrefix, objectsIndex: false })
+  const redis = new Redis(valkeyUrl)
+  t.after(() => redis.quit())
 
   await registry.acquireLease(keyOf(1), 'a#0', 50, 'a', { name: 'dead' })
   await registry.acquireLease(keyOf(2), 'a#0', 60000, 'a', { name: 'live' })
@@ -142,8 +144,54 @@ test('an object left in memory by an owner which died is listed as idle, and a r
     { memberId: 'a', placed: placed.memberId === 'a' ? 1 : 0, promoted: true, draining: false, room: null, giving: 0 },
     { memberId: 'b', placed: placed.memberId === 'b' ? 1 : 0, promoted: true, draining: false, room: null, giving: 0 }
   ])
-  ok(members.every(member => member.inMemory >= 3))
+  ok(members.every(member => member.inMemory >= 3 && member.saturation === null && member.placedByNamespace === undefined))
   ok((await registry.ping()) >= 0)
+
+  // The saturation of a member is the one of its fullest thread, and one member is asked for its objects by namespace
+  await registry.setPressure('a', 1, { give: {}, room: 4, saturation: 0.25 })
+  await registry.setPressure('a', 2, { give: { ns: 2 }, room: 0, saturation: 0.9 })
+  await redis.sadd(`${keyPrefix}:app:owned:a`, 'app/other/x', 'app/other/y')
+  const [only, ...rest] = await registry.membersStatus({ memberId: 'a' })
+  deepStrictEqual(rest, [])
+  deepStrictEqual({ memberId: only.memberId, saturation: only.saturation, room: only.room, giving: only.giving }, { memberId: 'a', saturation: 0.9, room: 0, giving: 2 })
+  deepStrictEqual(only.placedByNamespace, { other: 2, ...(placed.memberId === 'a' ? { ns: 1 } : {}) })
+  deepStrictEqual(await registry.membersStatus({ memberId: 'nobody' }), [])
+})
+
+test('the objects of a namespace placed on a member are listed by ID, in memory or not', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const registry = createRegistry(t, { keyPrefix })
+  const redis = new Redis(valkeyUrl)
+  t.after(() => redis.quit())
+
+  const place = async (n, memberId, keyId = 'ns') => {
+    await redis.sadd(`${keyPrefix}:app:destination:${keyOf(n, keyId)}`, memberId)
+    await redis.sadd(`${keyPrefix}:app:owned:${memberId}`, keyOf(n, keyId))
+    await registry.acquireLease(keyOf(n, keyId), `${memberId}#0`, 60000, memberId, { name: `object-${9 - n}` })
+  }
+
+  for (const n of [3, 1, 5]) {
+    await place(n, 'a')
+  }
+
+  await place(2, 'b')
+  await place(4, 'a', 'other')
+  await registry.releaseLease(keyOf(3), 'a#0')
+
+  const page = await registry.listIndex({ keyId: 'ns', memberId: 'a' })
+  deepStrictEqual({ total: page.total, inMemory: page.inMemory, truncated: page.truncated }, { total: 3, inMemory: 3, truncated: false })
+  deepStrictEqual(page.objects.map(({ id, name, state, memberId }) => ({ id, name, state, memberId })), [
+    { id: idOf(1), name: 'object-8', state: 'active', memberId: 'a' },
+    { id: idOf(3), name: 'object-6', state: 'idle', memberId: 'a' },
+    { id: idOf(5), name: 'object-4', state: 'active', memberId: 'a' }
+  ])
+  deepStrictEqual((await registry.listIndex({ keyId: 'ns', memberId: 'a', offset: 1, limit: 1 })).objects.map(object => object.id), [idOf(3)])
+  deepStrictEqual((await registry.listIndex({ keyId: 'ns', memberId: 'b' })).objects.map(object => object.id), [idOf(2)])
+  strictEqual((await registry.listIndex({ keyId: 'ns', memberId: 'nobody' })).total, 0)
+
+  // One object, when it is placed on the member
+  strictEqual((await registry.listIndex({ keyId: 'ns', memberId: 'a', id: idOf(1) })).total, 1)
+  strictEqual((await registry.listIndex({ keyId: 'ns', memberId: 'b', id: idOf(1) })).total, 0)
 })
 
 test('the build of the index adds the objects placed before it, and repairs those of the owners which died', { skip }, async t => {
@@ -209,6 +257,20 @@ test('any member lists the objects of a class from the index, with the members a
   deepStrictEqual(members.map(member => member.memberId), [a.memberId, b.memberId].sort())
   strictEqual(members.reduce((sum, member) => sum + member.placed, 0), 15)
   ok(members.every(member => member.promoted && !member.draining))
+
+  // One member, with what is placed on it by class, and its objects of the class
+  for (const member of members) {
+    const answer = await sendCommand(a, 'objects', 'plt:lavoratore:members', { memberId: member.memberId })
+    deepStrictEqual(answer.members.map(({ memberId, placedByClass }) => ({ memberId, placedByClass })), [{ memberId: member.memberId, placedByClass: { Counter: member.placed } }])
+
+    const placed = await list(b, { memberId: member.memberId, limit: 100 })
+    strictEqual(placed.total, member.placed)
+    ok(placed.objects.every(object => object.memberId === member.memberId))
+    deepStrictEqual(placed.objects.map(object => object.id), placed.objects.map(object => object.id).sort())
+  }
+
+  // The threads tell their saturation with their room
+  ok(await waitFor(async () => (await sendCommand(a, 'objects', 'plt:lavoratore:members', {})).members.every(member => member.saturation === 0), 15000), 'The saturation was not told')
 
   // A member lists its own objects in pages, by name, and one of them
   const own = await sendCommand(a, 'objects', 'plt:lavoratore:objects', { className: 'Counter', order: 'name', limit: 2, offset: 1 })

@@ -98,6 +98,8 @@ the list then answers `unsupported`.
   the objects in memory are read by activation, the newest first; a `prefix` then reads by name and keeps the ones in
   memory, among the first 1000 with the prefix at most: `truncated` tells that more have the prefix.
 - An `id`, or a `name`, instead of a `prefix` answers for that object alone.
+- A `memberId` answers with the objects of the class placed on that member, in memory or not, by ID: the index is
+  by namespace, so they are read from the set of the objects of the member, 10000 at most, and filtered by class.
 - `total` is the number of the objects of the namespace, or of those with the prefix, and `inMemory` the number of
   those in memory.
 - `limit` is 100 at most. A page is one range of a sorted set, then the hash, the placement and the lease of each of
@@ -118,8 +120,9 @@ build a list.
 
 **The members, with what is placed on each.** A new message, `plt:lavoratore:members`, is answered by any member
 from Valkey: the live members, each with the objects placed on it (the size of its set), the objects it has in
-memory (its load), whether it is promoted and whether it is draining, its utilization, and its room. It is what
-`durable-objects:status` and `durable-objects:diagnose` print.
+memory (its load), whether it is promoted and whether it is draining, its utilization, its room and its saturation,
+which its threads publish with their room. It is what `durable-objects:status` and `durable-objects:diagnose` print.
+Asked for one member, it also counts the objects placed on it by class, from the set of its objects.
 The other numbers of a member, by namespace, come from the metrics.
 
 ## Compatibility

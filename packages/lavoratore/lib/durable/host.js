@@ -103,7 +103,7 @@ export function handleOrchestration (host) {
   // The objects are listed with any placement: only an application without Durable Objects has none to list
   itc.handle(kObjectsMessage, message => (host ? host.listObjects(message ?? {}) : { status: 'unsupported' }))
   itc.handle(kObjectsIndexMessage, message => (host ? host.listIndex(message ?? {}) : { status: 'unsupported' }))
-  itc.handle(kMembersMessage, () => (placed ? host.listMembers() : { status: 'unsupported' }))
+  itc.handle(kMembersMessage, message => (placed ? host.listMembers(message ?? {}) : { status: 'unsupported' }))
   itc.handle(kDiagnoseMessage, () => (placed ? host.diagnoseMember() : { status: 'unsupported' }))
 }
 
@@ -531,7 +531,7 @@ export class DurableObjectHost {
       messaging.handle(kForgetLeftOutMessage, ({ objectKeys }) => this.#forgetLeftOutHere(objectKeys))
       messaging.handle(kPromoteMessage, message => this.promote(message ?? {}))
       messaging.handle(kResumeMessage, () => this.resumeMember())
-      messaging.handle(kMembersMessage, () => this.listMembers())
+      messaging.handle(kMembersMessage, message => this.listMembers(message ?? {}))
       messaging.handle(kDiagnoseMessage, () => this.diagnoseMember())
       messaging.handle(kStopDrainMessage, () => this.#stopDrain())
       messaging.handle(kRefreshMessage, message => {
@@ -2149,8 +2149,9 @@ export class DurableObjectHost {
   // objects, and the objects which are not in memory are listed too.
   //
   // className is the class. prefix keeps the objects whose name starts with it; name, or id, answers for one object.
-  // inMemory keeps the objects in memory, the newest activation first: the others are ordered by name. offset and
-  // limit, 100 at most, give the page.
+  // inMemory keeps the objects in memory, the newest activation first: the others are ordered by name. memberId lists
+  // the objects of the class placed on a member instead, in memory or not, by ID, see ValkeyRegistry.listIndex().
+  // offset and limit, 100 at most, give the page.
   //
   // Returns { status: 'ok', className, total, inMemory, truncated, complete, objects }: total counts the objects which
   // match, inMemory the objects of the class which are in memory, and complete tells whether every live member writes
@@ -2159,7 +2160,7 @@ export class DurableObjectHost {
   // the application, and "unsupported" when the index is turned off.
   //
   // Without the "coordinator" placement there is no index, and one member: its objects in memory are listed.
-  async listIndex ({ className, prefix = null, name = null, id = null, inMemory = false, offset = 0, limit = 20 } = {}) {
+  async listIndex ({ className, prefix = null, name = null, id = null, inMemory = false, memberId = null, offset = 0, limit = 20 } = {}) {
     const record = typeof className === 'string' ? await this.#findRecord(className) : null
 
     if (!record) {
@@ -2180,7 +2181,7 @@ export class DurableObjectHost {
       return { status: 'unsupported' }
     }
 
-    const page = await this.#registry.listIndex({ keyId: record.keyId, prefix, id, inMemory: inMemory === true, offset, limit })
+    const page = await this.#registry.listIndex({ keyId: record.keyId, prefix, id, inMemory: inMemory === true, memberId: typeof memberId === 'string' ? memberId : null, offset, limit })
     return { status: 'ok', className: record.className, ...page, complete: await this.#registry.objectsIndexComplete() }
   }
 
@@ -2210,8 +2211,29 @@ export class DurableObjectHost {
 
   // The live members of the application, with the objects placed on each, from Valkey: what
   // "wattpm <application>:durable-objects:status" prints, for whoever shows it, i.e. ICC through watt-extra
-  async listMembers () {
-    return { status: 'ok', memberId: this.#memberId, members: await this.#registry.membersStatus() }
+  //
+  // With memberId, only that member is returned, with the objects placed on it counted by class, as placedByClass:
+  // it reads the whole set of the objects of the member, so it is asked for the member somebody looks at.
+  async listMembers ({ memberId = null } = {}) {
+    const members = await this.#registry.membersStatus({ memberId: typeof memberId === 'string' ? memberId : null })
+
+    for (const member of members) {
+      if (member.placedByNamespace === undefined) {
+        continue
+      }
+
+      // By the name of the class here, or by the key of a namespace this deployment does not have
+      const placedByClass = {}
+
+      for (const [keyId, count] of Object.entries(member.placedByNamespace)) {
+        placedByClass[this.#recordsByKeyId.get(keyId)?.className ?? keyId] = count
+      }
+
+      member.placedByClass = placedByClass
+      delete member.placedByNamespace
+    }
+
+    return { status: 'ok', memberId: this.#memberId, members }
   }
 
   // What this member reaches: Valkey, the replica, and each of the other live members, with the time each took to
@@ -2813,7 +2835,8 @@ export class DurableObjectHost {
 
     const pressure = threadPressure({ cap, saturation: this.#saturated, threshold: this.#config.memory.saturation.threshold, held, leftOut: this.#saturation.missing() })
 
-    this.#registry.setPressure(this.#memberId, threadId, pressure, now).catch(err => {
+    // With the saturation of the thread, for whoever lists the members, see ValkeyRegistry.membersStatus()
+    this.#registry.setPressure(this.#memberId, threadId, { ...pressure, saturation: Math.round(this.#saturated * 100) / 100 }, now).catch(err => {
       this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot publish the room of the Durable Objects of this thread.')
     })
   }
