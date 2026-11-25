@@ -39,6 +39,9 @@ const kWaiterIdleRounds = 3
 const kWaiterIdleMin = 60000
 
 // Moves an object to another member, see moveObject(): sent to the application by the tools of the Watt instance
+// The health signal which tells Watt the saturation of a thread, see #reportSaturation(). The type is prefixed, not to
+// be taken for a signal of the same name of another application, or of Watt.
+export const kSaturationSignal = 'lavoratore_saturation'
 export const kMoveMessage = 'plt:lavoratore:durable-objects:move'
 // Asks the member to move its objects away, see DurableObjectHost.drainMember()
 export const kDrainMessage = 'plt:lavoratore:drain'
@@ -2549,7 +2552,7 @@ export class DurableObjectHost {
 
     Promise.resolve()
       .then(() => send({
-        type: 'saturation',
+        type: kSaturationSignal,
         value: Math.round(this.#saturated * 100) / 100,
         threshold: this.#config.memory.saturation.threshold,
         description: 'How full the thread is: Durable Objects in memory, plus those evicted or refused for lack of room, over the maximum it may hold.'

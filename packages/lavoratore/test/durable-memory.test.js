@@ -755,7 +755,7 @@ test('a thread at its cap tells Watt its saturation, as a health signal', async 
 
   runtime.on('application:worker:health:metrics', ({ healthSignals = [] }) => {
     for (const signal of healthSignals) {
-      if (signal.type === 'saturation') {
+      if (signal.type === 'lavoratore_saturation') {
         signals.push(signal)
       }
     }
