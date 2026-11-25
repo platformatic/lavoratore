@@ -1,5 +1,5 @@
 import { ensureLoggableError } from '@platformatic/foundation'
-import { getITC, getMessaging, getWorkerId } from '@platformatic/globals'
+import { getITC, getMessaging, getSendHealthSignal, getWorkerId } from '@platformatic/globals'
 import { newMessagePortRpcSession, RpcTarget } from 'capnweb'
 import { existsSync, rmSync } from 'node:fs'
 import { hostname } from 'node:os'
@@ -14,7 +14,7 @@ import { joinCaposquadra, kAlarmMessage, kPlacementMessage, memberOptions } from
 import { adoptCatalog, commitDeletion, deploymentIdentity, identityKey, readCatalog, reconcileCatalog } from './catalog.js'
 import { ClusterNode } from './cluster.js'
 import { classDeleted, kOwnershipLost, kReservationExpired, misrouted, notOwner, overloaded, ownershipLost, unavailable } from './errors.js'
-import { MemoryGovernor } from './memory.js'
+import { MemoryGovernor, Saturation } from './memory.js'
 import { HibernationRecord } from './hibernation.js'
 import { isValidId, objectKey as objectKeyOf } from './ids.js'
 import { afterOutputGate } from './gate.js'
@@ -39,6 +39,9 @@ const kWaiterIdleRounds = 3
 const kWaiterIdleMin = 60000
 
 // Moves an object to another member, see moveObject(): sent to the application by the tools of the Watt instance
+// The health signal which tells Watt the saturation of a thread, see #reportSaturation(). The type is prefixed, not to
+// be taken for a signal of the same name of another application, or of Watt.
+export const kSaturationSignal = 'lavoratore_saturation'
 export const kMoveMessage = 'plt:lavoratore:durable-objects:move'
 // Asks the member to move its objects away, see DurableObjectHost.drainMember()
 export const kDrainMessage = 'plt:lavoratore:drain'
@@ -287,6 +290,9 @@ export class DurableObjectHost {
   #sampler
   #utilization
   #memory
+  // The saturation of this thread, see Saturation in memory.js, and its last value
+  #saturation
+  #saturated
   #memoryTimer
   // The objects being evicted, which are still in #instances until they are closed
   #evicting
@@ -342,6 +348,8 @@ export class DurableObjectHost {
     this.#sampler = new UtilizationSampler()
     this.#utilization = { value: null, at: 0 }
     this.#memory = new MemoryGovernor({ ...config.memory, logger })
+    this.#saturation = new Saturation(config.memory.saturation)
+    this.#saturated = 0
     this.#evicting = 0
     this.#utilizationTimer = null
     this.#drainCutoff = null
@@ -2464,7 +2472,7 @@ export class DurableObjectHost {
   // What bounds the objects in memory of this thread, for the metrics: the memory of the Watt instance as a fraction
   // of its limit, and the cap on the objects, both null when there is none
   get memory () {
-    return { ratio: this.#memory.ratio, cap: this.#memory.cap }
+    return { ratio: this.#memory.ratio, cap: this.#memory.cap, saturation: this.#saturated }
   }
 
   // The objects in memory which are not being evicted
@@ -2497,6 +2505,11 @@ export class DurableObjectHost {
       this.#evict(instance, reason)
     }
 
+    // These objects would have stayed in memory
+    for (const instance of evicted) {
+      this.#saturation.missed(instance.objectKey)
+    }
+
     return evicted.length
   }
 
@@ -2516,13 +2529,44 @@ export class DurableObjectHost {
     if (cap !== null && this.#held > cap) {
       this.#shed(this.#held - cap, this.#memory.underPressure ? 'pressure' : 'capacity')
     }
+
+    this.#reportSaturation(cap)
+  }
+
+  // Sends the saturation of this thread to Watt as a health signal, see Saturation in memory.js. ICC scales the
+  // application up on it: it cannot see the memory of the objects otherwise, which is outside the heap of JavaScript.
+  // A thread which never had a cap sends nothing. Outside Watt there is nobody to send it to.
+  #reportSaturation (cap) {
+    const previous = this.#saturated
+    this.#saturated = this.#saturation.value(this.#held, cap)
+
+    if (cap === null && previous === 0) {
+      return
+    }
+
+    const send = getSendHealthSignal({ throwOnMissing: false })
+
+    if (typeof send !== 'function') {
+      return
+    }
+
+    Promise.resolve()
+      .then(() => send({
+        type: kSaturationSignal,
+        value: Math.round(this.#saturated * 100) / 100,
+        threshold: this.#config.memory.saturation.threshold,
+        description: 'How full the thread is: Durable Objects in memory, plus those evicted or refused for lack of room, over the maximum it may hold.'
+      }))
+      .catch(err => {
+        this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot send the saturation of the Durable Objects to Watt.')
+      })
   }
 
   // Before an object is activated: makes room for it when the thread holds as many objects as it may. Some idle
   // objects are evicted at once, a few more than the one needed, so that the next activations do not each look for
   // one. With no idle object to evict the activation fails as overloaded: every object in memory is busy, and one
   // more would take the Watt instance down with all of them.
-  #admit (record) {
+  #admit (record, key) {
     const cap = this.#memory.cap
 
     if (cap === null || this.#held < cap) {
@@ -2534,6 +2578,7 @@ export class DurableObjectHost {
 
     // Still at the cap: too few objects were idle
     if (this.#held >= cap) {
+      this.#saturation.missed(key)
       this.#metrics.overloaded(record.className, 'memory')
       throw overloaded('The Watt instance holds as many Durable Objects as it can, and too few are idle.')
     }
@@ -2583,7 +2628,7 @@ export class DurableObjectHost {
 
   // reservation is the one of the restore, when the activation is the one of a move, see prepareObject()
   #activate (record, id, name, key, reservation = null) {
-    this.#admit(record)
+    this.#admit(record, key)
 
     const hibernation = this.#hibernations.get(key)
 
@@ -2617,6 +2662,7 @@ export class DurableObjectHost {
     })
 
     this.#instances.set(key, instance)
+    this.#saturation.kept(key)
     instance.ready = this.#startInstance(instance, id, reservation)
 
     // Errors are reported to the callers waiting for the activation

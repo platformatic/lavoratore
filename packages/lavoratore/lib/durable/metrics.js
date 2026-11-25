@@ -59,6 +59,20 @@ export function createMetrics (prometheus) {
   })
 
   metric(client.Gauge, {
+    name: 'lavoratore_do_saturation',
+    help: 'How full this thread is, as a ratio: (objects in memory + objects evicted or refused for lack of room in the last minute) / maximum objects in memory. 1 is full. Above 1, objects in use are being evicted or refused.',
+    collect () {
+      const { cap, saturation } = getMemory()
+
+      if (cap === null || saturation === undefined) {
+        this.remove()
+      } else {
+        this.set(saturation)
+      }
+    }
+  })
+
+  metric(client.Gauge, {
     name: 'lavoratore_do_objects_cap',
     help: 'Durable Objects this thread may keep in memory: the number configured, or the lower one set under memory pressure. Missing when nothing bounds them.',
     collect () {

@@ -4060,6 +4060,31 @@
                   "type": "integer",
                   "minimum": 100,
                   "default": 1000
+                },
+                "saturation": {
+                  "description": "The saturation each thread with a cap sends to Watt as a health signal. It tells how full the thread is: (objects in memory + objects evicted or refused for lack of room) / maximum objects in memory. 1 is full.",
+                  "type": "object",
+                  "properties": {
+                    "threshold": {
+                      "description": "Threshold sent with the signal: above it the application needs more Watt instances.",
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "default": 0.9
+                    },
+                    "window": {
+                      "description": "Milliseconds an object evicted to make room, or refused, counts as left out.",
+                      "type": "integer",
+                      "minimum": 1000,
+                      "default": 60000
+                    },
+                    "maxObjects": {
+                      "description": "Objects left out which are remembered at most by each thread.",
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 10000
+                    }
+                  },
+                  "additionalProperties": false
                 }
               },
               "additionalProperties": false

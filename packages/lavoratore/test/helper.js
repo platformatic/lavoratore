@@ -18,7 +18,8 @@ export async function linkPackage () {
   await symlink(packageRoot, destination, 'dir')
 }
 
-export async function createRuntime (t, fixture) {
+// configure(config) changes the configuration of the runtime before it is created
+export async function createRuntime (t, fixture, configure) {
   await linkPackage()
 
   const root = resolve(fixturesDir, fixture)
@@ -28,6 +29,7 @@ export async function createRuntime (t, fixture) {
       config = await transform(config, ...args)
       config.server = { ...config.server, hostname: '127.0.0.1', port: 0 }
       config.logger = { ...config.logger, level: process.env.PLT_TESTS_DEBUG === 'true' ? 'trace' : 'fatal' }
+      configure?.(config)
       return config
     }
   })

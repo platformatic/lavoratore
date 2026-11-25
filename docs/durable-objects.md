@@ -290,24 +290,43 @@ CPU time per event, 30 seconds on Cloudflare, is not limited: a worker thread ca
 
 ## The objects in memory
 
-An object in memory costs a few hundred kilobytes before it stores anything, most of them for its SQLite database and outside the heap of JavaScript, and its data on top: see [the design note](design/memory-limits.md) for the figures. Objects leave memory after `idleTimeout` without events. A Watt instance which receives events for more objects than fit in its memory within that time would run out of it, and be stopped with all its objects. These settings of `durableObjects.memory` bound the objects each thread keeps:
+Each Durable Object uses a few hundred kilobytes before you write any application data. Much of that memory goes to SQLite, outside the JavaScript heap. An idle object normally leaves memory after `idleTimeout`. If requests reach more objects than fit before then, Lavoratore can evict idle objects sooner. See the [memory measurements](design/memory-limits.md).
 
-| Setting | Default | Effect |
+Each worker thread has its own **object cap**, the maximum number of objects it can admit into memory. You can set a fixed cap with `durableObjects.memory.maxObjects`. Lavoratore can also set a cap when the Watt instance runs low on memory. When both caps apply, the lower one wins.
+
+| Setting under `durableObjects.memory` | Default | Effect |
 |---|---|---|
-| `maxObjects` | none | Objects in memory of each thread. |
-| `pressure` | `0.8` | Fraction of the memory limit above which the Watt instance is under memory pressure. |
-| `limit` | the limit of the container, or the memory of the machine | Memory limit, in bytes, the memory is compared with. |
-| `checkInterval` | `1000` | Milliseconds between two reads of the memory. |
-| `step` | `0.1` | Fraction of the objects held by which the cap is lowered under pressure, and raised again later. |
-| `margin` | `0.02` | Fraction of the limit the memory must grow by before the cap is lowered again. |
-| `minObjects` | `1` | Objects a thread always keeps under pressure. |
-| `calmChecks` | `30` | Reads in a row without a new high before the cap is raised by one step. |
-| `peakChecks` | `150` | Reads whose highest memory decides whether the cap is raised or removed: this many at least, twice as many at most. |
+| `maxObjects` | none | Maximum number of objects in memory per thread. |
+| `pressure` | `0.8` | Start lowering the cap when memory usage reaches this fraction of the memory limit. |
+| `limit` | container limit, or total machine memory | Memory limit in bytes. In a container, the lower of this value and the container limit applies. |
+| `checkInterval` | `1000` | Time between memory checks, in milliseconds. |
+| `step` | `0.1` | Fraction used to lower or raise the cap at each adjustment. |
+| `margin` | `0.02` | Additional fraction of the memory limit that usage must exceed after a cut before the next cut. |
+| `minObjects` | `1` | Lowest cap that memory pressure can set. |
+| `calmChecks` | `30` | Consecutive checks without a significant rise in memory usage before the cap can increase. |
+| `peakChecks` | `150` | Number of checks per window. Lavoratore uses the highest reading in the current and previous windows to decide when to raise or remove the cap. |
 
-- Past the cap, the idle objects used least recently are evicted, as after `idleTimeout`, and only those which that timeout would evict: with no event running or waiting, no promise given to `ctx.waitUntil()` pending, and no WebSocket accepted without hibernation open. An object which was just activated is not evicted before its first event. Their state is on disk, and in the replica when there is one, so the next event of each one activates it again. An object whose hibernatable WebSockets are open hibernates, and its sockets stay open.
-- Under memory pressure each thread keeps a tenth fewer objects than it holds. The memory an object gives back is not returned to the system, it is used by the next object: so the memory does not come down, and the cap is what keeps it from growing. When it reaches a new high all the same, 2% of the limit above the one the cap was last lowered at, i.e. the objects which stay are larger, the cap is lowered by one more tenth: memory which swings under that high lowers nothing. A thread always keeps one object at least. The memory of a process swings by a few percent of the limit over a minute or two with the same objects, so the cap is relaxed on the highest memory of the last few minutes, 150 to 300 checks, and not on the last reading: it is raised again, a tenth every 30 checks, when that is under a quarter of the way from the threshold to the limit, 0.85 by default, and lifted when that is under the threshold.
-- Two readings of the memory of the container of the Watt instance are compared with its limit, both from the control group of the process (cgroup v2). What the Watt instance **uses** and does not give back, i.e. the memory of its process and what the kernel needs for it, sets, lowers and lifts the cap: it is the one `lavoratore_do_memory_utilization` reports. All that is **charged** to the container adds the entries of the files which the kernel keeps and may give back, and decides whether a thread can go without a cap: above half way between `pressure` and the limit, 0.9 by default, the cap is not lifted, and a thread without a cap gets one at the objects it holds, with nothing evicted, which is then raised a tenth at a time as what is used allows. So the utilization can read 0.7 with a cap which is not lifted: the container is full of what the kernel keeps. The cache of the files is counted in neither, except the pages still to be written to the storage. Where the control group was never read, the resident set of the process is used for both, which is logged once as information; a reading which fails, of the memory or of the limit, leaves the cap as it is. Without a container limit the resident set of the process is compared with `limit`, or with the total memory of the machine.
-- When too few objects in memory are idle and the thread holds as many as it may, the activation of one more fails with an overload error, see [limits](#limits): one more object would take the Watt instance down with all of them. These errors are counted by `lavoratore_do_overloaded_total` with the reason `memory`, which tells that the application needs more Watt instances, or more memory.
+### What happens under memory pressure
+
+With the defaults, if memory usage reaches 80% of the limit while a thread has 1,000 objects in memory, the thread sets its cap to 900. It tries to evict the 100 least recently used idle objects. An object can finish its first event before eviction. A running or queued event, a pending `ctx.waitUntil()` promise, or an open non-hibernatable WebSocket also prevents eviction. An object with hibernatable WebSockets can hibernate and leave its sockets open.
+
+Evicted objects keep their state on disk and in the replica, if configured. The next event activates the object again. If the thread is at its cap and every object is busy, an activation fails with a [memory overload error](#limits). The metric `lavoratore_do_overloaded_total{reason="memory"}` counts these failures.
+
+The process can reuse freed memory, so eviction may leave its memory usage unchanged. With the defaults, the thread cuts its cap again if usage rises by more than two percentage points of the memory limit beyond the last cut. A drop in a single reading is also common. To decide when to ease the cap, Lavoratore looks at the recent peak. If that peak is below 85% and the thread is near its cap, the cap can grow by 10% after 30 calm checks. If the peak falls below 78% and the container has room, Lavoratore removes the pressure cap.
+
+On Linux with cgroup v2, Lavoratore reads two values. **Used memory**, reported by `lavoratore_do_memory_utilization` as a fraction of the limit, excludes clean file cache and reclaimable kernel bookkeeping. **Charged memory** also excludes clean file cache, but includes that bookkeeping. At 90% charged memory with the defaults, a thread without a pressure cap sets one at its current object count (at least `minObjects`). An existing pressure cap stays in effect. This explains why you might see 70% utilization and still see a cap.
+
+If cgroup usage is unavailable from the start, Lavoratore uses the resident memory of the Watt process and logs the fallback. If a previously available reading fails, the current cap stays in effect.
+
+### Saturation and scaling
+
+**Saturation** measures how many distinct objects a thread has needed recently relative to its cap. Suppose the cap is 100. If 100 objects are in memory and 20 others were recently evicted or refused activation for lack of space, saturation is 1.2. Repeated requests for the same missing object count once. It drops out of the count when it returns to memory or its last eviction or refusal falls outside the window.
+
+Each capped thread reports `lavoratore_saturation` as a Watt [health signal](https://docs.platformatic.dev/docs/reference/runtime/configuration#health) and exposes the ratio as `lavoratore_do_saturation`. When the cap goes away, a thread that last reported a nonzero value sends zero to Watt. With `@platformatic/watt-extra`, ICC can use the signal to add Watt instances when object demand is high even if JavaScript heap usage is low.
+
+Under `durableObjects.memory.saturation`, `threshold` sets the scaling threshold sent to Watt (default `0.9`). The default `window` is `60000` milliseconds, and `maxObjects` limits how many distinct missing objects each thread tracks (default `10000`).
+
+For example, this configuration allows up to 2,000 objects per worker thread, or 8,000 across four workers. Memory pressure can lower that cap.
 
 ```json
 {
@@ -319,9 +338,7 @@ An object in memory costs a few hundred kilobytes before it stores anything, mos
 }
 ```
 
-- Outside a container with a memory limit, as in local development or on macOS, the resident set of the process is compared with the total memory of the machine, which is logged once. Set `limit` to choose a lower one: `"memory": { "limit": 536870912 }` puts a Watt instance under pressure above 430 MB. Set it also where a container has a limit which cannot be read: the total memory seen there is the one of the host. In a container the lower of `limit` and the limit of the container applies.
-
-The cap is by thread: a Watt instance with four workers and `maxObjects: 2000` keeps 8000 objects at most.
+Outside a container with a readable memory limit, Lavoratore compares the resident memory of the process with total machine memory by default. Set `limit` to use a smaller budget, including when a container cannot report its limit. For example, `"memory": { "limit": 536870912 }` sets a 512 MiB budget.
 
 ## Replication
 
@@ -778,8 +795,9 @@ The following metrics are added to the application metrics:
 | `lavoratore_do_cpu_load{namespace}` | gauge: CPU time of the events of the active objects per unit of time, in cores, averaged over a minute |
 | `lavoratore_do_activations_total{namespace}` | counter |
 | `lavoratore_do_evictions_total{namespace,reason}` | counter (`idle`, `capacity`, `pressure`, `shutdown`, `rebalance`, `moved`, `lease_lost`, `abort`, `error`) |
-| `lavoratore_do_memory_utilization` | gauge: memory the Watt instance uses and does not give back, as a fraction of its memory limit. What the kernel keeps for it is not in it, and counts for lifting the cap |
-| `lavoratore_do_objects_cap` | gauge: objects a thread may keep in memory, missing when nothing bounds them |
+| `lavoratore_do_memory_utilization` | Gauge. Memory used by the Watt instance as a fraction of its limit. See [memory pressure](#what-happens-under-memory-pressure) for how it is measured. |
+| `lavoratore_do_saturation` | Gauge. Recent demand for distinct objects divided by the thread's cap. Reported only while a cap applies. See [saturation and scaling](#saturation-and-scaling). |
+| `lavoratore_do_objects_cap` | Gauge. Current maximum number of objects the thread can admit into memory. Reported only while a cap applies. |
 | `lavoratore_do_moves_total{namespace,reason,outcome}` | counter: moves between Watt instances, by reason (`command`, `drain`, `rebalance`) and outcome (`moved`, `refused`, `failed`) |
 | `lavoratore_do_move_seconds{reason}` | histogram: from the rebinding of the placement to the activation on the new Watt instance |
 | `lavoratore_do_calls_total{namespace,result}` | counter |

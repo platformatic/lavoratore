@@ -22,6 +22,56 @@ export const kPressureCalm = 30
 // many, and not on the last reading: the memory swings by a few percent of the limit with the same objects
 export const kPressurePeakChecks = kPressureCalm * 5
 
+// The defaults of `durableObjects.memory.saturation`
+// `threshold`: sent with the saturation signal, above it ICC adds Watt instances
+export const kSaturationThreshold = 0.9
+// `window`: an object left out counts for this long, in milliseconds
+export const kSaturationWindow = 60000
+// `maxObjects`: at most this many objects left out are remembered, past them the saturation stops growing
+export const kSaturationObjects = 10000
+
+// The saturation of a thread: (objects in memory + objects left out) / cap.
+//
+// An object is left out when it was evicted to make room, or its activation was refused, within the window, a minute
+// by default, and it is not back in memory. 1 is a thread at its cap, 3 a thread asked for three times the objects it may hold, 0 a
+// thread without a cap. Each object counts once, however many of its events were refused.
+export class Saturation {
+  #missing
+  #window
+  #maxObjects
+
+  constructor ({ window = kSaturationWindow, maxObjects = kSaturationObjects } = {}) {
+    this.#window = window
+    this.#maxObjects = maxObjects
+    // The objects which could not be kept, with the time they were last missed: in the order of that time
+    this.#missing = new Map()
+  }
+
+  // An object was evicted to make room, or its activation was refused
+  missed (key, now = Date.now()) {
+    if (this.#missing.delete(key) || this.#missing.size < this.#maxObjects) {
+      this.#missing.set(key, now)
+    }
+  }
+
+  // An object is in memory
+  kept (key) {
+    this.#missing.delete(key)
+  }
+
+  value (held, cap, now = Date.now()) {
+    for (const [key, at] of this.#missing) {
+      if (at > now - this.#window) {
+        break
+      }
+
+      this.#missing.delete(key)
+    }
+
+    return cap === null ? 0 : (held + this.#missing.size) / Math.max(cap, 1)
+  }
+}
+
 // The folder of the control group of this process, in the unified hierarchy (cgroup v2). In a container it is the
 // control group the memory limit is set on. Throws when the process has none, as outside Linux.
 export function cgroupFolder (membership = '/proc/self/cgroup', root = '/sys/fs/cgroup') {

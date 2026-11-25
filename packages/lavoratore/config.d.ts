@@ -1476,6 +1476,23 @@ export interface PlatformaticLavoratoreConfig {
          * Milliseconds between two reads of the memory.
          */
         checkInterval?: number;
+        /**
+         * The saturation each thread with a cap sends to Watt as a health signal. It tells how full the thread is: (objects in memory + objects evicted or refused for lack of room) / maximum objects in memory. 1 is full.
+         */
+        saturation?: {
+          /**
+           * Threshold sent with the signal: above it the application needs more Watt instances.
+           */
+          threshold?: number;
+          /**
+           * Milliseconds an object evicted to make room, or refused, counts as left out.
+           */
+          window?: number;
+          /**
+           * Objects left out which are remembered at most by each thread.
+           */
+          maxObjects?: number;
+        };
       };
       /**
        * The secret used to derive and validate object IDs. When missing, IDs are derived from the application ID and can be forged.
