@@ -70,6 +70,83 @@ export class Saturation {
 
     return cap === null ? 0 : (held + this.#missing.size) / Math.max(cap, 1)
   }
+
+  // The keys of the objects left out, as of the last value()
+  missing () {
+    return Array.from(this.#missing.keys())
+  }
+}
+
+// A saturated thread gives objects away until it holds this much less than the saturation threshold, as a share of
+// its cap, and a thread has room up to the same level: between the two a thread neither gives nor receives
+export const kReliefMargin = 0.1
+// Each thread publishes its pressure this often, and one which is older than kPressureMaxAge is not counted
+export const kPressureInterval = 5000
+export const kPressureMaxAge = 20000
+
+// What a thread tells the rebalancer about the room of its objects, see docs/design/saturation-relief.md:
+// { give, room }.
+//
+// - `give` counts, by namespace key, the objects a saturated thread wants on another member: the ones it left out, and
+//   the ones it holds above the level it should come down to.
+// - `room` is how many objects it can receive: 0 when it is saturated, null when nothing bounds its objects.
+//
+// held are the objects in memory by namespace key, and leftOut the keys of the objects left out.
+export function threadPressure ({ cap, saturation, threshold, held, leftOut }) {
+  if (cap === null) {
+    return { give: {}, room: null }
+  }
+
+  const total = Object.values(held).reduce((sum, count) => sum + count, 0)
+  const level = Math.floor(cap * Math.max(threshold - kReliefMargin, 0))
+
+  if (saturation < threshold) {
+    return { give: {}, room: Math.max(level - total, 0) }
+  }
+
+  const give = {}
+
+  for (const objectKey of leftOut) {
+    const keyId = objectKey.split('/')[1]
+    give[keyId] = (give[keyId] ?? 0) + 1
+  }
+
+  // What it holds above the level, shared between the namespaces by the objects of each in memory
+  const excess = Math.max(total - level, 0)
+
+  for (const [keyId, count] of Object.entries(held)) {
+    const share = Math.round(excess * count / total)
+
+    if (share > 0) {
+      give[keyId] = (give[keyId] ?? 0) + share
+    }
+  }
+
+  return { give, room: 0 }
+}
+
+// The pressure of a member from the ones of its threads, [{ give, room, at }]: what they give summed, and the room of
+// the thread with the least times the threads, since an object sent to a member lands on any of them. null when no
+// thread told, or the last one told too long ago: the member then neither gives nor receives for its room.
+export function memberPressure (threads, now = Date.now()) {
+  const recent = threads.filter(thread => thread && now - thread.at <= kPressureMaxAge)
+
+  if (recent.length === 0) {
+    return null
+  }
+
+  const give = {}
+  let room = Infinity
+
+  for (const thread of recent) {
+    for (const [keyId, count] of Object.entries(thread.give ?? {})) {
+      give[keyId] = (give[keyId] ?? 0) + count
+    }
+
+    room = Math.min(room, thread.room ?? Infinity)
+  }
+
+  return { give, room: Object.keys(give).length > 0 ? 0 : room * recent.length }
 }
 
 // The folder of the control group of this process, in the unified hierarchy (cgroup v2). In a container it is the

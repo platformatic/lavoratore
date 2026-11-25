@@ -103,8 +103,8 @@ export class DurableObjectRouter {
   }
 
   // Moves objects of a namespace away from this member, chosen by any of its threads (see DurableObjectHost.moveObjects())
-  moveObjects (application, keyId, count, to, owner, evacuation, load, maxLoad, inactive) {
-    return this.#call(application, 'move-objects', false, gateway => gateway.moveObjects(keyId, count, to, owner, evacuation, load, maxLoad, inactive))
+  moveObjects (application, keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief, active) {
+    return this.#call(application, 'move-objects', false, gateway => gateway.moveObjects(keyId, count, to, owner, evacuation, load, maxLoad, inactive, relief, active))
   }
 
   // The load of the objects of this member by namespace, summed by any of its threads (see DurableObjectHost.loadsMember())

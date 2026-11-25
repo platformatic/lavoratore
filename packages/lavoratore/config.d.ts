@@ -1352,9 +1352,17 @@ export interface PlatformaticLavoratoreConfig {
            */
           tolerance?: number;
           /**
-           * The objects moved per round, for all the classes together.
+           * The objects in memory moved per round, for all the classes together: each is restored on its new Watt instance.
            */
           maxMovesPerRound?: number;
+          /**
+           * The objects moved per round in all, with the ones which are not in memory: only their placement moves. At least "maxMovesPerRound".
+           */
+          maxInactiveMovesPerRound?: number;
+          /**
+           * The objects moved per round, on top of "maxMovesPerRound", from the Watt instances which are saturated, i.e. hold as many objects as they may, to the ones with room.
+           */
+          maxReliefMovesPerRound?: number;
           /**
            * The number of live instances below which nothing is rebalanced.
            */

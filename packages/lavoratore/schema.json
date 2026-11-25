@@ -3832,10 +3832,22 @@
                       "default": 0.2
                     },
                     "maxMovesPerRound": {
-                      "description": "The objects moved per round, for all the classes together.",
+                      "description": "The objects in memory moved per round, for all the classes together: each is restored on its new Watt instance.",
                       "type": "integer",
                       "minimum": 1,
                       "default": 20
+                    },
+                    "maxInactiveMovesPerRound": {
+                      "description": "The objects moved per round in all, with the ones which are not in memory: only their placement moves. At least \"maxMovesPerRound\".",
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 200
+                    },
+                    "maxReliefMovesPerRound": {
+                      "description": "The objects moved per round, on top of \"maxMovesPerRound\", from the Watt instances which are saturated, i.e. hold as many objects as they may, to the ones with room.",
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 100
                     },
                     "minMembers": {
                       "description": "The number of live instances below which nothing is rebalanced.",

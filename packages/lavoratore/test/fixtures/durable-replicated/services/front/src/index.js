@@ -35,7 +35,9 @@ export default {
           to: url.searchParams.get('to'),
           owner: url.searchParams.get('owner'),
           // A move which balances the members says so: without the flag it moves the objects as an evacuation does
-          ...(url.searchParams.has('evacuation') ? { evacuation: url.searchParams.get('evacuation') === 'true' } : {})
+          ...(url.searchParams.has('evacuation') ? { evacuation: url.searchParams.get('evacuation') === 'true' } : {}),
+          // The most objects in memory the move may take
+          ...(url.searchParams.has('active') ? { active: Number(url.searchParams.get('active')) } : {})
         })
 
         return Response.json(result)

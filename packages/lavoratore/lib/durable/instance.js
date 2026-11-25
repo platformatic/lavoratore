@@ -307,6 +307,16 @@ export class Instance {
     return this.#closed
   }
 
+  // Whether the instance was reset, see fail()
+  get failed () {
+    return this.#failure !== null
+  }
+
+  // Whether the activation completed: the database is open
+  get started () {
+    return this.#started
+  }
+
   get inflight () {
     return this.#inflight
   }
@@ -700,8 +710,9 @@ export class Instance {
     return new Promise(resolve => this.#idleWaiters.push(resolve))
   }
 
-  // Closes the storage. onClosed releases the lease, and is invoked only once.
-  close (onClosed) {
+  // Closes the storage. onClosed releases the lease, and is invoked only once. The storage is closed once `turn`
+  // resolves, when given: the instance is closing from now, and serves nothing, all the same.
+  close (onClosed, turn = null) {
     if (this.#closed) {
       return this.#closed
     }
@@ -718,6 +729,7 @@ export class Instance {
       try {
         // Wait for the activation to settle, so that the storage is not opened after being closed
         await this.ready?.catch(() => {})
+        await turn?.()
         this.#storage?.close()
       } catch (err) {
         this.#logger.error({ err: ensureLoggableError(err), objectKey: this.#objectKey }, 'Cannot close the Durable Object storage.')

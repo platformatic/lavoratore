@@ -100,9 +100,14 @@ those which give and for those which receive: a busy member gives when the polic
 only sooner than the others. Giving earlier than that would need a rule for the member which receives as well,
 which is left out of this version.
 
-**A member which is emptied avoids the restricted members when it can.** Its objects have to go somewhere, so
-the restriction cannot be a rule for it. It is a preference, and it is applied where the target is chosen, which
-is in three places:
+**A member which is emptied avoids the restricted members when it can, for its objects in memory.** Its objects
+have to go somewhere, so the restriction cannot be a rule for it. An object which is not in memory is no work for
+the member which receives it, as in the pass by count above: a member which drains itself sends it to a member
+whose utilization is not known as to any other, avoids only the busy ones, and chooses by the objects placed on each, from the owned sets, since the loads count the
+objects in memory only. Without this, a new version which is rolled out received the objects of the old one on the
+first of its members whose utilization was known, thousands of them, while the others had none: see "As
+implemented". For the objects in memory, the restriction is a preference, and it is applied where the target is
+chosen, which is in three places:
 
 - **The policy**, when it plans the evacuation of a member: the objects go to the targets which are not
   restricted, as evenly as today, and to all the targets when every one of them is restricted.
@@ -147,7 +152,7 @@ objects which are not in use.
 - **The placement of new objects.** `least-loaded` still counts the objects in memory of each member, from its
   record. The utilization could replace it, but it is an average over a minute read by the others every few
   seconds: a burst of new objects would still land on one member, which is the problem seen with the count. This
-  note leaves placement as it is.
+  note leaves placement as it is. The burst itself was fixed later, see "As implemented".
 - **Which objects make a member busy.** When the work is after the first `await`, the objects which carry it look
   light, and the source may move others. The utilization tells that a member is busy, not why.
 - **The other applications of the Watt instance** run in other threads, and are not counted: moving objects does
@@ -187,6 +192,13 @@ objects which are not in use.
   there already: the average of the load of an object started from nothing on its new member, which then looked
   idle and was sent more, round after round. The source now gives the load of the object with its move, and its
   average starts from it.
+- **The objects which are not in memory, and the burst of new objects.** A member which drains itself tells
+  `ValkeyRegistry.pickMember()` that an object is not in memory with `inactive`: only the busy members are avoided,
+  and the candidates are compared by `SCARD` of their owned sets. The planned evacuation of the `load` policy is unchanged.
+  Every placement, i.e. a new object bound by the coordinator or a move rebound, adds one to the `load` of the
+  record of its member (`countPlacementScript`, `rebindDestinationScript`), which the next heartbeat overwrites:
+  measured with twelve senders and the loads 0, 100 and 100, 1200 new objects went 1200, 0 and 0 before, and about
+  467, 366 and 367 with it.
 - **Not tested with real members:** a thread which blocks, a thread added by Watt, and an object which wakes up
   between its choice and its move. The first two are covered by the tests of the aggregation, which take the
   reports of the threads as input.
