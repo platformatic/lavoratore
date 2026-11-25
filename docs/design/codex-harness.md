@@ -1,6 +1,6 @@
 # Running the Cloudflare Agents SDK on lavoratore
 
-Status: 2026-11-12. Gaps 1 to 3 and 5 below are closed on the `feat/codex-harness` branch; gap 4 is a documented
+Status: 2026-11-12. Gaps 1 to 3 and 5 below are closed in 0.5.0 (#75); gap 4 is a documented
 difference from workerd.
 
 ## The question

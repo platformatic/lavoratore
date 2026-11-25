@@ -22,7 +22,7 @@ In short, Lavoratore is "Durable Objects as one capability of a Node.js app serv
 | Coordination store | Valkey (via `@platformatic/coordinator`) | The object-store bucket (S3, R2, GCS, Azure, Tigris) |
 | Durable data | Local SQLite per object on the pod volume; optionally replicated to Postgres or S3 | LTX segments in the bucket; local disk is a cache plus a follower log |
 | Membership | Member records in Valkey with TTL, refreshed by caposquadra | Node leases `nodes/<node>.json` in the bucket |
-| Placement | Two levels: pod picked by a coordinator strategy (`least-loaded`, `round-robin`, `random`), then thread picked by rendezvous hashing | The node that receives the first request claims the cell; it hands off to the least-loaded peer when it is at its cap or under memory pressure; background rebalancing later |
+| Placement | Two levels: pod picked by a coordinator strategy (`least-loaded`, `round-robin`, `random`), then thread picked by rendezvous hashing; with a replica, a background rebalancer spreads the objects evenly and toward the newest deployment | The node that receives the first request claims the cell; it hands off to the least-loaded peer when it is at its cap or under memory pressure; background rebalancing later |
 | Exclusive ownership | Valkey lease + monotonic fencing token, checked in every SQLite write transaction | Conditional create/CAS on `cells/<cell>/own.json`; the epoch in the storage prefix fences writers |
 | Write acknowledgement | After local fsync (local storage), or after a fenced upload to the replica, Postgres or S3 | After 1–2 follower nodes fsync (fleet mode), or after the bucket upload (bucket mode / single node) |
 | RPO on node loss | Local storage: no loss if the volume survives, otherwise data is lost. With a replica: 0, since every confirmed write is already in the replica, Postgres or S3 | 0, assuming a compliant bucket. In fleet mode, a confirmed write may still be only on the owner and its followers |
@@ -45,7 +45,7 @@ In short, Lavoratore is "Durable Objects as one capability of a Node.js app serv
 
 **Lavoratore: decided by a registry.** Placement has two levels.
 
-1. *Pod.* On first touch, the object key becomes a coordinator destination. A Lua script claims it for a pod chosen by `placement.strategy` (default `least-loaded`, where load is the `lavoratore_do_active_instances` metric summed by caposquadra). The claim is atomic, so racing first touches from different pods agree. After that the object has a *home* pod, and the owner is cached for 5 seconds.
+1. *Pod.* On first touch, a Lua script binds the object to a pod chosen by `placement.strategy`. The default, `least-loaded`, uses caposquadra's count of active and hibernated objects across the pod's workers. Each new placement or move increments the destination's recorded load until its next heartbeat refreshes the count. Racing first touches agree on the owner, which callers cache for 5 seconds.
 2. *Thread.* Inside the pod, rendezvous hashing over the application's workers picks the host thread, using Watt's messaging affinity. It needs no coordination, and only the objects of an added or removed worker move.
 
 A caller never resolves the remote pod itself. It always calls the rendezvous winner in its own pod, which resolves the owner and forwards the call. As a result, applications that only call objects of another application need no Valkey settings.
@@ -59,7 +59,7 @@ A caller never resolves the remote pod itself. It always calls the rendezvous wi
 **Differences that matter.**
 
 - Whether Lavoratore moves objects between pods depends on the storage. With local storage an object stays on its home pod, because its data is on that pod's disk, and scaling out only helps new objects. If the pod dies, `orphanPolicy: wait` keeps the object unavailable until the pod comes back, and `reassign` starts it on another pod with empty storage; `restore`, which brings the data back on another pod, needs a replica and is rejected without one. With coordinator placement and a replica (`storage.replica`), a rebalancer, enabled by default, moves existing objects between pods every 30 seconds: away from draining pods and older deployments, and toward under-loaded pods, by number of objects or, with the `load` policy, by the CPU time of their events. A new pod then receives existing objects too. Objects in use can move, which restores them from the replica and closes their WebSockets, unless `placement.rebalance.activeObjects` says otherwise.
-- celld treats every node as interchangeable, because the data is in the bucket. Moving a cell costs one record write plus a restore, so the fleet can rebalance continuously and drain nodes cleanly.
+- celld treats every node as interchangeable, because the data is in the bucket. Moving a cell costs one record write plus a restore, so the fleet can rebalance continuously and drain nodes cleanly. With a replica, Lavoratore can rebind an object that is out of memory and defer the restore until its next event. Moving a resident object normally restores it on the destination during the handoff.
 - Lavoratore has a second, cheap placement level (threads) that celld does not need: celld runs one multi-threaded tokio runtime with isolates that "belong to no thread", so any worker thread can run a turn in any isolate.
 
 ## 3. Exclusive ownership and fencing
@@ -108,7 +108,7 @@ Because acknowledged data can live on follower disks before it reaches the bucke
 - With local storage, Lavoratore acknowledges a write after a local fsync, which is fast. The cost is that the volume becomes a single point of failure. The replicated mode reaches RPO=0, but every turn that writes pays a round trip to the replica, Postgres or S3, and there is no peer quorum to shorten it.
 - The replicated mode gives the same guarantee as celld's `bucket` mode, and a stronger one than its `fleet` mode. A Lavoratore write is confirmed once it is committed in the remote store. A celld fleet write is confirmed once it is fsynced on the owner and one or two followers, and it reaches the bucket later: losing the owner and all its followers before the upload loses it. celld's fleet mode wins on latency, not on guarantees.
 - celld's peer ensemble is the main architectural feature Lavoratore lacks: it gets RPO=0 at fsync-to-peer latency and still uses a cheap bucket as the long-term store. The price is a large amount of recovery machinery (node logs, sealing, bundle draining, mixed-version caveats) that celld documents at length in `guarantees.md`.
-- celld's paged restore makes cold activation of a large cell cheap. Lavoratore restores to a temporary file before it opens the database.
+- celld's paged restore makes cold activation of a large cell cheap. Lavoratore uses paged restore when the combined size of the replica files reaches `replication.pagedRestore.minSize` (64 MiB by default). It restores the database in full below that threshold, when paged restore is disabled, or when the native VFS cannot load. See [restoring large objects](docs/durable-objects.md#restoring-large-objects).
 - Lavoratore's replication is one thread per pod and shares CPU with nothing else. celld's replication runs inside the daemon's own runtime.
 
 ## 5. Request routing and transport
@@ -150,11 +150,11 @@ caller thread ──MessagePort/Cap'n Web──▶ rendezvous thread (same pod)
 | Source of truth | `_plt_meta.alarm` in the object database | SQLite in the cell (deadline, retries, installation identity) |
 | Index | Valkey sorted set + hash per object | `wake/entries/` objects in the bucket, keyed by epoch and sequence |
 | Who fires | caposquadra on every pod claims due entries atomically and dispatches to the owner | The owner node fires its own cells; one waker node (advisory lease) wakes cells whose owner stopped |
-| `setAlarm()` acknowledgement | After the local commit; the index is updated after commit | Waits until a durable wake entry covers the alarm |
+| Acknowledgement of the call that sets an alarm | Waits for the local commit, the alarm index update and any configured replication | Waits until a durable wake entry covers the alarm |
 | Retries | Exponential from 2 s, 6 attempts, at least once | Retry state in SQLite, at least once |
-| Rebuild | Missing index entry rebuilt on activation; offline rebuild command still to do | Migration seeds and retirement records with conditional writes |
+| Rebuild | Missing index entry rebuilt on activation; or with the `durable-objects:rebuild-alarms` command | Migration seeds and retirement records with conditional writes |
 
-celld cannot drop an alarm because it never acknowledges `setAlarm()` before the hint is durable. Lavoratore updates the Valkey index after commit, so a crash between the two leaves an alarm that only fires when the object is next activated.
+If Lavoratore crashes after committing the alarm to SQLite but before updating Valkey, the caller has received no acknowledgement. The next activation rebuilds the missing index entry.
 
 ## 8. Failure handling
 
@@ -164,10 +164,10 @@ celld cannot drop an alarm because it never acknowledges `setAlarm()` before the
 | Owner machine and disk lost | Local storage: objects unavailable (`wait`) or restarted empty (`reassign`). Replica: restored on another pod (`restore`) | Cells restored from bucket + follower logs; no acknowledged write lost |
 | Coordination store unreachable | Valkey down: no new activations; owners self-evict before lease expiry; cached routes keep working briefly | Bucket down: no proof in `bucket` mode, no new ownership; fleet-mode writes can still be acknowledged by followers until leases expire |
 | Partitioned owner | Self-evicts before lease expiry; fencing rejects stale commits and uploads | Self-fences on lease expiry; stale writes go to a superseded epoch prefix; acknowledgements need the record check |
-| Graceful shutdown | Drain in-flight calls up to `leaseTtl`, release leases; the record expires later | SIGTERM handoff in batches: durable proof, final snapshot, release to a peer; a fleet drain token serializes concurrent stops |
-| Rolling upgrade | Standard Watt/Kubernetes rollout; objects return to the same pod (StatefulSet) | Readiness gate waits for the fleet to settle (no drains, balanced ownership, small restore backlog) |
+| Graceful shutdown | With a replica, moves its objects to the other pods within `placement.drainTimeout` (10 s); then drains in-flight calls up to `leaseTtl` and releases leases; the record expires later | SIGTERM handoff in batches: durable proof, final snapshot, release to a peer; a fleet drain token serializes concurrent stops |
+| Rolling upgrade | Without a replica, objects return to the same StatefulSet pod. With a replica, a deployment can start staged and receive objects through the rebalancer after promotion. For normal expiry, ICC waits for the old version to drain. Manual expiry or the `maxVersions` limit can interrupt the handover. | Readiness gate waits for the fleet to settle (no drains, balanced ownership, small restore backlog) |
 
-celld puts much more engineering into operational transitions: handoff pacing, the readiness gate, `handoff=preserve` restarts and recovery windows of at most 512 MiB. Lavoratore leaves these to Watt and Kubernetes. That is simpler, but it means a pod restart with local storage makes its objects unavailable for that time.
+celld puts much more engineering into operational transitions: handoff pacing, the readiness gate, `handoff=preserve` restarts and recovery windows of at most 512 MiB. Without a replica Lavoratore leaves these to Watt and Kubernetes. That is simpler, but it means a pod restart with local storage makes its objects unavailable for that time. With a replica it has its own transitions: the drain of a member with its statuses, staged deployments and their promotion, ordered by the approvals of ICC (0.6.0 and 0.7.0).
 
 ## 9. Execution model and isolation
 
@@ -189,9 +189,9 @@ Both rely on a private network for node-to-node traffic. Lavoratore authenticate
 1. **A peer write quorum ahead of the replica.** Acknowledge a write once one or two other pods have fsynced the LTX frames, and upload to Postgres or S3 asynchronously. This would give the replicated mode local-disk latency while keeping RPO=0. It also brings celld's takeover recovery gate (sealing follower logs before a restore), which is the hard part.
 2. **Fencing that does not depend on a clock at acknowledgement time.** celld re-reads the ownership record after a bucket proof. Lavoratore's replica mode already has the equivalent in the generation check of the replica: inside the Postgres transaction, or by the conditional writes of S3. Local mode still depends on the `leaseValidUntil` margin.
 3. **Rebalancing idle objects.** Done for the replicated mode: with a replica, objects no longer need a home pod, and the rebalancer moves them toward under-loaded pods, so scale-out is useful for existing objects and not only new ones. See [rebalancing](docs/durable-objects.md#rebalancing).
-4. **Paged restore.** Opening a sparse database and faulting pages in from the replica would make cold activation of large objects independent of their size.
-5. **Durable alarm hints.** Hold the `setAlarm()` acknowledgement until the index entry is durable, so a crash cannot leave an alarm unindexed until the object is next activated.
-6. **Operational hooks for autoscalers.** celld exposes a per-node load block, a `capacity_waiting` signal, and a readiness gate that waits for the fleet to settle. Lavoratore has metrics, but no rollout or readiness contract specific to object placement.
+4. **Paged restore.** Added in 0.5.0. An eligible object can serve requests while the rest of its database is restored.
+5. **Durable alarm hints.** Added in 0.5.0. The event that schedules an alarm waits for the index update before acknowledging the caller.
+6. **Operational hooks for autoscalers.** celld exposes a per-node load block, a `capacity_waiting` signal, and a readiness gate that waits for the fleet to settle. Lavoratore exposes a per-thread [saturation signal](docs/durable-objects.md#saturation-and-scaling) that ICC can use to scale up when demand for objects exceeds memory capacity. ICC also uses object listings, promotion and drain to manage rollouts and scale-downs. Lavoratore has no fleet-wide readiness gate.
 
 ## What celld gives up compared to Lavoratore
 

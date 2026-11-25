@@ -1,9 +1,13 @@
 # Design: moving Durable Objects between members
 
-Status: in progress. Tasks 1 (move primitive), 2 (owned index), 3 (operator command), 4 (drain), 5 (policy), 7
-(caposquadra) and the scheduler, the deployment advertisements and the promotion flag of task 6 are implemented, as is
-the documentation of task 8; the generation-gated promotion, the catalog adoption and the re-admission of task 6, the
-demo of task 8, and tasks 9 and 10 are not.
+Status: implemented and released. In Lavoratore: the moves, the drain, the index and the rebalancer, the staged
+deployments and their promotion ordered by the approvals of ICC in 0.6.0 (#78, #79, #85, #86, #88), and the answers
+of every application to the commands of ICC in 0.7.0 (#89). In watt-extra, the forwarding of the commands of ICC
+(platformatic/watt-extra#311), and in ICC the ordering and the retirement of the versions (platformatic/icc-3#1167;
+see `docs/durable-objects.md` of ICC). Added since, and not described below: the `plt:lavoratore:objects` message,
+which lists the objects of a member (0.8.0, #92), and the idle timeout of an object activated by a move (0.9.0,
+#93). What is left is in [Open work](#open-work). The user documentation is in
+[Durable Objects](../durable-objects.md#moving-objects).
 
 ## Problem
 
@@ -29,9 +33,8 @@ an optional operator command for manual moves and installations without ICC.
 - `ClusterNode` forwards calls and alarms over Cap'n Web sessions. When present, lavoratore-caposquadra runs the
   member record and alarm scheduler from one thread and reads application loads from metrics.
 
-All tasks depend on #71 (`fix/durable-objects-review`), which adds namespace advertisements and limits placement to
-members hosting the object's namespace. On `main`, member records contain only address and load. Merge #71 first,
-or base the work on its branch.
+All of this builds on #71 (released in 0.5.0), which adds namespace advertisements and limits placement to members
+hosting the object's namespace.
 
 ## The move primitive
 
@@ -194,17 +197,20 @@ namespace in two passes, sharing `maxMovesPerRound` across all namespaces:
    `mean * (1 - tolerance)`, most loaded to least loaded.
 
 Namespaces without another eligible host stay where they are. The policy chooses counts, not individual objects.
-A policy based on database size or call rate can use the same interface.
+The `load` policy adds a pass by load between the two, and its moves carry the load to give: see
+[Rebalancing by load](rebalance-by-load.md).
 
 ### Scheduler
 
 `lib/durable/balance/rebalancer.js` runs from the alarm scheduler's location: the worker with the lowest index, or
 lavoratore-caposquadra. A Valkey claim allows one member per application to rebalance at a time.
 
-On each interval, or sooner when membership changes, it reads member records and owned sets, calls `plan`, then
-asks each source to `moveObjects(keyId, count, to)` over the member session. The source knows which objects are
-busy: it chooses idle objects first (no in-flight events or open WebSockets), then the least recently used, skipping
-those already moving. The scheduler logs and counts the results.
+Each round, the scheduler reads member records and owned sets, calls `plan`, and asks each source to move the selected
+number of objects. For ordinary balancing by count, the source tries objects that are out of memory first. Moving
+one updates its placement and leaves the restore to its next event. The default `activeObjects: "idle"` also allows
+resident objects with no event in flight or open WebSocket to move, least recently used first. Use `"keep"` to
+leave all resident objects in place or `"move"` to allow busy ones to move too. Evacuation can move busy objects
+under any of these settings. The scheduler skips objects already moving or within their cooldown.
 
 Configuration under `placement.rebalance`:
 
@@ -304,8 +310,8 @@ With ICC, the whole sequence is automatic:
    `catalogRefreshInterval` and stops serving deleted classes.
 2. Once B is promoted, the rebalancer moves A's objects to B over successive rounds. New and orphaned objects also
    prefer B. A can keep serving pinned HTTP requests and forward object calls to B.
-3. ICC requests [drain](#draining-at-shutdown) through `plt:lavoratore:drain` on every pod of A and waits for all to
-   answer `drained` before terminating A. Since no pod has received `SIGTERM`, this drain has no termination deadline.
+3. ICC sends `plt:lavoratore:drain` to every pod of A. During normal expiry the pods can finish moving their
+   objects before shutdown begins, even if the move takes longer than the pod's termination grace period.
 
 The drain returns one of these statuses:
 
@@ -314,30 +320,42 @@ The drain returns one of these statuses:
 | `drained` | Owned set empty, no held leases, no pending replica uploads or releases, and no moves in flight |
 | `blocked` | Objects have no eligible target; return their count and namespaces, keep serving them and retry later |
 | `partial` | Other failures, such as refusal, timeout or a lost compare-and-swap; return moved, rebound, failed and remaining counts |
+| `draining` | Answer to a poll, i.e. a drain requested with `{ wait: false }`, while a drain runs |
+| `waiting` | The drain carries the generation of the approval which replaced this version, and that approval is not applied yet |
+| `superseded` | The catalog has already applied an approval newer than the one in the drain request |
+| `unsupported` | The drain cannot run: no replica, or an application which places nothing across Watt instances |
 
 An empty owned set alone is insufficient: rebinding removes entries before eviction releases leases and finishes
 replication. The drain waits for its evictions; repeated requests join the running drain. A lease left afterward
 means `partial`. Retrying drains what remains; after a pod restart it reads the new owned set, which on-demand
 resolution may already have reduced. Shutdown logs the same statuses for whatever its grace period allowed.
 
-ICC records two retirement outcomes:
+ICC identifies versions running Lavoratore from the applications their pods report.
 
-- **Retired:** after the skew grace period, drain until every pod answers `drained`. Blocked or partial drains keep
-  the version alive and visible with their last counts. Max-alive marks it overdue and alerts; it does not kill it.
-- **Forced:** manual expiry is the only path that terminates before completion. Send `SIGTERM`, let shutdown drain
-  within its grace period, and recover remaining objects on demand. Replicated data survives, but the remaining
-  objects lose the warm handover. Record the outcome and the last drain counts.
+- **Normal expiry.** ICC waits for the version's `http-traffic` or `workflow` policy to allow expiry and for every
+  pod to report `drained`. If a drain stays incomplete past max-alive, ICC marks the version overdue and alerts.
+- **Manual expiry.** An operator can expire a version while it is draining. ICC records `forced` with the last
+  drain status.
+- **Version limit.** If a rollout takes the number of draining versions above `maxVersions`, ICC expires the oldest
+  ones immediately and records `maxVersions` as the reason.
 
-Select this expire policy with `plt.dev/durable-objects: "true"`, as the workflow policy uses `plt.dev/workflow`.
-A pod killed mid-drain recovers through the lease and on-demand resolution rules.
+If a pod stops mid-drain, it can still move objects during its shutdown grace period. Any objects left on it
+recover from their replicas on demand.
 
-Task 9 supplies the ICC integration required for this automatic workflow. Until it ships, deployments get a
-shutdown drain bounded by `terminationGracePeriodSeconds`, followed by on-demand recovery. Background evacuation
-reduces the remaining work but cannot remove that deadline.
+ICC is required for this automatic workflow. Without it, deployments get a shutdown
+drain bounded by `placement.drainTimeout` (10 seconds by default, to keep below the termination grace period of the
+pod), followed by on-demand recovery. Background evacuation reduces the remaining work but cannot remove that
+deadline.
+
+For a scale-down, ICC's scaler can choose pods of the active deployment with the fewest objects and give them up to
+20 seconds to drain before asking Machinist to remove those pods. If a chosen pod stays, ICC resumes it. When ICC
+cannot steer removal, it lowers the replica count and the pods drain during shutdown.
+See [ICC's scale-down behavior](https://github.com/platformatic/icc-3/pull/1170) and
+[how Machinist requests removal](https://github.com/platformatic/machinist/pull/89).
 
 Without ICC, the pipeline applies before rollout and plain rolling updates use the shutdown drain;
 `minReadySeconds` gives evacuation more overlap. Applying first avoids moves among old pods while B has no
-advertised namespaces. Scale-down also uses the shutdown drain, unless an operator completes a manual drain with
+advertised namespaces. Scale-down without ICC also uses the shutdown drain, unless an operator completes a manual drain with
 `durable-objects:move --from <memberId>` first.
 
 ### Database changes and rollbacks
@@ -362,122 +380,15 @@ a class deleted by B and re-declared by A is created empty, as on Cloudflare.
 
 - `lavoratore_do_moves_total{namespace,reason,outcome}`: reasons `command`, `drain`, `rebalance`; outcomes `moved`,
   `refused`, `failed`.
-- `lavoratore_do_move_seconds{reason}` measures rebind to source lease release.
+- `lavoratore_do_move_seconds{reason}` measures elapsed time for moves that return `moved`, from the placement lookup until the move returns. It includes moves that skip target activation.
 - `lavoratore_do_evictions_total` gains reason `moved`.
 - Log each move's object, members and reason at `info`, and each drain's summary.
 
-## Tasks
+## Open work
 
-Implement in order, with tests and documentation for each task. All depend on #71. The optional commands in task 3
-do not gate the automatic workflow; task 9 is required to deliver it with ICC.
-
-1. **Move primitive.** Done in this branch: the lease destination checks and `rebindDestination` in `valkey.js`,
-   gateway `evict` and `prepare` in `cluster.js` and `router.js`, and `moveObject` with eviction reason `moved` in
-   `host.js`, reachable through the `plt:lavoratore:durable-objects:move` message. Cluster tests with Valkey and
-   Postgres cover data and immediate target activation, alarms, WebSocket reconnects, ineligible targets, concurrent
-   moves, missing replicas, moves during in-flight events, a mover dying after the rebind, evictions delivered after
-   the object moved back, and a hibernated object waking up during a refused renewal. The rebind refuses a draining
-   target atomically, as the resolve script of `@platformatic/coordinator` 0.6 refuses new placements and orphan
-   reassignments to a draining member.
-2. **Owned index.** Done in this branch: `memberIndex` of `@platformatic/coordinator` 0.6 on the registry and the
-   members, the owned sets maintained by the rebind, release and deletion scripts of `valkey.js`, `listOwned()`,
-   `countOwned()`, `ownedCounts()` and `placedOn()`, which the drain, the command and the status read instead of
-   scanning the placements once the marker `<prefix>:owned-index` exists. The members advertise the `owned-index`
-   feature with their records; the first worker of a member builds the index under a claim when the marker is absent
-   and every live member advertises the feature, at startup and with every catalog refresh, and
-   `durable-objects:rebuild-index` runs the same idempotent build by hand, which also removes stale entries. The
-   minimum writer version and the revocation of the write access of legacy writers are documented as the
-   responsibility of the deployment, not enforced: a legacy binary which starts after the build still writes
-   placements without indexing them. Tested: every destination mutation, existing placements and stale entries, the
-   claim, the feature gate with a legacy record, the build by the members and by the command, and the status line.
-3. **Optional commands.** Done in this branch: `durable-objects:move` in `commands.js`, with the single-object and
-   the `--from` forms, and the live members with their object counts in `durable-objects:status`. The command runs
-   the shared steps of `lib/durable/move.js` from outside the Watt instances, with a `ClusterNode` which advertises
-   no membership. Without the owned index, the objects of a member are found by scanning the destinations, and
-   `--from` without `--limit` moves the objects found rather than draining the member: the drain, which sets
-   `draining=1` first and reports `drained`, comes with task 4. Tested via `loadApplicationsCommands`.
-4. **Drain.** Done in this branch: the member flag, the shutdown drain bounded by `placement.drainTimeout`, in
-   which each thread moves the objects it holds and rebinds the idle ones, the `plt:lavoratore:drain` message, the
-   statuses, the drain form of the command, and `placement.drainOnStop`. `drained` requires no object placed on the
-   member and no lease held by any of its threads, both found by scanning Valkey until the owned index exists, so a
-   drain served by another thread waits for the evictions of the first. The flag is cleared by the first thread of a
-   process of the Watt instance only, told by its PID and start time, and the shutdown drain runs only when the
-   runtime reports that the whole instance stops, not when a worker is removed or replaced. `drained` also requires
-   that no eviction or move is in flight in any running thread of the member, which the threads report to each
-   other and to the command, and that the replication application of the Watt instance has no upload in flight: the
-   uploads of a thread which stopped run there, outlive it, and its leases can expire before they complete. A member
-   resolving an object placed on a draining member moves it right away. New placements and orphan reassignments
-   check the flag atomically in the resolve script of `@platformatic/coordinator` 0.6, whose `Member.setDraining()`
-   keeps the flag in a record written again after it expired and whose `listLiveMembers()` reports it. Every writer
-   of the record, the threads of the member and the caposquadra, learns at its heartbeat a flag set by another one
-   or by the command, for the process it runs in; a new process clears the flag with the same command which records
-   it. A draining member still moves an object placed on it before the flag, and not drained yet, before its first
-   activation, when another member can receive it. Tested: active and idle handover without membership expiry, a
-   member killed while draining, the timeout, `blocked` without targets, concurrent requests waiting for the leases
-   and the pending work, failed checks reported as partial, late placements, and the flag cleared by a restart.
-5. **Policy.** Done in this branch: `lib/durable/balance/even.js`, with the two passes, the shared move limit and a
-   guard against moving an object back and forth (the two members must differ by more than one object). Tested:
-   balanced and newly joined members, draining and unpromoted exclusions, namespaces with only one host, evacuation
-   into empty members of a newer deployment, tolerance and the shared move limit.
-6. **Scheduler and deployment ordering.** Partly done in this branch: `lib/durable/balance/rebalancer.js` runs from
-   the alarm scheduler thread, or from lavoratore-caposquadra, under the claim `<prefix>:do:rebalance` which lasts an
-   interval, and only once the owned index is built; `DurableObjectHost.moveObjects()` chooses the objects of a
-   member (inactive first, then idle by least recent use, then busy, skipping those being moved and those moved within
-   the cooldown, marked in Valkey by every move) and `requestMoves()` reaches the source member through its gateway;
-   `placement.rebalance` holds the configuration; the members advertise `deployment: { id, admission }` from the
-   catalog and `promoted`, and the strategy, the rebind script and the policy apply the shared target rule (promoted,
-   not draining, hosting the namespace, newest admission). `placement.promoted` and the `plt:lavoratore:promote`
-   message implement the flag of a staged deployment, kept in the record of the member for all its threads and reset
-   by a new process from its configuration; the admission is re-read with every catalog refresh, since the command
-   can admit a running deployment without changing its classes; every move, by the command too, marks the object for
-   the cooldown; the rebalancing claim is renewed before and during each request of a round, and the source checks it before each move, so that both stop when it is lost; the flag of a staged member is written with its first heartbeat, before its record is live, and again after the record expires. The approval generation is done in this branch: the first approval adopts the catalog
-   (`adoptCatalog()`, under the compare-and-swap, creating it when there is none), the promote message carries
-   `{ generation }` and applies the declaration in the admit mode under the gate of `planCatalog()` (applied, duplicate,
-   superseded, unadopted; a declaration invalid against the catalog fails as the command would), the member is promoted
-   only once its deployment is admitted, a staged member resolves its unapplied classes through the admitted
-   deployments by name and previous names, `durable-objects:apply` takes `--readmit` and `--approval`, the status
-   reports the ordering, and the host answers the promote and drain requests through the ITC of the runtime too, for
-   watt-extra. The catalog tests below are in `durable-catalog.test.js`, and the promotion with a generation in
-   `durable-icc.test.js`. The rebalancer runs on its interval only, not sooner on membership changes.
-   Tested: scale-up within a few rounds with the data following, busy-object avoidance, cooldown, the promotion flag
-   and the admission advertisement, and the scheduler in isolation. Catalog tests must cover:
-
-   - Two pods applying one approval generation only once.
-   - A replacement or scale-up pod receiving the existing approval becomes eligible without changing the admission.
-   - B approved before C, but B's delayed promotion arrives after C applies: C remains newest, whether a sibling
-     applied B earlier or B never applied.
-   - Rollback to B with a new generation re-admits it above C.
-   - At generation 10, reject a command without approval. An ICC-issued generation 12 applies C; delayed B at 11
-     is superseded.
-   - A command committed before adoption stands; the first approval, generation 1, applies above it. A command
-     losing the compare-and-swap to adoption is refused on retry.
-   - Reject promotion on an unadopted catalog.
-
-7. **Caposquadra.** Done in this branch: the join carries the advertisement (namespaces, deployment, promotion) and
-   the rebalance options, lavoratore-caposquadra runs one rebalancer per application, asking the application for the
-   moves through `plt:lavoratore:durable-objects:move-objects`, and the application workers run none when it is
-   present. Tested with a replicated caposquadra fixture.
-8. **Documentation and demo.** Documentation done in this branch: `durable-objects.md` (index, rebalancing,
-   deployments and promotion, caposquadra, status, metrics), `configuration.md` (`placement.promoted`,
-   `placement.rebalance`) and `deployment.md` (rebalancing during scale-up and rollouts, `minReadySeconds`, schema
-   compatibility). The demo of scale-up rebalancing and deployment draining in lavoratore-demo waits for the release
-   of these changes.
-9. **ICC integration.** The Lavoratore side is done with task 6: adoption, the gated promotion, re-admission, the
-   ITC handlers, and the drain message answering at once with `{ wait: false }` for a poller. Implemented in their
-   repositories, in branches: watt-extra (`feat/durable-objects`: the `durableObjects.staged` flag of the registration
-   patches `placement.promoted` of the Lavoratore applications, the `durable-objects-promote`
-   and `durable-objects-drain` commands are forwarded to them through the ITC of the runtime and answered with their
-   aggregate result; additive, older ICC and applications unaffected) and ICC (`feat/durable-objects`; see
-   `docs/durable-objects.md` of ICC). ICC keeps its two expire policies and declares nothing at deploy time: a version
-   whose pods run Lavoratore, known from the application types watt-extra reports, is asked to drain when it is
-   demoted to draining and on every check, and is torn down only once its policy agrees and every pod answered
-   `drained`; past max-alive an undrained version is marked overdue and reported instead of being expired, and a
-   manual expiry is recorded as forced. Every version becoming active takes the next approval generation of its
-   application, delivered to the pods running Lavoratore until acknowledged, again when a pod reports running or its
-   state, and from the leader on every check. This replaces the "expire policy" and `plt.dev/durable-objects`
-   selection of the section above. Scale-down stays on the shutdown drain, bounded by `placement.drainTimeout`: ICC
-   choosing and draining the pods before the replica count changes, then steering the ReplicaSet with the deletion
-   cost annotation (or ECS scale-in protection), is future work in the scaler and machinist. Left: end-to-end tests of
-   replacement and scale-up after approval, lost promotion messages and replacement pods during retirement against a
-   cluster, and the demonstration of deployment and retirement without invoking a Watt command.
-10. **Later work.** Database transfer without a replica and policies based on size or traffic.
+- **Automated end-to-end tests against a cluster**: replacement and scale-up after an approval, lost promotion
+  messages, and replacement pods during a retirement. So far a new version, scale-up and scale-down were run by
+  hand on the local cluster of lavoratore-demo.
+- **CPU load estimates.** The load policy undercounts work after an event's first `await`. It can also miss a busy
+  member whose CPU load comes from many objects that each fall below the threshold for a move.
+  See [the remaining load-policy work](rebalance-by-load.md#not-done).
