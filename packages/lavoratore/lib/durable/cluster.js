@@ -108,6 +108,23 @@ function keyIdOf (objectKey) {
   return parts[parts.length - 2]
 }
 
+// How long a member has to answer a diagnostic call, once it is connected: a member which accepts connections and
+// answers nothing must not hold whoever diagnoses the cluster
+export const kPingTimeout = 5000
+export const kDiagnoseTimeout = 20000
+
+// Rejects when the promise does not settle in time
+export function withDeadline (promise, timeout, message) {
+  let timer
+
+  const late = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), timeout)
+    timer.unref()
+  })
+
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer))
+}
+
 // Members running a version of Lavoratore without the methods above
 function isMissingMethod (err, method) {
   return err instanceof TypeError && err.message.includes(`'${method}' is not a function`)
@@ -321,11 +338,11 @@ export class ClusterNode {
 
   // Reaches a member, and throws when it cannot. A member of a version of Lavoratore without the method was reached
   // too: it answered that it does not have it.
-  async ping (member) {
+  async ping (member, timeout = kPingTimeout) {
     const gateway = await this.#connect(member)
 
     try {
-      await gateway.ping()
+      await withDeadline(gateway.ping(), timeout, `The member "${member.memberId}" did not answer in ${timeout} milliseconds`)
     } catch (err) {
       if (!isMissingMethod(err, 'ping')) {
         throw err
@@ -335,11 +352,11 @@ export class ClusterNode {
 
   // Asks a member what it reaches, see DurableObjectHost.diagnoseMember(): null when it runs a version of Lavoratore
   // which cannot tell
-  async diagnose (member) {
+  async diagnose (member, timeout = kDiagnoseTimeout) {
     const gateway = await this.#connect(member)
 
     try {
-      return await gateway.diagnose()
+      return await withDeadline(gateway.diagnose(), timeout, `The member "${member.memberId}" did not answer in ${timeout} milliseconds`)
     } catch (err) {
       if (isMissingMethod(err, 'diagnose')) {
         return null

@@ -88,6 +88,9 @@ export class ObjectStorage {
   #alarmDirty
   #pendingName
   #failure
+  #commits
+  #sizedAt
+  #size
   #sql
   #kv
 
@@ -164,6 +167,27 @@ export class ObjectStorage {
     const { page_count: pages } = this.#prepare('PRAGMA page_count').get()
     const { page_size: size } = this.#prepare('PRAGMA page_size').get()
     return pages * size
+  }
+
+  // The size of the database as of its last commit, read from SQLite once per commit: for whoever samples the size of
+  // many objects again and again, i.e. the index of the objects, which must not query every database each time
+  get committedDatabaseSize () {
+    if (this.#size === undefined || this.#sizedAt !== this.#commits) {
+      this.#size = this.databaseSize
+      this.#sizedAt = this.#commits
+    }
+
+    return this.#size
+  }
+
+  // Whether reading it queries the database, i.e. something was committed since it was last read
+  get databaseSizeStale () {
+    return this.#size === undefined || this.#sizedAt !== this.#commits
+  }
+
+  // The size last read, without a query: null when it never was
+  get lastDatabaseSize () {
+    return this.#size ?? null
   }
 
   get failure () {
@@ -578,6 +602,7 @@ export class ObjectStorage {
     }
 
     if (!this.#failure) {
+      this.#commits = (this.#commits ?? 0) + 1
       this.#hooks.onCommit()
     }
 

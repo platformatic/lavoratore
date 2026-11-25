@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Redis } from 'iovalkey'
+import { indexUpdatesOf } from '../lib/durable/objects-index.js'
 import { featuresOf, ValkeyRegistry } from '../lib/durable/valkey.js'
 import { createCluster, getJSON, runCommand, sendCommand, valkeyUrl, waitFor } from './cluster.js'
 
@@ -47,7 +48,7 @@ test('the leases write the index of the objects, which lists them by name, by pr
   strictEqual(page.total, 2)
   deepStrictEqual(page.objects.map(object => object.name), ['cart-1', 'cart-2'])
   deepStrictEqual((await registry.listIndex({ keyId: 'ns', offset: 1, limit: 2 })).objects.map(object => object.name), ['cart-1', 'cart-2'])
-  deepStrictEqual((await registry.listIndex({ keyId: 'ns', prefix: 'nobody' })), { total: 0, inMemory: 4, truncated: false, objects: [] })
+  deepStrictEqual((await registry.listIndex({ keyId: 'ns', prefix: 'nobody' })), { total: 0, inMemory: 4, truncated: false, nextOffset: null, objects: [] })
 
   // One object, by its ID
   page = await registry.listIndex({ keyId: 'ns', id: idOf(2) })
@@ -94,7 +95,7 @@ test('the leases write the index of the objects, which lists them by name, by pr
   await registry.acquireLease(keyOf(0, 'other'), 'a#0', 60000, 'a', { name: 'elsewhere' })
   strictEqual((await registry.listIndex({ keyId: 'ns' })).total, 4)
   await registry.deleteObjects('app/ns/')
-  deepStrictEqual(await registry.listIndex({ keyId: 'ns' }), { total: 0, inMemory: 0, truncated: false, objects: [] })
+  deepStrictEqual(await registry.listIndex({ keyId: 'ns' }), { total: 0, inMemory: 0, truncated: false, nextOffset: null, objects: [] })
   strictEqual((await registry.listIndex({ keyId: 'ns', id: idOf(0) })).total, 0)
   strictEqual((await registry.listIndex({ keyId: 'other' })).total, 1)
 })
@@ -110,11 +111,66 @@ test('an object left in memory by an owner which died is listed as idle, and a r
   await registry.acquireLease(keyOf(2), 'a#0', 60000, 'a', { name: 'live' })
   await sleep(100)
 
-  // The lease expired: the object is still in memory by the index, until somebody reads it
-  let page = await registry.listIndex({ keyId: 'ns', inMemory: true })
-  deepStrictEqual([page.inMemory, page.objects.map(({ name, state }) => `${name} ${state}`)], [2, ['live active', 'dead idle']])
-  page = await registry.listIndex({ keyId: 'ns', inMemory: true })
-  deepStrictEqual([page.inMemory, page.objects.map(object => object.name)], [1, ['live']])
+  // The lease expired: the object is still in memory by the index, until somebody reads it. Read by name, it is
+  // returned as idle, and repaired
+  await registry.acquireLease(keyOf(4), 'a#0', 50, 'a', { name: 'gone' })
+  await sleep(100)
+  let page = await registry.listIndex({ keyId: 'ns', prefix: 'dead' })
+  deepStrictEqual([page.inMemory, page.objects.map(({ name, state }) => `${name} ${state}`)], [3, ['dead idle']])
+  strictEqual((await registry.listIndex({ keyId: 'ns' })).inMemory, 2)
+
+  // Read among the objects in memory, it is repaired and left out: the pages hold the objects which are in memory,
+  // and the next page starts where the one before ends
+  for (let i = 10; i < 14; i++) {
+    await registry.acquireLease(keyOf(i), 'a#0', i % 2 === 0 ? 50 : 60000, 'a', { name: `page-${i}` })
+    await sleep(2)
+  }
+
+  await sleep(100)
+  page = await registry.listIndex({ keyId: 'ns', inMemory: true, limit: 2 })
+  deepStrictEqual([page.total, page.inMemory, page.objects.map(({ name, state }) => `${name} ${state}`)], [4, 4, ['page-13 active', 'page-11 active']])
+  strictEqual(page.nextOffset, 2)
+  page = await registry.listIndex({ keyId: 'ns', inMemory: true, limit: 2, offset: page.nextOffset })
+  deepStrictEqual([page.total, page.nextOffset, page.objects.map(object => object.name)], [3, null, ['live']])
+
+  // More dead objects ahead of a live one than the times a page is read again: the page comes back short, and the
+  // offset it gives leads to the live one
+  await registry.deleteObjects('app/ns/')
+  await registry.acquireLease(keyOf(20), 'a#0', 60000, 'a', { name: 'survivor' })
+
+  for (let i = 21; i < 27; i++) {
+    await sleep(2)
+    await registry.acquireLease(keyOf(i), 'a#0', 50, 'a', { name: `expired-${i}` })
+  }
+
+  await sleep(100)
+  const seen = []
+  let offset = 0
+
+  for (let reads = 0; reads < 10; reads++) {
+    page = await registry.listIndex({ keyId: 'ns', inMemory: true, limit: 1, offset })
+    ok(page.objects.every(object => object.state === 'active'))
+    seen.push(...page.objects.map(object => object.name))
+
+    if (page.nextOffset === null) {
+      break
+    }
+
+    offset = page.nextOffset
+  }
+
+  deepStrictEqual([seen, page.total, page.inMemory], [['survivor'], 1, 1])
+
+  // With a prefix too, the objects a dead owner left are neither listed nor counted
+  await registry.acquireLease(keyOf(30), 'a#0', 50, 'a', { name: 'survivor-dead' })
+  await sleep(100)
+  page = await registry.listIndex({ keyId: 'ns', inMemory: true, prefix: 'survivor' })
+  deepStrictEqual([page.total, page.nextOffset, page.objects.map(({ name, state }) => `${name} ${state}`)], [1, null, ['survivor active']])
+  strictEqual((await registry.listIndex({ keyId: 'ns' })).inMemory, 1)
+  await registry.deleteObjects('app/ns/')
+  await registry.acquireLease(keyOf(1), 'a#0', 60000, 'a', { name: 'dead' })
+  await registry.releaseLease(keyOf(1), 'a#0')
+  await registry.acquireLease(keyOf(2), 'a#0', 60000, 'a', { name: 'live' })
 
   // An owner without the index holds a lease: the object is in memory, whatever its hash says
   await plain.acquireLease(keyOf(1), 'b#0', 60000, 'b', { name: 'dead' })
@@ -155,6 +211,7 @@ test('an object left in memory by an owner which died is listed as idle, and a r
   deepStrictEqual(rest, [])
   deepStrictEqual({ memberId: only.memberId, saturation: only.saturation, room: only.room, giving: only.giving }, { memberId: 'a', saturation: 0.9, room: 0, giving: 2 })
   deepStrictEqual(only.placedByNamespace, { other: 2, ...(placed.memberId === 'a' ? { ns: 1 } : {}) })
+  strictEqual(only.placedPartial, false)
   deepStrictEqual(await registry.membersStatus({ memberId: 'nobody' }), [])
 })
 
@@ -178,7 +235,7 @@ test('the objects of a namespace placed on a member are listed by ID, in memory 
   await place(4, 'a', 'other')
   await registry.releaseLease(keyOf(3), 'a#0')
 
-  const page = await registry.listIndex({ keyId: 'ns', memberId: 'a' })
+  let page = await registry.listIndex({ keyId: 'ns', memberId: 'a' })
   deepStrictEqual({ total: page.total, inMemory: page.inMemory, truncated: page.truncated }, { total: 3, inMemory: 3, truncated: false })
   deepStrictEqual(page.objects.map(({ id, name, state, memberId }) => ({ id, name, state, memberId })), [
     { id: idOf(1), name: 'object-8', state: 'active', memberId: 'a' },
@@ -192,6 +249,42 @@ test('the objects of a namespace placed on a member are listed by ID, in memory 
   // One object, when it is placed on the member
   strictEqual((await registry.listIndex({ keyId: 'ns', memberId: 'a', id: idOf(1) })).total, 1)
   strictEqual((await registry.listIndex({ keyId: 'ns', memberId: 'b', id: idOf(1) })).total, 0)
+
+  // An object placed and never activated, as when its first activation is refused before the lease: it has nothing
+  // in the index, and is listed with what is known of it
+  await redis.sadd(`${keyPrefix}:app:destination:${keyOf(7)}`, 'b')
+  await redis.sadd(`${keyPrefix}:app:owned:b`, keyOf(7))
+  page = await registry.listIndex({ keyId: 'ns', memberId: 'b' })
+  deepStrictEqual([page.total, page.truncated, page.nextOffset], [2, false, null])
+
+  // And it is found there by its ID, as it is listed; an ID nobody placed is not
+  page = await registry.listIndex({ keyId: 'ns', memberId: 'b', id: idOf(7) })
+  deepStrictEqual([page.total, page.objects.map(({ id, name, state, memberId }) => ({ id, name, state, memberId }))], [1, [{ id: idOf(7), name: null, state: 'idle', memberId: 'b' }]])
+  strictEqual((await registry.listIndex({ keyId: 'ns', memberId: 'a', id: idOf(7) })).total, 0)
+  strictEqual((await registry.listIndex({ keyId: 'ns', memberId: 'b', id: idOf(99) })).total, 0)
+  strictEqual((await registry.listIndex({ keyId: 'ns', id: idOf(7) })).total, 0)
+  page = await registry.listIndex({ keyId: 'ns', memberId: 'b' })
+  deepStrictEqual(page.objects.map(({ id, name, state, memberId, storageBytes, activatedAt }) => ({ id, name, state, memberId, storageBytes, activatedAt: activatedAt !== null })), [
+    { id: idOf(2), name: 'object-7', state: 'active', memberId: 'b', storageBytes: null, activatedAt: true },
+    { id: idOf(7), name: null, state: 'idle', memberId: 'b', storageBytes: null, activatedAt: false }
+  ])
+
+  // An object which moved to another member after the set of this one was read, i.e. which is still in the set of
+  // the member it left: it is not listed there, and the total counts the set
+  await redis.sadd(`${keyPrefix}:app:owned:b`, keyOf(5), 'app/ns/' + idOf(8))
+  page = await registry.listIndex({ keyId: 'ns', memberId: 'b' })
+  deepStrictEqual([page.total, page.objects.map(object => object.id)], [4, [idOf(2), idOf(7)]])
+  ok(page.objects.every(object => object.memberId === 'b'))
+
+  // A page which holds only an object which moved comes back empty, and still leads to the page after it: the
+  // object which stayed is not missed, and the total is the same on both pages
+  await redis.sadd(`${keyPrefix}:app:destination:${keyOf(40)}`, 'a')
+  await redis.sadd(`${keyPrefix}:app:destination:${keyOf(41)}`, 'c')
+  await redis.sadd(`${keyPrefix}:app:owned:c`, keyOf(40), keyOf(41))
+  page = await registry.listIndex({ keyId: 'ns', memberId: 'c', limit: 1 })
+  deepStrictEqual([page.objects, page.total, page.nextOffset], [[], 2, 1])
+  page = await registry.listIndex({ keyId: 'ns', memberId: 'c', limit: 1, offset: page.nextOffset })
+  deepStrictEqual([page.objects.map(object => object.id), page.total, page.nextOffset], [[idOf(41)], 2, null])
 })
 
 test('the build of the index adds the objects placed before it, and repairs those of the owners which died', { skip }, async t => {
@@ -261,7 +354,7 @@ test('any member lists the objects of a class from the index, with the members a
   // One member, with what is placed on it by class, and its objects of the class
   for (const member of members) {
     const answer = await sendCommand(a, 'objects', 'plt:lavoratore:members', { memberId: member.memberId })
-    deepStrictEqual(answer.members.map(({ memberId, placedByClass }) => ({ memberId, placedByClass })), [{ memberId: member.memberId, placedByClass: { Counter: member.placed } }])
+    deepStrictEqual(answer.members.map(({ memberId, placedByClass, placedByClassPartial }) => ({ memberId, placedByClass, placedByClassPartial })), [{ memberId: member.memberId, placedByClass: { Counter: member.placed }, placedByClassPartial: false }])
 
     const placed = await list(b, { memberId: member.memberId, limit: 100 })
     strictEqual(placed.total, member.placed)
@@ -281,6 +374,12 @@ test('any member lists the objects of a class from the index, with the members a
   const [first] = all.objects
   deepStrictEqual((await sendCommand(a, 'objects', 'plt:lavoratore:objects', { objects: [{ className: 'Counter', id: first.id }] })).objects.map(object => object.id), [first.id])
   deepStrictEqual((await sendCommand(a, 'objects', 'plt:lavoratore:objects', { prefix: first.name })).objects.map(object => object.id), [first.id])
+
+  // An object asked for twice is listed once, and one asked for after many which are not there is found
+  const absent = Array.from({ length: 1500 }, (_, i) => ({ className: 'Counter', id: String(i).padStart(64, 'f') }))
+  const found = await sendCommand(a, 'objects', 'plt:lavoratore:objects', { objects: [...absent, { className: 'Counter', id: first.id }, { className: 'Counter', id: first.id }] })
+  deepStrictEqual([found.total, found.truncated, found.objects.map(object => object.id)], [1, false, [first.id]])
+  deepStrictEqual((await sendCommand(a, 'objects', 'plt:lavoratore:objects', { objects: absent })).objects, [])
 
   // Each member reaches Valkey and the other one
   const report = await sendCommand(a, 'objects', 'plt:lavoratore:diagnose', {})
@@ -309,9 +408,11 @@ test('any member lists the objects of a class from the index, with the members a
     return objects[0].state === 'idle'
   }, 30000), 'The object of the killed member stayed in memory')
 
-  // Only the objects somebody read are repaired: the others are when their page is read
+  // The objects in memory are those of the member which lives
+  ok(await waitFor(async () => (await list(a, { inMemory: true, limit: 100 })).total === 15 - onB.length, 15000), 'The objects of the killed member stayed in memory')
   page = await list(a, { inMemory: true, limit: 100 })
-  strictEqual(page.total, 15 - 1)
+  deepStrictEqual([page.total, page.inMemory, page.objects.length], [15 - onB.length, 15 - onB.length, 15 - onB.length])
+  ok(page.objects.every(object => object.memberId === a.memberId && object.state === 'active'))
   ok(await waitFor(async () => (await list(a, {})).inMemory === 15 - onB.length, 5000), 'The objects of the killed member stayed in memory')
 
   // The objects of a member which stops leave memory, with the size of their databases and when they were evicted
@@ -325,4 +426,65 @@ test('any member lists the objects of a class from the index, with the members a
   deepStrictEqual([page.total, page.inMemory], [15, 0])
   ok(page.objects.every(object => object.state === 'idle' && object.storageBytes > 0))
   ok(page.objects.filter(object => object.memberId === a.memberId).every(object => object.evictedAt >= object.activatedAt))
+})
+
+test('a renewal reads the size of the databases which changed for a bounded time, and the next one goes on from there', () => {
+  let clock = 0
+  let queries = 0
+
+  // Each read of a size which changed costs a millisecond
+  const create = n => ({
+    objectKey: `app/ns/${n}`,
+    size: 4096,
+    stale: true,
+    read: null,
+    get databaseSizeStale () { return this.stale },
+    get lastCommittedDatabaseSize () { return this.read },
+    get committedDatabaseSize () {
+      if (this.stale) {
+        queries++
+        clock++
+        this.stale = false
+        this.read = this.size
+      }
+
+      return this.read
+    }
+  })
+
+  const instances = Array.from({ length: 10 }, (_, n) => create(n))
+  const options = start => ({ start, budget: 3, now: () => clock, webSocketsOf: () => 0 })
+  const apply = updates => updates.forEach(({ instance, signature }) => { instance.indexed = signature })
+
+  // Three sizes are read: the other objects are told with the size they had, i.e. none yet
+  let { updates, next } = indexUpdatesOf(instances, options(0))
+  deepStrictEqual([queries, next, updates.length], [3, 3, 10])
+  deepStrictEqual(updates.map(({ update }) => update.storageBytes), [4096, 4096, 4096, null, null, null, null, null, null, null])
+  apply(updates)
+
+  // The next renewals go on from the first object left, around the list, until every size is told
+  ;({ updates, next } = indexUpdatesOf(instances, options(next)))
+  deepStrictEqual([queries, next, updates.map(({ update }) => update.objectKey)], [6, 6, ['app/ns/3', 'app/ns/4', 'app/ns/5']])
+  apply(updates)
+  ;({ updates, next } = indexUpdatesOf(instances, options(next)))
+  apply(updates)
+  ;({ updates, next } = indexUpdatesOf(instances, options(next)))
+  deepStrictEqual([queries, next, updates.map(({ update }) => update.objectKey)], [10, 0, ['app/ns/9']])
+  apply(updates)
+
+  // Nothing changed: nothing is read, and nothing is told
+  ;({ updates, next } = indexUpdatesOf(instances, options(next)))
+  deepStrictEqual([queries, next, updates], [10, 0, []])
+
+  // An object which wrote is read again, wherever the renewal starts: without time left it stays first in line
+  instances[1].stale = true
+  instances[1].size = 8192
+  ;({ updates, next } = indexUpdatesOf(instances, { ...options(5), budget: 0 }))
+  deepStrictEqual([queries, next, updates.map(({ update }) => [update.objectKey, update.storageBytes])], [10, 1, []])
+  ;({ updates, next } = indexUpdatesOf(instances, options(next)))
+  deepStrictEqual([queries, next, updates.map(({ update }) => [update.objectKey, update.storageBytes])], [11, 0, [['app/ns/1', 8192]]])
+
+  // A hibernated object tells the size it had when it left memory, and its WebSockets
+  const record = { objectKey: 'app/ns/h', hibernated: true, storageBytes: 100, size: 2 }
+  deepStrictEqual(indexUpdatesOf([record], options(0)).updates.map(({ update }) => update), [{ objectKey: 'app/ns/h', state: 'hibernated', storageBytes: 100, webSockets: 2 }])
 })

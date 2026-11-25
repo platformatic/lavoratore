@@ -397,6 +397,8 @@ export const kIndexPageLimit = 100
 export const kIndexScanLimit = 1000
 // The most objects placed on a member which are read to list those of a class, see ValkeyRegistry.listIndex()
 export const kMemberScanLimit = 10000
+// How many times a page of the objects in memory is read again after the objects a dead owner left were removed from it
+const kRepairAttempts = 4
 
 const kIdLength = 64
 
@@ -860,14 +862,17 @@ export class ValkeyRegistry {
   // with the prefix are read by name, and the ones in memory are kept: truncated tells that there were more. An id
   // answers for that object alone.
   //
-  // Returns { total, inMemory, truncated, objects }: total is the number of the objects which match, inMemory the
-  // number of the objects of the namespace which are in memory, and each object is { id, name, memberId, state,
+  // Returns { total, inMemory, truncated, nextOffset, objects }: total is the number of the objects which match,
+  // inMemory the number of the objects of the namespace which are in memory, nextOffset the offset of the page after
+  // this one, null when there is none, and each object is { id, name, memberId, state,
   // storageBytes, webSockets, activatedAt, evictedAt }, where the state is "active", "hibernated" or "idle", the member
   // is the one the object is placed on, and what is not known is null.
   //
   // With memberId, the objects of the namespace which are placed on that member are listed, in memory or not, by ID:
   // they are read from the set of the objects of the member, which has no order and no names, so prefix and inMemory
   // do not apply, and at most kMemberScanLimit objects of the member are read: truncated tells that it has more.
+  // total then counts the objects of the namespace in that set, the same on every page: an object which moved away
+  // and is still there is counted, and not listed.
   //
   // An object which is in memory by the index, and has no lease, was left so by an owner which died: it is written as
   // idle, and returned as such.
@@ -886,31 +891,27 @@ export class ValkeyRegistry {
     let ids
     let total = null
     let truncated = false
+    // How many objects the pages are cut from, when it is not the total: some of them are left out once they are read
+    let population = null
 
     if (id !== null) {
       ids = [id]
     } else if (memberId !== null) {
-      const placed = new Set()
-      let cursor = '0'
-      let scanned = 0
+      const owned = await this.#scanOwned(memberId)
+      const placed = []
 
-      do {
-        const [next, objectKeys] = await this.#redis.sscan(this.#ownedKey(memberId), cursor, 'COUNT', 1000)
-        cursor = next
-        scanned += objectKeys.length
+      for (const objectKey of owned.objectKeys) {
+        const object = splitObjectKey(objectKey)
 
-        for (const objectKey of objectKeys) {
-          const object = splitObjectKey(objectKey)
-
-          if (object.keyId === keyId) {
-            placed.add(object.id)
-          }
+        if (object.keyId === keyId) {
+          placed.push(object.id)
         }
-      } while (cursor !== '0' && scanned < kMemberScanLimit)
+      }
 
-      truncated = cursor !== '0'
-      total = placed.size
-      ids = Array.from(placed).sort().slice(from, from + max)
+      truncated = owned.truncated
+      total = placed.length
+      population = placed.length
+      ids = placed.sort().slice(from, from + max)
     } else if (byPrefix) {
       // The names are ordered by their bytes, and no byte of a name is 0xff
       const min = `[${prefix}`
@@ -923,11 +924,33 @@ export class ValkeyRegistry {
         const pipeline = this.#redis.pipeline()
 
         for (const scannedId of scanned) {
-          pipeline.zscore(active, scannedId)
+          pipeline.zscore(active, scannedId).exists(this.#leaseKey(`${this.#application}/${keyId}/${scannedId}`))
         }
 
-        const scores = scanned.length > 0 ? await pipeline.exec() : []
-        const kept = scanned.filter((_, i) => scores[i][1] !== null)
+        // In memory are the objects with a lease. Those the index has in memory without one were left by an owner
+        // which died: they are repaired here, before the page is cut, so that it has no idle object and counts none
+        const answers = scanned.length > 0 ? await pipeline.exec() : []
+        const kept = []
+        const dead = []
+
+        for (let i = 0; i < scanned.length; i++) {
+          const [[scoreErr, score], [leaseErr, held]] = answers.slice(i * 2, i * 2 + 2)
+
+          if (scoreErr || leaseErr) {
+            throw scoreErr ?? leaseErr
+          }
+
+          if (held === 1) {
+            kept.push(scanned[i])
+          } else if (score !== null) {
+            dead.push(`${this.#application}/${keyId}/${scanned[i]}`)
+          }
+        }
+
+        if (dead.length > 0) {
+          await this.#repairObjects(keyId, dead)
+        }
+
         total = kept.length
         ids = kept.slice(from, from + max)
       } else {
@@ -942,21 +965,77 @@ export class ValkeyRegistry {
       ids = (await this.#redis.zrange(names, from, from + max - 1)).map(entry => entry.slice(-kIdLength))
     }
 
-    let objects = await this.#readObjects(keyId, ids)
+    // The objects in memory are read by their rank, and the repair of those a dead owner left removes them from the
+    // ranks: the page is read again after a repair, a few times, so that it holds objects which are in memory. The
+    // objects which are not are left out of it, and nextOffset is where the page after this one starts, counting
+    // what was removed: a caller which follows it misses no object, even when a page comes back short, or empty.
+    const ranked = id === null && memberId === null && !byPrefix && inMemory
+    let objects
+    let repaired
+    let dead
+    let changed = false
 
-    if (id !== null) {
-      // With a member too, the object is listed only when it is placed there
-      objects = memberId === null ? objects : objects.filter(object => object.memberId === memberId)
+    for (let attempt = 1; ; attempt++) {
+      ;({ objects, repaired, dead } = await this.#readObjects(keyId, ids, { placeholders: memberId !== null }))
+
+      if (!ranked || repaired === 0) {
+        break
+      }
+
+      changed = true
+      total = await this.#redis.zcard(active)
+
+      if (attempt === kRepairAttempts) {
+        break
+      }
+
+      ids = await this.#redis.zrevrange(active, from, from + max - 1)
+    }
+
+    // Where the page after this one starts, in what the pages are cut from: null after the last one. It does not
+    // follow the objects returned, nor their count: a page can lose objects once they are read, i.e. those which
+    // moved to another member, and still have others after it.
+    let nextOffset = from + ids.length
+
+    if (inMemory && id === null && memberId === null) {
+      const live = objects.filter(object => object.state !== 'idle')
+
+      // The objects removed from the ranks do not count, those which could not be removed still do
+      if (ranked) {
+        nextOffset = from + live.length + (dead - repaired)
+      }
+
+      objects = live
+    }
+
+    // The objects of a member are those placed on it when they are read: one which moved meanwhile, or whose entry in
+    // the set of the member is stale, is not listed. The total stays the number of the objects of the namespace in
+    // the set of the member, which the pages are cut from: it is the same on every page, and can count objects which
+    // are not listed.
+    if (memberId !== null) {
+      objects = objects.filter(object => object.memberId === memberId)
+
+      if (id !== null) {
+        total = objects.length
+      }
+    } else if (id !== null) {
       total = objects.length
     }
 
-    return { total, inMemory: activeCard, truncated, objects }
+    if (id !== null || nextOffset >= (population ?? total)) {
+      nextOffset = null
+    }
+
+    return { total, inMemory: changed ? total : activeCard, truncated, nextOffset, objects }
   }
 
-  // The objects of a namespace with the given IDs, as listIndex() returns them, without those the index does not have
-  async #readObjects (keyId, ids) {
+  // The objects of a namespace with the given IDs, as listIndex() returns them, as { objects, repaired, dead }: dead
+  // counts those the index had in memory without a lease, and repaired those of them written as idle. An object the index does not have is left out, or, with
+  // placeholders, returned with what is known of it, i.e. its placement and whether it has a lease: it was placed and
+  // never activated, as when its first activation was refused.
+  async #readObjects (keyId, ids, { placeholders = false } = {}) {
     if (ids.length === 0) {
-      return []
+      return { objects: [], repaired: 0, dead: 0 }
     }
 
     const pipeline = this.#redis.pipeline()
@@ -978,6 +1057,10 @@ export class ValkeyRegistry {
       }
 
       if (info.name === undefined) {
+        if (placeholders) {
+          objects.push({ id: ids[i], name: null, memberId: members[0] ?? null, state: owner === null ? 'idle' : 'active', storageBytes: null, webSockets: 0, activatedAt: null, evictedAt: null })
+        }
+
         continue
       }
 
@@ -1001,15 +1084,17 @@ export class ValkeyRegistry {
       })
     }
 
+    let repaired = 0
+
     if (dead.length > 0) {
       try {
-        await this.#repairObjects(keyId, dead)
+        repaired = await this.#repairObjects(keyId, dead)
       } catch (err) {
         this.#logger?.debug({ err: ensureLoggableError(err) }, 'Cannot repair the index of the Durable Objects.')
       }
     }
 
-    return objects
+    return { objects, repaired, dead: dead.length }
   }
 
   // Writes as idle the objects without a lease, see repairObjectScript. Returns how many were.
@@ -1033,6 +1118,26 @@ export class ValkeyRegistry {
     return repaired
   }
 
+  // The keys of the objects placed on a member, read from its set up to kMemberScanLimit entries, in no order, as
+  // { objectKeys, truncated }: the set of a member can hold every object it was ever given, and is never read whole
+  async #scanOwned (memberId) {
+    const objectKeys = new Set()
+    let cursor = '0'
+    let scanned = 0
+
+    do {
+      const [next, keys] = await this.#redis.sscan(this.#ownedKey(memberId), cursor, 'COUNT', 1000)
+      cursor = next
+      scanned += keys.length
+
+      for (const key of keys) {
+        objectKeys.add(key)
+      }
+    } while (cursor !== '0' && scanned < kMemberScanLimit)
+
+    return { objectKeys, truncated: cursor !== '0' }
+  }
+
   // The live members with what is placed on each, as { memberId, address, placed, inMemory, promoted, draining,
   // utilization, room, giving, deployment, features }: placed counts the objects placed on the member, from its owned
   // set, and inMemory the ones it has in memory, i.e. its load. room is the number of objects the member can still
@@ -1041,7 +1146,8 @@ export class ValkeyRegistry {
   // fullest thread, see Saturation in memory.js, null when the member does not tell.
   //
   // With memberId, only that member is returned, with placedByNamespace too: the objects placed on it counted by
-  // namespace key, which reads the whole set of its objects.
+  // namespace key, from its set, read up to kMemberScanLimit entries: placedPartial tells that the member has more
+  // objects than those counted.
   async membersStatus ({ memberId: only = null } = {}) {
     const members = (await this.listLiveMembers()).filter(member => only === null || member.memberId === only)
     const pipeline = this.#redis.pipeline()
@@ -1052,6 +1158,18 @@ export class ValkeyRegistry {
 
     const counts = members.length > 0 ? await pipeline.exec() : []
     const status = []
+
+    const countByNamespace = async memberId => {
+      const { objectKeys, truncated } = await this.#scanOwned(memberId)
+      const counts = {}
+
+      for (const objectKey of objectKeys) {
+        const { keyId } = splitObjectKey(objectKey)
+        counts[keyId] = (counts[keyId] ?? 0) + 1
+      }
+
+      return { placedByNamespace: counts, placedPartial: truncated }
+    }
 
     for (let i = 0; i < members.length; i++) {
       const { memberId, address, load } = members[i]
@@ -1095,7 +1213,7 @@ export class ValkeyRegistry {
         saturation,
         deployment: record.deployment,
         features: record.features,
-        ...(only === null ? {} : { placedByNamespace: Object.fromEntries(await this.ownedCounts(memberId)) })
+        ...(only === null ? {} : await countByNamespace(memberId))
       })
     }
 

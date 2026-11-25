@@ -531,6 +531,12 @@ async function diagnose (logger, configFile, _args, { application, logFatalError
         continue
       }
 
+      // A member which could not list the others reached none of them, as far as anybody knows
+      if (!Array.isArray(report.members)) {
+        failures++
+        logger.error(`    cannot list the other members to reach them: ${report.membersError ?? 'no answer'}`)
+      }
+
       const checks = [['Valkey', report.valkey], ...(report.replica ? [['the replica', report.replica]] : []), ...(report.members ?? []).map(peer => [`"${peer.memberId}"`, peer])]
       const reached = checks.map(([label, result]) => describeCheck(label, result)).filter(Boolean)
 

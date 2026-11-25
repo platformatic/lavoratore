@@ -55,6 +55,10 @@ The script which gives a new lease adds the entry, and the one which releases th
 The member of the object is not there: it is its placement. The hash stays when the object leaves memory, so an
 object which is idle shows the size its database had and when it was last activated.
 
+**The renewal never waits for the sizes.** The size of a database is two queries of SQLite. It is read only after a
+commit of the object, and for a few milliseconds per renewal: after a burst of writes, the sizes are told over the
+next renewals, starting each time from the first object the one before left.
+
 **Nothing is written by a call.** Every write above is in a script which already runs: the new lease, the release, and the renewal of the leases, which each thread sends for all its objects together every few seconds.
 The renewal carries the size and the WebSockets of the objects whose values changed since the one before, so the
 index costs no round trip, and the table is late by one renewal at most.
@@ -67,7 +71,9 @@ object.
 its objects stay `active` in their hash and in the index of the objects in memory. The reader reads the lease of each
 object of the page it returns: an object without a lease is written as `idle`, removed from that index, and returned
 as such. The entries of the pages nobody reads stay until someone does, so the number of the objects in memory can
-be above the real one after members were killed. `durable-objects:rebuild-index` also repairs them.
+be above the real one after members were killed. A page of the objects in memory leaves them out, and is read again
+without them, a bounded number of times: the answer has `nextOffset`, where the page after it starts, so that a
+page which comes back short hides no object. `durable-objects:rebuild-index` also repairs them.
 
 **The size.** An entry of the index by name is about 150 to 200 bytes with a name of some tens of characters, and a
 hash about 200 to 250: about 400 bytes per object which exists, i.e. 400 MB for a million objects, next to what
@@ -122,7 +128,8 @@ build a list.
 from Valkey: the live members, each with the objects placed on it (the size of its set), the objects it has in
 memory (its load), whether it is promoted and whether it is draining, its utilization, its room and its saturation,
 which its threads publish with their room. It is what `durable-objects:status` and `durable-objects:diagnose` print.
-Asked for one member, it also counts the objects placed on it by class, from the set of its objects.
+Asked for one member, it also counts the objects placed on it by class, from the set of its objects, read up to
+10000 entries: the answer tells when the member has more.
 The other numbers of a member, by namespace, come from the metrics.
 
 ## Compatibility

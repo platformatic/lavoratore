@@ -253,6 +253,21 @@ test('the fencing token prevents writes from a previous owner', async t => {
   current.close()
 })
 
+test('the size of the database as of its last commit is read again only after a commit', async t => {
+  const { storage } = await createStorage(t)
+  const empty = storage.committedDatabaseSize
+  strictEqual(empty, storage.databaseSize)
+
+  // Not committed yet: the database grew, and the size as of the last commit did not
+  storage.kv.put('value', 'x'.repeat(200000))
+  ok(storage.databaseSize > empty)
+  strictEqual(storage.committedDatabaseSize, empty)
+
+  await null
+  strictEqual(storage.committedDatabaseSize, storage.databaseSize)
+  ok(storage.committedDatabaseSize > empty)
+})
+
 test('abort discards pending writes and rejects further operations', async t => {
   const { storage, dir } = await createStorage(t)
 
