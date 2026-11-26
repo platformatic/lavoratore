@@ -82,9 +82,52 @@ export function defaultMemberHost (interfaces = networkInterfaces(), fallback = 
   return fallback
 }
 
+// What whoever runs the deployment tells about it when the Watt instance starts, i.e. ICC through watt-extra: a JSON
+// object in this variable, of which each capability reads what it needs. Lavoratore reads whether the version is
+// staged, see resolveStaged().
+export const kDeploymentContextVariable = 'PLT_DEPLOYMENT_CONTEXT'
+
+// The context of the deployment, as { context, error }: null without one, and with the error when it is not a JSON
+// object, which is then ignored: a deployment started without its context starts as it would on its own
+export function readDeploymentContext (env = process.env) {
+  const value = env[kDeploymentContextVariable]
+
+  if (value === undefined || value === '') {
+    return { context: null, error: null }
+  }
+
+  try {
+    const context = JSON.parse(value)
+
+    if (context === null || typeof context !== 'object' || Array.isArray(context)) {
+      return { context: null, error: new Error(`The ${kDeploymentContextVariable} variable is not a JSON object.`) }
+    }
+
+    return { context, error: null }
+  } catch (err) {
+    return { context: null, error: new Error(`The ${kDeploymentContextVariable} variable is not valid JSON: ${err.message}`) }
+  }
+}
+
+// Whether the Watt instance starts staged, i.e. receives no objects until it is promoted. A context which says that
+// the version is staged wins over the configuration: whoever stages a version must not find its Watt instances
+// receiving objects because of what their configuration says. Otherwise the configuration decides, with
+// "placement.staged", or with "placement.promoted", its former name, which says the opposite.
+export function resolveStaged (placement = {}, context = null) {
+  if (placement.staged !== undefined && placement.promoted !== undefined && placement.staged === placement.promoted) {
+    throw new Error('The "placement.staged" and "placement.promoted" options of Durable Objects contradict each other: set "placement.staged" only.')
+  }
+
+  if (context?.version?.staged === true) {
+    return true
+  }
+
+  return placement.staged ?? (placement.promoted === undefined ? false : !placement.promoted)
+}
+
 // Placement of objects across the members (Watt instances) of an application, see ClusterNode. The member is run by
 // lavoratore-caposquadra when the Watt instance has it, and by the threads of the application otherwise.
-function resolvePlacement (placement = {}, replicated, applications) {
+function resolvePlacement (placement = {}, replicated, applications, context = null) {
   const type = placement.type ?? 'local'
 
   if (type === 'local') {
@@ -99,6 +142,7 @@ function resolvePlacement (placement = {}, replicated, applications) {
     throw new Error('The "coordinator" placement of Durable Objects requires the "placement.redis" option.')
   }
 
+  const staged = resolveStaged(placement, context)
   const listen = { host: placement.listen?.host ?? '0.0.0.0', port: Number(placement.listen?.port ?? 3043) }
   const memberId = placement.memberId ?? hostname()
   let address = placement.address ?? `ws://${defaultMemberHost()}:${listen.port}`
@@ -121,7 +165,8 @@ function resolvePlacement (placement = {}, replicated, applications) {
     drainOnStop: replicated && (placement.drainOnStop ?? true),
     drainTimeout: placement.drainTimeout ?? 10000,
     // A staged deployment receives no objects until it is promoted, see DurableObjectHost.promote()
-    promoted: placement.promoted ?? true,
+    staged,
+    promoted: !staged,
     // The objects of each namespace are indexed in Valkey, to be listed, see docs/design/objects-index.md
     objectsIndex: placement.objectsIndex ?? true,
     rebalance: resolveRebalance(placement.rebalance, replicated),
@@ -280,7 +325,7 @@ function resolveApply (apply, placement) {
   return apply ?? 'start'
 }
 
-export function resolveDurableObjectsConfig ({ application, applications, root, wrangler, options = {}, internalClasses = [] }) {
+export function resolveDurableObjectsConfig ({ application, applications, root, wrangler, options = {}, internalClasses = [], env = process.env }) {
   const bindings = resolveBindings(application, wrangler, options)
 
   const exported = durableObjectExports(wrangler)
@@ -344,10 +389,14 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
   const secret = options.secret
   const keys = new Map()
   const replication = resolveReplication(options.storage, applications)
-  const placement = resolvePlacement(options.placement, replication !== null, applications)
+  // What whoever runs the deployment told about it, see readDeploymentContext()
+  const deployment = readDeploymentContext(env)
+  const placement = resolvePlacement(options.placement, replication !== null, applications, deployment.context)
 
   return {
     application,
+    // Why the context of the deployment was ignored, for whoever logs it, or null
+    deploymentContextError: deployment.error,
     bindings,
     classes,
     aliases,

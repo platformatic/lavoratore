@@ -414,7 +414,7 @@ export class DurableObjectHost {
     this.#drainController = null
     // A member started unpromoted waits for its promotion: it applies nothing to the catalog and runs no migration,
     // see planCatalog()
-    this.#staged = config.placement?.promoted === false
+    this.#staged = config.placement?.staged === true
     this.#retired = new Map()
     this.#recordsByKeyId = new Map()
     this.#refreshing = null
@@ -439,6 +439,11 @@ export class DurableObjectHost {
 
   async start () {
     this.#validateModule()
+
+    // Started without what the deployment told, i.e. as it would on its own: a version meant to start staged is not
+    if (this.#config.deploymentContextError && this.#isFirstWorker()) {
+      this.#logger.warn({ err: ensureLoggableError(this.#config.deploymentContextError) }, 'Cannot read the context of the deployment: it is ignored.')
+    }
 
     // The objects in memory are bounded by their number and by the memory of the Watt instance, see memory.js
     if (this.#config.memory.maxObjects !== null || this.#config.memory.pressure !== null) {
@@ -818,7 +823,7 @@ export class DurableObjectHost {
 
   // Promotes this member, i.e. the staged deployment it belongs to: from now on it receives new, orphaned and moved
   // objects. The flag is kept in the record of the member, for all its threads, which learn it at their next heartbeat,
-  // until the Watt instance restarts with placement.promoted still false.
+  // until the Watt instance restarts staged again.
   //
   // Under ICC, the promotion carries the generation of the approval behind it. The first one adopts the catalog, see
   // adoptCatalog(): the approvals of ICC order the deployments from then on, and the command needs one. The promotion

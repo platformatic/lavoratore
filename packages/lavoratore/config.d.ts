@@ -1328,7 +1328,12 @@ export interface PlatformaticLavoratoreConfig {
          */
         drainTimeout?: number;
         /**
-         * Whether the Watt instance receives objects. A staged deployment starts with false, and is promoted with the "plt:lavoratore:promote" message: until then its objects stay on the other instances, which its workers forward the calls to.
+         * Whether the Watt instance starts staged, i.e. receives no objects until it is promoted with the "plt:lavoratore:promote" message: until then its objects stay on the other instances, which its workers forward the calls to. A deployment context which says that the version is staged, in the PLT_DEPLOYMENT_CONTEXT variable, stages it whatever this says. Defaults to false.
+         */
+        staged?: boolean;
+        /**
+         * @deprecated
+         * The former name of "staged", with the opposite meaning: false starts the Watt instance staged. Use "staged".
          */
         promoted?: boolean;
         /**
