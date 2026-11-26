@@ -480,6 +480,27 @@ export class Mover {
     return this.#registry.indexReady()
   }
 
+  // A page of the objects of a namespace, from the index in Valkey, see ValkeyRegistry.listIndex(), with whether every
+  // live member writes the index
+  async listObjects (query) {
+    return { ...(await this.#registry.listIndex(query)), complete: await this.#registry.objectsIndexComplete() }
+  }
+
+  // The live members with what is placed on each, see ValkeyRegistry.membersStatus()
+  membersStatus () {
+    return this.#registry.membersStatus()
+  }
+
+  // The time Valkey takes to answer from here, in milliseconds
+  pingValkey () {
+    return this.#registry.ping()
+  }
+
+  // Asks a member what it reaches, see DurableObjectHost.diagnoseMember(): null when it cannot tell
+  diagnoseMember (member) {
+    return this.#cluster.diagnose(member)
+  }
+
   // The keys of the objects placed on a member, up to the limit
   placedOn (memberId, limit = Infinity) {
     return this.#registry.placedOn(memberId, limit)

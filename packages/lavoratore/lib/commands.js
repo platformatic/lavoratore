@@ -169,8 +169,12 @@ async function rebuildIndex (logger, configFile, _args, { application, logFatalE
     return
   }
 
-  const { destinations, removed, supported } = await rebuildOwnedIndex(config, { logger })
+  const { destinations, removed, supported, objects, repaired } = await rebuildOwnedIndex(config, { logger })
   logger.info(`Indexed the ${destinations} placed Durable Objects of the application "${application.id}" by member: ${removed} stale entries removed.`)
+
+  if (objects !== undefined) {
+    logger.info(`Added ${objects} Durable Objects to the index of the objects of each class, without a name until they are activated again: ${repaired} objects left in memory by members which died were written as idle.`)
+  }
 
   if (!supported) {
     logger.warn(`A live member of the application "${application.id}" runs a version of Lavoratore which does not maintain the index: the objects it places are not indexed until the command runs again.`)
@@ -328,6 +332,241 @@ async function move (logger, configFile, args, { application, parseArgs, logFata
   }
 }
 
+function formatBytes (bytes) {
+  if (bytes === null) {
+    return 'size not known'
+  }
+
+  if (bytes < 1024) {
+    return `${bytes} B`
+  }
+
+  return bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function formatTime (time) {
+  return time === null ? 'not known' : new Date(time).toISOString()
+}
+
+function parseCount (value, fallback) {
+  if (value === undefined) {
+    return fallback
+  }
+
+  const count = Number(value)
+  return Number.isInteger(count) && count >= 0 ? count : null
+}
+
+// wattpm <application>:durable-objects:objects
+async function objects (logger, configFile, args, { application, parseArgs, logFatalError }) {
+  const config = await loadDurableObjectsConfig(application.id, configFile)
+
+  if (!config) {
+    logFatalError(logger, `The application "${application.id}" has no Durable Objects.`)
+    return
+  }
+
+  let values
+
+  try {
+    ;({ values } = parseArgs({
+      args,
+      options: {
+        class: { type: 'string' },
+        prefix: { type: 'string' },
+        name: { type: 'string' },
+        id: { type: 'string' },
+        'in-memory': { type: 'boolean', default: false },
+        member: { type: 'string' },
+        offset: { type: 'string' },
+        limit: { type: 'string' }
+      },
+      strict: true
+    }))
+  } catch (err) {
+    logFatalError(logger, err.message)
+    return
+  }
+
+  const offset = parseCount(values.offset, 0)
+  const limit = parseCount(values.limit, 20)
+
+  if (values.class === undefined || [values.prefix, values.name, values.id].filter(value => value !== undefined).length > 1 || offset === null || !limit) {
+    logFatalError(logger, `Usage: ${application.id}:durable-objects:objects --class <name> [--prefix <start of the name> | --name <object name> | --id <id>] [--in-memory] [--member <memberId>] [--offset <n>] [--limit <n>]`)
+    return
+  }
+
+  if (config.placement.type !== 'coordinator') {
+    logFatalError(logger, 'The Durable Objects are indexed with the "coordinator" placement only.')
+    return
+  }
+
+  if (!config.placement.objectsIndex) {
+    logFatalError(logger, 'The index of the Durable Objects is turned off ("placement.objectsIndex").')
+    return
+  }
+
+  const key = config.getApplicationKey(application.id)
+  const keyId = await findKeyId(config, values.class, logger)
+
+  if (!keyId) {
+    logFatalError(logger, `The application "${application.id}" has no Durable Object class named "${values.class}".`)
+    return
+  }
+
+  if (values.id !== undefined && !isValidId(key, values.id)) {
+    logFatalError(logger, `The ID "${values.id}" is not a valid Durable Object ID of the application "${application.id}".`)
+    return
+  }
+
+  const id = values.id ?? (values.name !== undefined ? idFromName(key, values.name) : null)
+  const mover = new Mover(config, { logger })
+  let page
+
+  try {
+    page = await mover.listObjects({ keyId, prefix: values.prefix ?? null, id, inMemory: values['in-memory'], memberId: values.member ?? null, offset, limit })
+  } finally {
+    await mover.close()
+  }
+
+  const what = values.member !== undefined ? `placed on "${values.member}"` : values['in-memory'] ? 'in memory' : 'which match'
+  logger.info(`Durable Objects of the class "${values.class}" of the application "${application.id}": ${page.total} ${what}, ${page.inMemory} of the class in memory. Showing ${page.objects.length} from ${offset}.`)
+
+  for (const object of page.objects) {
+    const label = object.name === null ? object.id : `"${object.name}" (${object.id})`
+    const where = object.memberId === null ? 'not placed' : `on "${object.memberId}"`
+    const sockets = object.webSockets > 0 ? `, ${object.webSockets} WebSockets` : ''
+    const evicted = object.state === 'idle' && object.evictedAt !== null ? `, evicted ${formatTime(object.evictedAt)}` : ''
+    logger.info(`  ${label}: ${object.state} ${where}, ${formatBytes(object.storageBytes)}${sockets}, activated ${formatTime(object.activatedAt)}${evicted}`)
+  }
+
+  if (page.truncated) {
+    logger.warn(values.member !== undefined ? 'The member has more objects than those read: the list is not complete.' : 'More objects have the prefix than those read to find the ones in memory: the list is not complete. Use a longer prefix.')
+  }
+
+  if (!page.complete) {
+    logger.warn(`A live member of the application "${application.id}" does not write the index of the objects: the objects it activates are missing or late in the list.`)
+  }
+}
+
+function describeCheck (label, result) {
+  return result.ok ? `${label} (${result.ms} ms)` : null
+}
+
+// wattpm <application>:durable-objects:diagnose
+async function diagnose (logger, configFile, _args, { application, logFatalError }) {
+  const config = await loadDurableObjectsConfig(application.id, configFile)
+
+  if (!config) {
+    logFatalError(logger, `The application "${application.id}" has no Durable Objects.`)
+    return
+  }
+
+  if (config.placement.type !== 'coordinator') {
+    logFatalError(logger, 'There is one Watt instance, and nothing to reach, without the "coordinator" placement.')
+    return
+  }
+
+  const mover = new Mover(config, { logger })
+  let failures = 0
+
+  try {
+    let members
+
+    try {
+      const ms = await mover.pingValkey()
+      logger.info(`Valkey answers from here in ${Math.round(ms * 100) / 100} ms.`)
+      members = await mover.membersStatus()
+    } catch (err) {
+      logFatalError(logger, `Cannot reach Valkey from here: ${err.message}`)
+      return
+    }
+
+    if (config.replication) {
+      try {
+        const start = Date.now()
+        await loadCatalog(config, { logger })
+        logger.info(`The replica answers from here in ${Date.now() - start} ms.`)
+      } catch (err) {
+        failures++
+        logger.error(`Cannot reach the replica from here: ${err.message}`)
+      }
+    } else {
+      logger.info('The application has no replica.')
+    }
+
+    if (members.length === 0) {
+      logFatalError(logger, `The application "${application.id}" has no live member.`)
+      return
+    }
+
+    logger.info(`Live members of the application "${application.id}":`)
+    let open = 0
+
+    for (const member of members) {
+      const { memberId, address, placed, inMemory, utilization, room, giving, saturation, draining, promoted } = member
+      const saturated = giving > 0 || room === 0 || (saturation !== null && saturation >= config.memory.saturation.threshold)
+      const busy = utilization !== null && utilization >= (config.placement.rebalance?.busyUtilization ?? 0.8)
+      const flags = [draining ? 'draining' : null, promoted ? null : 'not promoted', saturated ? `saturated${giving > 0 ? `, ${giving} objects to give away` : ''}` : null, busy ? 'busy' : null].filter(Boolean)
+      const usage = utilization === null ? 'utilization not known' : `utilization ${Math.round(utilization * 100)}%`
+      const space = room === null ? '' : `, room for ${room} more in memory`
+      logger.info(`  ${memberId}: ${address}, ${placed} Durable Objects placed, ${inMemory} in memory${space}, ${usage}${flags.length > 0 ? `, ${flags.join(', ')}` : ''}`)
+
+      if (!draining && promoted && !saturated && !busy) {
+        open++
+      }
+
+      let report
+
+      try {
+        report = await mover.diagnoseMember(member)
+      } catch (err) {
+        failures++
+        logger.error(`    cannot be reached from here: ${err.message}`)
+        continue
+      }
+
+      if (report === null) {
+        logger.warn('    runs a version of Lavoratore which cannot tell what it reaches')
+        continue
+      }
+
+      // A member which could not list the others reached none of them, as far as anybody knows
+      if (!Array.isArray(report.members)) {
+        failures++
+        logger.error(`    cannot list the other members to reach them: ${report.membersError ?? 'no answer'}`)
+      }
+
+      const checks = [['Valkey', report.valkey], ...(report.replica ? [['the replica', report.replica]] : []), ...(report.members ?? []).map(peer => [`"${peer.memberId}"`, peer])]
+      const reached = checks.map(([label, result]) => describeCheck(label, result)).filter(Boolean)
+
+      if (reached.length > 0) {
+        logger.info(`    reaches ${reached.join(', ')}`)
+      }
+
+      for (const [label, result] of checks) {
+        if (!result.ok) {
+          failures++
+          logger.error(`    cannot reach ${label}: ${result.error}`)
+        }
+      }
+    }
+
+    // The members which take new objects have no room, or no time, for them
+    if (open === 0) {
+      logger.warn(`No member of the application "${application.id}" can take more Durable Objects: each is draining, not promoted, saturated or busy. The application needs more Watt instances.`)
+    }
+  } finally {
+    await mover.close()
+  }
+
+  if (failures > 0) {
+    logFatalError(logger, `${failures} checks failed.`)
+  } else {
+    logger.info('Every member reaches Valkey, the replica and the other members.')
+  }
+}
+
 // The live members of the application, with the objects placed on each (wattpm <application>:durable-objects:status)
 async function logMembers (logger, config, application) {
   const mover = new Mover(config, { logger })
@@ -415,14 +654,43 @@ export function createCommands (id) {
   const applyCommand = `${id}:durable-objects:apply`
   const moveCommand = `${id}:durable-objects:move`
   const indexCommand = `${id}:durable-objects:rebuild-index`
+  const objectsCommand = `${id}:durable-objects:objects`
+  const diagnoseCommand = `${id}:durable-objects:diagnose`
 
   return {
-    commands: { [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply, [moveCommand]: move, [indexCommand]: rebuildIndex },
+    commands: { [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply, [moveCommand]: move, [indexCommand]: rebuildIndex, [objectsCommand]: objects, [diagnoseCommand]: diagnose },
     help: {
+      [objectsCommand]: {
+        usage: `${objectsCommand} --class <name> [--prefix <start of the name> | --name <object name> | --id <id>] [--in-memory] [--member <memberId>] [--offset <n>] [--limit <n>]`,
+        description: 'List the Durable Objects of a class, with the Watt instance each is placed on, with the coordinator placement',
+        footer: `
+Lists the objects of a class from their index in Valkey, by name: all of them,
+those whose name starts with --prefix, or the one with the given name or ID.
+With --in-memory, the objects in memory, the newest activation first. With
+--member, the objects placed on that member, in memory or not, by ID. Each
+object is shown with its state, the member it is placed on, the size of its
+database, its open WebSockets, and when it was activated and evicted. No Watt
+instance is asked for its objects. --limit is 100 at most.
+`
+      },
+      [diagnoseCommand]: {
+        usage: diagnoseCommand,
+        description: 'Check that Valkey, the replica and every Watt instance are reachable, with the coordinator placement',
+        footer: `
+Reaches Valkey and the replica from where the command runs, then asks every
+live member what it reaches: Valkey, the replica and each of the other members.
+It lists the members with the objects placed on each, those in memory, their
+room and their event loop utilization, and tells when none of them can take
+more objects. The command exits with an error when a check fails.
+`
+      },
       [indexCommand]: {
         usage: indexCommand,
         description: 'Build the index of the Durable Objects placed on each Watt instance, with the coordinator placement',
         footer: `
+It also adds the objects placed before the index of the objects of each class
+existed to that index, without a name until they are activated again.
+
 The index lists the objects placed on each member, so that drains and the status
 find them without scanning every placement. The members maintain it with every
 placement and build it themselves once they all run a version of Lavoratore

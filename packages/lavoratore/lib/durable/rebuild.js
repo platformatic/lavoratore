@@ -135,7 +135,8 @@ export async function rebuildOwnedIndex (config, { logger = silentLogger } = {})
 
   try {
     const supported = await registry.indexSupported()
-    const result = await registry.rebuildIndex({ claim: false })
+    // With the index of the objects of each namespace, unless the application turned it off
+    const result = await registry.rebuildIndex({ claim: false, objects: placement.objectsIndex !== false })
     return { ...result, supported }
   } finally {
     await registry.close()

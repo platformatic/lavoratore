@@ -346,8 +346,9 @@ test('wattpm builds the index of the Durable Objects of each member, which the s
   result = await runCommand(t, a, cluster, 'objects:durable-objects:rebuild-index', [])
   deepStrictEqual(result.failures, [])
   // The objects placed on b while looking for those of a are indexed too
-  deepStrictEqual(result.messages.length, 1)
+  deepStrictEqual(result.messages.length, 2)
   match(result.messages[0], /^Indexed the \d+ placed Durable Objects of the application "objects" by member: 0 stale entries removed\.$/)
+  match(result.messages[1], /^Added \d+ Durable Objects to the index of the objects of each class, without a name until they are activated again: \d+ objects left in memory by members which died were written as idle\.$/)
   deepStrictEqual(result.warnings, [])
   strictEqual(await redis.exists(marker), 1)
 

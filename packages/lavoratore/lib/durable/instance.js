@@ -337,6 +337,30 @@ export class Instance {
     return databaseSizeOf(this.#storage, this.#closed)
   }
 
+  // The same as of the last commit of the object, which costs a query of its database only after a commit, see
+  // ObjectStorage.committedDatabaseSize
+  get committedDatabaseSize () {
+    try {
+      return this.#storage && !this.#storage.failure && !this.#closed ? this.#storage.committedDatabaseSize : null
+    } catch {
+      return null
+    }
+  }
+
+  // Whether reading it queries the database, and the size last read, which never does: for whoever bounds the queries
+  // it makes, see indexUpdatesOf()
+  get databaseSizeStale () {
+    try {
+      return this.#storage && !this.#storage.failure && !this.#closed ? this.#storage.databaseSizeStale : false
+    } catch {
+      return false
+    }
+  }
+
+  get lastCommittedDatabaseSize () {
+    return this.#storage && !this.#closed ? this.#storage.lastDatabaseSize : null
+  }
+
   // Opens the storage and runs the constructor. The input gate is closed until the constructor and any
   // blockConcurrencyWhile callback it started have completed. uri, when set, is the one to open the database with: that
   // of the paged VFS, for a database restored page by page.
@@ -716,6 +740,10 @@ export class Instance {
     if (this.#closed) {
       return this.#closed
     }
+
+    // The size of the database when the object leaves memory, for the index of the objects: it cannot be told once
+    // the storage is closed
+    this.closedDatabaseSize = this.knownDatabaseSize
 
     this.#stopIdleTimer()
 

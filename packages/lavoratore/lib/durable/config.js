@@ -122,6 +122,8 @@ function resolvePlacement (placement = {}, replicated, applications) {
     drainTimeout: placement.drainTimeout ?? 10000,
     // A staged deployment receives no objects until it is promoted, see DurableObjectHost.promote()
     promoted: placement.promoted ?? true,
+    // The objects of each namespace are indexed in Valkey, to be listed, see docs/design/objects-index.md
+    objectsIndex: placement.objectsIndex ?? true,
     rebalance: resolveRebalance(placement.rebalance, replicated),
     caposquadra: resolveCaposquadra(placement.caposquadra, applications)
   }
