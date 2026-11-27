@@ -36,7 +36,7 @@ and add a `watt.json` to the root folder of the application:
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.12.0.json",
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.13.0.json",
   "lavoratore": {
     "main": "src/index.js",
     "vars": { "GREETING": "world" },
