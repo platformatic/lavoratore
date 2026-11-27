@@ -1,9 +1,9 @@
-import { deepStrictEqual, match, strictEqual } from 'node:assert'
+import { deepStrictEqual, match, ok, strictEqual } from 'node:assert'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { createCluster, sendCommand, valkeyUrl } from './cluster.js'
+import { createCluster, getJSON, sendCommand, valkeyUrl, waitFor } from './cluster.js'
 import { createRuntime } from './helper.js'
 
 const skip = !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : process.platform !== 'linux' ? 'Linux only' : false
@@ -44,6 +44,33 @@ test('the commands of ICC reach a member through the ITC of its runtime', { skip
 
   // The application of the same Watt instance which places nothing
   deepStrictEqual(await sendCommand(member, 'front', promote, { generation: 1 }), { promoted: false, status: 'unsupported' })
+})
+
+test('a member whose deployment context says that its version is staged receives no objects until it is promoted', { skip }, async t => {
+  const cluster = await createCluster(t)
+  const live = await cluster.start()
+  const staged = await cluster.start({ context: { version: { staged: true, generation: 2 } } })
+  const run = Date.now()
+  const owners = async (prefix, through) => {
+    const members = new Set()
+
+    for (let i = 0; i < 12; i++) {
+      members.add((await getJSON(through, `/counter/${prefix}-${run}-${i}/increment`)).member)
+    }
+
+    return members
+  }
+
+  // Through either member: the staged one forwards the calls to the owners
+  deepStrictEqual(await owners('before', live), new Set([live.memberId]))
+  deepStrictEqual(await owners('forwarded', staged), new Set([live.memberId]))
+
+  const promotion = await sendCommand(staged, 'objects', promote)
+  deepStrictEqual([promotion.promoted, promotion.status], [true, 'promoted'])
+
+  // The members read the records of the others at most once per second
+  let round = 0
+  ok(await waitFor(async () => (await owners(`after-${round++}`, live)).has(staged.memberId), 10000), 'The promoted member received no object')
 })
 
 test('an application without Durable Objects has no objects to list', async t => {

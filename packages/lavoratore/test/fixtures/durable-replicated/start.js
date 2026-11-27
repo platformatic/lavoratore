@@ -7,6 +7,12 @@ const runtime = await create(import.meta.dirname, 'platformatic.runtime.json', {
     config = await transform(config, ...args)
     config.server = { ...config.server, hostname: '127.0.0.1', port: 0 }
     config.logger = { ...config.logger, level: process.env.PLT_TESTS_DEBUG === 'true' ? 'debug' : 'warn' }
+
+    // The context of the deployment, given to the applications in the environment of the runtime configuration, as
+    // watt-extra gives the one of ICC
+    if (process.env.PLT_TESTS_DEPLOYMENT_CONTEXT) {
+      config.env = { ...config.env, PLT_DEPLOYMENT_CONTEXT: process.env.PLT_TESTS_DEPLOYMENT_CONTEXT }
+    }
     return config
   }
 })

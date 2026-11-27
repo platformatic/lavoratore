@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { defaultMemberHost, resolveDurableObjectsConfig, resolveMigrations } from '../lib/durable/config.js'
+import { defaultMemberHost, kDeploymentContextVariable, readDeploymentContext, resolveDurableObjectsConfig, resolveMigrations, resolveStaged } from '../lib/durable/config.js'
 import { applyMigrations } from '../lib/durable/host.js'
 import { createApplicationKey, defaultSecret, idFromName, isValidId, newUniqueId } from '../lib/durable/ids.js'
 import { LocalRegistry } from '../lib/durable/registry.js'
@@ -308,4 +308,46 @@ test('deleted classes lose their data once', async t => {
   // An unknown tag is reported and nothing is applied
   strictEqual(applyMigrations(registry, config([{ tag: 'other', new_sqlite_classes: ['Room'] }]), logger), 'v2')
   strictEqual(warnings.length, 2)
+})
+
+test('a Watt instance starts staged when its configuration or the context of its deployment says so', () => {
+  const resolve = (placement, env = {}) => resolveDurableObjectsConfig({
+    application: 'app',
+    root: '/root',
+    wrangler: {},
+    options: { storage: { path: 'data' }, placement: { type: 'coordinator', redis: 'redis://host', ...placement } },
+    env
+  })
+  const context = value => ({ [kDeploymentContextVariable]: typeof value === 'string' ? value : JSON.stringify(value) })
+  const state = config => [config.placement.staged, config.placement.promoted, config.deploymentContextError?.message ?? null]
+
+  // On its own, the configuration decides, by the option or by its former name
+  deepStrictEqual(state(resolve({})), [false, true, null])
+  deepStrictEqual(state(resolve({ staged: true })), [true, false, null])
+  deepStrictEqual(state(resolve({ promoted: false })), [true, false, null])
+  deepStrictEqual(state(resolve({ promoted: true })), [false, true, null])
+  deepStrictEqual(state(resolve({ staged: true, promoted: false })), [true, false, null])
+  throws(() => resolve({ staged: true, promoted: true }), /contradict each other/)
+  throws(() => resolve({ staged: false, promoted: false }), /contradict each other/)
+
+  // A staged version starts staged, whatever the configuration says
+  deepStrictEqual(state(resolve({}, context({ version: { staged: true, generation: 3 } }))), [true, false, null])
+  deepStrictEqual(state(resolve({ staged: false }, context({ version: { staged: true } }))), [true, false, null])
+  deepStrictEqual(state(resolve({ promoted: true }, context({ version: { staged: true } }))), [true, false, null])
+
+  // Anything else in the context leaves the configuration to decide
+  deepStrictEqual(state(resolve({}, context({ version: { staged: false } }))), [false, true, null])
+  deepStrictEqual(state(resolve({ staged: true }, context({ version: { staged: false } }))), [true, false, null])
+  deepStrictEqual(state(resolve({}, context({ version: { staged: 'true' } }))), [false, true, null])
+  deepStrictEqual(state(resolve({}, context({ other: true }))), [false, true, null])
+  deepStrictEqual(state(resolve({}, context(''))), [false, true, null])
+
+  // A context which cannot be read is ignored, and told
+  deepStrictEqual(state(resolve({}, context('{staged'))).slice(0, 2), [false, true])
+  ok(/is not valid JSON/.test(resolve({}, context('{staged')).deploymentContextError.message))
+  deepStrictEqual(state(resolve({}, context('[1]'))), [false, true, 'The PLT_DEPLOYMENT_CONTEXT variable is not a JSON object.'])
+  deepStrictEqual(state(resolve({ staged: true }, context('null'))), [true, false, 'The PLT_DEPLOYMENT_CONTEXT variable is not a JSON object.'])
+
+  deepStrictEqual(readDeploymentContext({}), { context: null, error: null })
+  strictEqual(resolveStaged(undefined, null), false)
 })
