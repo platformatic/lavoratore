@@ -171,7 +171,7 @@ The list can be narrowed, to show a page of the objects of a Watt instance, or o
 
 ### Listing the classes
 
-The `plt:lavoratore:classes` message, sent to the application of any Watt instance, lists the classes of the application, by name, with how many objects each has. Every class of the deployment is listed, also one whose objects are all out of memory, or which has none yet: the metrics have a class only once a Watt instance activated one of its objects. No Watt instance is asked for its objects: with the coordinator placement the counts are two counters per class, read from the index in Valkey. The message has no parameters.
+The `plt:lavoratore:classes` message, sent to the application of any Watt instance, lists the classes of the application, by name, with how many objects each has. Every class is listed, also one whose objects are all out of memory, or which has none yet: the metrics have a class only once a Watt instance activated one of its objects. No Watt instance is asked for its objects: with the coordinator placement the counts are two counters per class, read from the index in Valkey. The message has no parameters.
 
 ```json
 {
@@ -184,11 +184,12 @@ The `plt:lavoratore:classes` message, sent to the application of any Watt instan
 }
 ```
 
+- The classes are those of the application, not of the deployment of the Watt instance which answers: the live namespaces of [the catalog](#the-catalog-of-the-namespaces), which the deployments share. During a rollout, a Watt instance of the older deployment lists a class the newer one added, by the name it has now, and not one it deleted.
 - `total` counts the objects of the class which were ever activated, and `inMemory` those which are in memory: the same numbers as [the list of its objects](#listing-the-objects-of-a-class). An object left in memory by a Watt instance which was killed counts in `inMemory` until a page which lists it is read.
-- `internal` is true for a class Lavoratore keeps for itself, i.e. the one behind the queues.
-- `complete` is false while a live Watt instance does not write the index: the objects it activates are missing or late.
+- `internal` is true for a class Lavoratore keeps for itself, i.e. the one behind the queues. These are not in the catalog: they are those of the Watt instance which answers.
+- `complete` is false while a live Watt instance does not write the index: the objects it activates are missing or late, so the counts are lower bounds.
 - When `placement.objectsIndex` is false the classes are listed without their counts: `total` and `inMemory` are null.
-- Without the coordinator placement there is no index, and one Watt instance: `total` and `inMemory` both count the objects it has in memory.
+- Without the coordinator placement there is no index, and one Watt instance: `inMemory` counts the objects it holds, and `total` is null, since the objects which left memory are counted nowhere. `complete` is false. The count reads no database.
 
 ### Listing the objects of a class
 

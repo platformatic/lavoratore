@@ -133,8 +133,9 @@ Asked for one member, it also counts the objects placed on it by class, from the
 The other numbers of a member, by namespace, come from the metrics.
 
 **The classes, with their counts.** A new message, `plt:lavoratore:classes`, is answered by any member: the classes
-of its deployment, from its configuration, each with the number of its objects and of those in memory, i.e. the sizes
-of the two indexes of its namespace. The metrics of a class exist only once a member activated one of its objects,
+of the application, i.e. the live namespaces of the catalog, which the deployments share, each with the number of its
+objects and of those in memory, i.e. the sizes of the two indexes of its namespace. The classes a member hosts are
+not enough: during a rollout a member of the older deployment would miss a class the newer one added. The metrics of a class exist only once a member activated one of its objects,
 and count what is in memory: a table of the classes built from them alone misses the classes which are idle, and
 shows zeros for an application with thousands of objects out of memory. The counts read no object, so the objects a
 dead owner left in memory are counted until a page repairs them.

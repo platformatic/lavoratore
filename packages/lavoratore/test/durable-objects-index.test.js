@@ -438,18 +438,22 @@ test('any member lists the objects of a class from the index, with the members a
 
 test('a class whose objects all left memory is still listed with them, by any member, next to one nobody used', { skip }, async t => {
   const cluster = await createCluster(t)
-  const a = await cluster.start({ idleTimeout: 1000 })
-  const b = await cluster.start({ idleTimeout: 1000 })
+  const a = await cluster.start()
+  const b = await cluster.start()
   const classes = async member => (await sendCommand(member, 'objects', 'plt:lavoratore:classes', {})).classes.filter(entry => !entry.internal)
+  const name = `idle-${run}`
 
-  await getJSON(a, `/alarm/idle-${run}/status`)
-  deepStrictEqual((await classes(a)).find(entry => entry.className === 'Alarmed').total, 1)
+  await getJSON(a, `/alarm/${name}/status`)
+  deepStrictEqual(await classes(b), [{ className: 'Alarmed', internal: false, total: 1, inMemory: 1 }, { className: 'Counter', internal: false, total: 0, inMemory: 0 }])
 
-  // Evicted, the object counts in the class and not in memory: the other member answers the same
-  const evicted = [{ className: 'Alarmed', internal: false, total: 1, inMemory: 0 }, { className: 'Counter', internal: false, total: 0, inMemory: 0 }]
-  ok(await waitFor(async () => (await classes(b)).find(entry => entry.className === 'Alarmed').inMemory === 0, 20000), 'The object stayed in memory')
-  deepStrictEqual(await classes(b), evicted)
-  deepStrictEqual(await classes(a), evicted)
+  // Its member stops, and the object leaves memory: the class still has it, as the other member tells
+  const { objects } = await sendCommand(a, 'objects', indexMessage, { className: 'Alarmed', name })
+  const [owner, other] = objects[0].memberId === a.memberId ? [a, b] : [b, a]
+  await owner.close()
+
+  const left = [{ className: 'Alarmed', internal: false, total: 1, inMemory: 0 }, { className: 'Counter', internal: false, total: 0, inMemory: 0 }]
+  ok(await waitFor(async () => (await classes(other))[0].inMemory === 0, 20000), 'The object stayed in memory')
+  deepStrictEqual(await classes(other), left)
 })
 
 test('a renewal reads the size of the databases which changed for a bounded time, and the next one goes on from there', () => {
