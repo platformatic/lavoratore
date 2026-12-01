@@ -72,8 +72,12 @@ export const kPromoteMessage = 'plt:lavoratore:promote'
 export const kObjectsMessage = 'plt:lavoratore:objects'
 // The objects of a thread, see DurableObjectHost.listObjects()
 export const kThreadObjectsMessage = 'plt:lavoratore:durable-objects:objects'
+// How many objects a thread holds, by class, see DurableObjectHost.listClasses()
+export const kThreadClassCountsMessage = 'plt:lavoratore:durable-objects:class-counts'
 // A page of the objects of a namespace, from the index in Valkey, see DurableObjectHost.listIndex()
 export const kObjectsIndexMessage = 'plt:lavoratore:objects:index'
+// The classes of the application, with how many objects each has, see DurableObjectHost.listClasses()
+export const kClassesMessage = 'plt:lavoratore:classes'
 // The live members, with the objects placed on each, see DurableObjectHost.listMembers()
 export const kMembersMessage = 'plt:lavoratore:members'
 // What this member reaches, see DurableObjectHost.diagnoseMember()
@@ -104,6 +108,7 @@ export function handleOrchestration (host) {
   // The objects are listed with any placement: only an application without Durable Objects has none to list
   itc.handle(kObjectsMessage, message => (host ? host.listObjects(message ?? {}) : { status: 'unsupported' }))
   itc.handle(kObjectsIndexMessage, message => (host ? host.listIndex(message ?? {}) : { status: 'unsupported' }))
+  itc.handle(kClassesMessage, () => (host ? host.listClasses() : { status: 'unsupported' }))
   itc.handle(kMembersMessage, message => (placed ? host.listMembers(message ?? {}) : { status: 'unsupported' }))
   itc.handle(kDiagnoseMessage, () => (placed ? host.diagnoseMember() : { status: 'unsupported' }))
 }
@@ -509,7 +514,9 @@ export class DurableObjectHost {
     // With any placement: for the other applications of the Watt instance, as handleOrchestration() for its runtime
     messaging.handle(kObjectsMessage, message => this.listObjects(message ?? {}))
     messaging.handle(kThreadObjectsMessage, message => this.#objectsHere(message?.keys ?? null))
+    messaging.handle(kThreadClassCountsMessage, () => this.#classCountsHere())
     messaging.handle(kObjectsIndexMessage, message => this.listIndex(message ?? {}))
+    messaging.handle(kClassesMessage, () => this.listClasses())
 
     if (this.#cluster) {
       messaging.handle(kMoveMessage, message => this.moveObject(message))
@@ -2239,6 +2246,117 @@ export class DurableObjectHost {
 
     const page = await this.#registry.listIndex({ keyId: record.keyId, prefix, id, inMemory: inMemory === true, memberId: typeof memberId === 'string' ? memberId : null, offset, limit })
     return { status: 'ok', className: record.className, ...page, complete: await this.#registry.objectsIndexComplete() }
+  }
+
+  // The classes of the application, for whoever lists them, i.e. ICC through watt-extra, by name: every class, with
+  // or without objects. It is answered by any member, and no member is asked for its objects, so a class whose objects
+  // are all out of memory, or which has none yet, is listed too.
+  //
+  // The classes are those of the application, not of this deployment: the live namespaces of the catalog, which every
+  // deployment shares, so that a member of an older deployment lists the classes a newer one added, and not those it
+  // deleted. The classes Lavoratore keeps for itself are not in the catalog: they are those of this member.
+  //
+  // Returns { status: 'ok', classes, complete }, where each class is { className, internal, total, inMemory }: total
+  // counts the objects of the class which were ever activated, inMemory those which are in memory, and internal tells
+  // a class Lavoratore keeps for itself. complete tells whether every live member writes the index, i.e. whether the
+  // counts miss nothing. When the index is turned off the classes are listed without their counts: total and
+  // inMemory are null.
+  //
+  // Without the "coordinator" placement there is no index, and one member: inMemory counts its objects, and total is
+  // null, since the objects which left memory are counted nowhere.
+  async listClasses () {
+    const records = await this.#applicationClasses()
+    const classes = []
+
+    if (!this.#cluster) {
+      const here = await this.#memberClassCounts()
+
+      for (const record of records) {
+        classes.push({ className: record.className, internal: record.internal, total: null, inMemory: here.get(record.hosted ?? record.className) ?? 0 })
+      }
+
+      return { status: 'ok', classes, complete: false }
+    }
+
+    const indexed = this.#registry.objectsIndex
+    const counts = indexed ? await this.#registry.countIndex(records.map(record => record.keyId)) : new Map()
+
+    for (const record of records) {
+      const count = counts.get(record.keyId)
+      classes.push({ className: record.className, internal: record.internal, total: count?.total ?? null, inMemory: count?.inMemory ?? null })
+    }
+
+    return { status: 'ok', classes, complete: indexed ? await this.#registry.objectsIndexComplete() : false }
+  }
+
+  // The classes of the application, as { keyId, className, internal, hosted }, by name: the live namespaces of the
+  // catalog, with the classes Lavoratore keeps for itself, see listClasses(). hosted is the name this deployment has
+  // for the class, when it hosts it: deployments can name a class differently. Without a catalog, or when it cannot be
+  // read, the classes are those this member hosts.
+  async #applicationClasses () {
+    const classes = new Map()
+    let document = null
+
+    if (this.#catalogStore) {
+      try {
+        document = (await this.#catalogStore.load()).document
+      } catch (err) {
+        this.#logger.warn({ err: ensureLoggableError(err) }, 'The catalog of the Durable Objects could not be read: the classes listed are those of this deployment.')
+      }
+    }
+
+    for (const namespace of document?.namespaces ?? []) {
+      if (namespace.state === 'live') {
+        const own = this.#recordsByKeyId.get(namespace.keyId)
+        classes.set(namespace.keyId, { keyId: namespace.keyId, className: namespace.name, internal: own?.internal === true, hosted: own?.className ?? null })
+      }
+    }
+
+    for (const record of this.#recordsByKeyId.values()) {
+      if ((record.internal || !document) && !classes.has(record.keyId)) {
+        classes.set(record.keyId, { keyId: record.keyId, className: record.className, internal: record.internal === true, hosted: record.className })
+      }
+    }
+
+    return Array.from(classes.values()).sort((a, b) => a.className.localeCompare(b.className))
+  }
+
+  // How many objects this thread holds, by class: the active ones, and those evicted while their hibernatable
+  // WebSockets stay open. It reads no database, unlike #objectsHere(), which describes each object with its size.
+  #classCountsHere () {
+    const counts = {}
+
+    for (const instance of this.#instances.values()) {
+      counts[instance.record.className] = (counts[instance.record.className] ?? 0) + 1
+    }
+
+    for (const [objectKey, record] of this.#hibernations) {
+      if (record.hibernated && !this.#instances.has(objectKey)) {
+        counts[record.className] = (counts[record.className] ?? 0) + 1
+      }
+    }
+
+    return counts
+  }
+
+  // The same for this member, over its running threads, as a Map of the class to the number of its objects
+  async #memberClassCounts () {
+    const messaging = getMessaging()
+    const counts = new Map(Object.entries(this.#classCountsHere()))
+
+    for (const worker of messaging.getWorkers(this.#application)) {
+      if (worker.thread === threadId) {
+        continue
+      }
+
+      const affinity = affinityFor(messaging, this.#application, worker)
+
+      for (const [className, count] of Object.entries(await messaging.send(this.#application, kThreadClassCountsMessage, {}, { affinity }))) {
+        counts.set(className, (counts.get(className) ?? 0) + count)
+      }
+    }
+
+    return counts
   }
 
   // The same from the objects this member has in memory, by name: all there is to list without Valkey

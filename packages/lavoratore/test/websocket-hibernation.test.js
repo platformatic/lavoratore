@@ -160,4 +160,10 @@ test('The list of the objects counts the hibernatable WebSockets of an object, a
 
   ok(await waitFor(async () => (await hibernated(runtime)) === 1))
   deepStrictEqual(describe(await list()), [['ChatRoom', 'lobby', 'hibernated', 2]])
+
+  // Without the coordinator placement the classes have the objects of the instance, and no total: those which left
+  // memory are counted nowhere
+  const { status, complete, classes } = await runtime.sendCommandToApplication('chat', 'plt:lavoratore:classes')
+  deepStrictEqual([status, complete], ['ok', false])
+  deepStrictEqual(classes.find(entry => entry.className === 'ChatRoom'), { className: 'ChatRoom', internal: false, total: null, inMemory: 1 })
 })

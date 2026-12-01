@@ -855,6 +855,38 @@ export class ValkeyRegistry {
     return members.length > 0
   }
 
+  // How many objects each namespace has, from the index, as a Map of the key of the namespace to { total, inMemory }:
+  // total counts the objects which were ever activated, inMemory those the index has in memory. It reads two counters
+  // per namespace and no object, so an object left in memory by an owner which died is counted until a page which
+  // lists it repairs it, see listIndex().
+  async countIndex (keyIds) {
+    const counts = new Map()
+
+    if (keyIds.length === 0) {
+      return counts
+    }
+
+    const pipeline = this.#redis.pipeline()
+
+    for (const keyId of keyIds) {
+      pipeline.zcard(this.#namesKey(keyId)).zcard(this.#activeKey(keyId))
+    }
+
+    const answers = await pipeline.exec()
+
+    for (let i = 0; i < keyIds.length; i++) {
+      const [[totalErr, total], [activeErr, inMemory]] = answers.slice(i * 2, i * 2 + 2)
+
+      if (totalErr || activeErr) {
+        throw totalErr ?? activeErr
+      }
+
+      counts.set(keyIds[i], { total, inMemory })
+    }
+
+    return counts
+  }
+
   // A page of the objects of a namespace (keyId is its key), from the index, see docs/design/objects-index.md.
   //
   // Without inMemory the objects are read by name: all of them, or those whose name starts with prefix. With it, the

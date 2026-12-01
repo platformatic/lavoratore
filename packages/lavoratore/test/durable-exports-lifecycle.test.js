@@ -13,7 +13,7 @@ import { request } from 'undici'
 import { catalogKeyId, completeDeletion } from '../lib/durable/catalog.js'
 import { namespaceKeyId } from '../lib/durable/ids.js'
 import { LocalRegistry } from '../lib/durable/registry.js'
-import { createCluster, valkeyUrl, waitFor } from './cluster.js'
+import { createCluster, sendCommand, valkeyUrl, waitFor } from './cluster.js'
 import { createRuntime, fixturesDir, linkPackage } from './helper.js'
 
 const run = randomUUID().slice(0, 8)
@@ -689,6 +689,14 @@ test('new objects are placed on the members which host their class', { skip: !va
   // The applied member serves the class it hosts now
   ok(await waitFor(async () => (await call(b, '/ROOM/e1/read')).statusCode === 200), 'The applied member does not serve Room')
   strictEqual((await call(b, '/ROOM/e1/read')).payload.value, 1)
+
+  // The classes are those of the application: the member of the first deployment lists the class the newest one
+  // created, which it does not host, and the one it hosts by the name it has now
+  const listed = await sendCommand(a, 'objects', 'plt:lavoratore:classes', {})
+  const counts = Object.fromEntries(listed.classes.filter(entry => !entry.internal).map(entry => [entry.className, entry.total]))
+  strictEqual(listed.status, 'ok')
+  deepStrictEqual(counts, { ChatRoom: names.length, Room: names.length + placed })
+  deepStrictEqual((await sendCommand(c, 'objects', 'plt:lavoratore:classes', {})).classes, listed.classes)
 })
 
 test('alarms claimed by a member which does not host their namespace reach their object', { skip: !valkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : linuxOnly }, async t => {
