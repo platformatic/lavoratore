@@ -341,6 +341,14 @@ test('any member lists the objects of a class from the index, with the members a
   deepStrictEqual(await list(a, { id: 'nope' }), { status: 'invalid_id' })
   deepStrictEqual(await sendCommand(a, 'objects', indexMessage, { className: 'Missing' }), { status: 'unknown_class' })
 
+  // The classes, with the objects of each: also those without objects, and the one Lavoratore keeps for itself
+  const classes = await sendCommand(b, 'objects', 'plt:lavoratore:classes', {})
+  deepStrictEqual([classes.status, classes.complete], ['ok', true])
+  deepStrictEqual(classes.classes.find(entry => entry.className === 'Counter'), { className: 'Counter', internal: false, total: 15, inMemory: 15 })
+  deepStrictEqual(classes.classes.map(entry => entry.className), classes.classes.map(entry => entry.className).sort())
+  // A class nobody used is listed, with no object
+  deepStrictEqual(classes.classes.find(entry => entry.className === 'Alarmed'), { className: 'Alarmed', internal: false, total: 0, inMemory: 0 })
+
   // The size of the databases comes with the renewal of the leases
   ok(await waitFor(async () => (await list(a, {})).objects.every(object => object.storageBytes > 0), 15000), 'The sizes were not written')
 
@@ -426,6 +434,22 @@ test('any member lists the objects of a class from the index, with the members a
   deepStrictEqual([page.total, page.inMemory], [15, 0])
   ok(page.objects.every(object => object.state === 'idle' && object.storageBytes > 0))
   ok(page.objects.filter(object => object.memberId === a.memberId).every(object => object.evictedAt >= object.activatedAt))
+})
+
+test('a class whose objects all left memory is still listed with them, by any member, next to one nobody used', { skip }, async t => {
+  const cluster = await createCluster(t)
+  const a = await cluster.start({ idleTimeout: 1000 })
+  const b = await cluster.start({ idleTimeout: 1000 })
+  const classes = async member => (await sendCommand(member, 'objects', 'plt:lavoratore:classes', {})).classes.filter(entry => !entry.internal)
+
+  await getJSON(a, `/alarm/idle-${run}/status`)
+  deepStrictEqual((await classes(a)).find(entry => entry.className === 'Alarmed').total, 1)
+
+  // Evicted, the object counts in the class and not in memory: the other member answers the same
+  const evicted = [{ className: 'Alarmed', internal: false, total: 1, inMemory: 0 }, { className: 'Counter', internal: false, total: 0, inMemory: 0 }]
+  ok(await waitFor(async () => (await classes(b)).find(entry => entry.className === 'Alarmed').inMemory === 0, 20000), 'The object stayed in memory')
+  deepStrictEqual(await classes(b), evicted)
+  deepStrictEqual(await classes(a), evicted)
 })
 
 test('a renewal reads the size of the databases which changed for a bounded time, and the next one goes on from there', () => {

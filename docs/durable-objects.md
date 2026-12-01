@@ -169,6 +169,27 @@ The `plt:lavoratore:objects` message, sent to the application by another applica
 
 The list can be narrowed, to show a page of the objects of a Watt instance, or one object: `objects` keeps the given ones, as `{ className, id }`, each once however many times it is given: all of them are looked up, and `limit` applies to those which are found; `className` the objects of a class; `prefix` those whose name starts with it, or whose ID is it. `order` is `lastUsed`, the default, or `name`, and `offset` skips the first objects. `total` then counts the objects which match. Send it to one Watt instance, for what somebody looks at: to list the objects of a class over all the Watt instances, use the index below.
 
+### Listing the classes
+
+The `plt:lavoratore:classes` message, sent to the application of any Watt instance, lists the classes of the application, by name, with how many objects each has. Every class of the deployment is listed, also one whose objects are all out of memory, or which has none yet: the metrics have a class only once a Watt instance activated one of its objects. No Watt instance is asked for its objects: with the coordinator placement the counts are two counters per class, read from the index in Valkey. The message has no parameters.
+
+```json
+{
+  "status": "ok",
+  "complete": true,
+  "classes": [
+    { "className": "Counter", "internal": false, "total": 12400, "inMemory": 126 },
+    { "className": "Room", "internal": false, "total": 0, "inMemory": 0 }
+  ]
+}
+```
+
+- `total` counts the objects of the class which were ever activated, and `inMemory` those which are in memory: the same numbers as [the list of its objects](#listing-the-objects-of-a-class). An object left in memory by a Watt instance which was killed counts in `inMemory` until a page which lists it is read.
+- `internal` is true for a class Lavoratore keeps for itself, i.e. the one behind the queues.
+- `complete` is false while a live Watt instance does not write the index: the objects it activates are missing or late.
+- When `placement.objectsIndex` is false the classes are listed without their counts: `total` and `inMemory` are null.
+- Without the coordinator placement there is no index, and one Watt instance: `total` and `inMemory` both count the objects it has in memory.
+
 ### Listing the objects of a class
 
 With the coordinator placement, the objects of each class are indexed in Valkey: every object which was ever activated, by name, and the objects in memory, by activation. The `plt:lavoratore:objects:index` message, sent to the application of any Watt instance, reads a page of it: no Watt instance is asked for its objects, whatever their number, and the objects which are not in memory are listed too.
