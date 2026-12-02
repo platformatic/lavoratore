@@ -233,7 +233,7 @@ export class ChatRoom extends DurableObject {
 | --- | --- |
 | `id` | The `DurableObjectId`. |
 | `storage` | See [§9](#9-storage). |
-| `blockConcurrencyWhile(fn)` | Holds all incoming events until `fn` settles. If `fn` throws, the instance is reset (evicted) and the error is returned to waiting callers, as on Cloudflare. |
+| `blockConcurrencyWhile(fn)` | Holds incoming events until `fn` settles and returns a promise for its result. If `fn` throws, rejects or exceeds 30 seconds, the instance is reset and waiting callers receive an error. |
 | `waitUntil(promise)` | Keeps the instance from being evicted until the promise settles. |
 | `abort(reason)` | Evicts the instance immediately. In-flight and queued calls fail with `reason`. |
 | `exports` | Loopback bindings, as for Workers. |

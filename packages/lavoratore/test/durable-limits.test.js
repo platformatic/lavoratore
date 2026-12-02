@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises'
 import { resolveLimits } from '../lib/durable/config.js'
 import { Instance } from '../lib/durable/instance.js'
 import { ObjectStorage } from '../lib/durable/storage.js'
@@ -147,12 +147,20 @@ test('limits can be disabled', async t => {
 })
 
 class Blocked {
-  constructor (ctx) {
+  constructor (ctx, { initialize }) {
     this.ctx = ctx
+
+    if (initialize) {
+      ctx.blockConcurrencyWhile(() => initialize(ctx))
+    }
+  }
+
+  block (fn) {
+    return this.ctx.blockConcurrencyWhile(() => fn(this.ctx))
   }
 
   hold (promise) {
-    return this.ctx.blockConcurrencyWhile(() => promise)
+    return this.block(() => promise)
   }
 
   ping () {
@@ -185,7 +193,7 @@ function createMetrics () {
   }
 }
 
-async function createInstance (t, limits) {
+async function createInstance (t, limits, initialize) {
   const { dir, onClose } = await createFolder(t)
   const resets = []
   const metrics = createMetrics()
@@ -195,7 +203,7 @@ async function createInstance (t, limits) {
     objectKey: 'app/ns/id',
     id: { toString: () => 'id' },
     Class: Blocked,
-    env: {},
+    env: { initialize },
     exports: {},
     idleTimeout: 60000,
     logger: { warn () {}, error () {}, debug () {} },
@@ -209,8 +217,7 @@ async function createInstance (t, limits) {
 
   instance.leaseValidUntil = Infinity
   instance.ready = instance.start(join(dir, 'object.sqlite'), 1)
-  await instance.ready
-
+  instance.ready.catch(() => {})
   onClose(() => instance.close(() => {}))
   return { instance, resets, metrics: metrics.recorded }
 }
@@ -272,6 +279,134 @@ test('queue limits can be disabled', async t => {
 
   ok((await Promise.all(waiting)).every(result => result === 'pong'))
 })
+
+test('blockConcurrencyWhile returns the callback result and holds queued events through nested blocks', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { instance, resets } = await createInstance(t)
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const delivered = t.mock.fn()
+
+  const blocking = instance.call('block', [ctx => ctx.blockConcurrencyWhile(async () => {
+    started.resolve()
+    await release.promise
+    return 'result'
+  })])
+  await started.promise
+  const waiting = instance.dispatch(delivered)
+
+  await nextTurn()
+  strictEqual(delivered.mock.callCount(), 0)
+
+  release.resolve()
+  strictEqual(await blocking, 'result')
+  await waiting
+  strictEqual(delivered.mock.callCount(), 1)
+
+  t.mock.timers.tick(30000)
+  await nextTurn()
+  deepStrictEqual(resets, [])
+})
+
+test('a detached block keeps an object from becoming idle', async t => {
+  const { instance } = await createInstance(t)
+  await instance.ready
+  instance.markStarted()
+  instance.startIdleTimeout()
+  strictEqual(instance.evictable, true)
+
+  const release = Promise.withResolvers()
+  const blocking = instance.blockConcurrencyWhile(() => release.promise)
+  const idle = t.mock.fn()
+  const idleWaiter = instance.idle().then(idle)
+
+  await nextTurn()
+  strictEqual(instance.evictable, false)
+  strictEqual(idle.mock.callCount(), 0)
+
+  release.resolve()
+  await blocking
+  await idleWaiter
+  strictEqual(instance.evictable, true)
+})
+
+const blockTimeoutError = { message: 'A call to blockConcurrencyWhile() in a Durable Object waited for too long.' }
+
+test('blockConcurrencyWhile times out after 30 seconds and fails queued events even with a storage lock held', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { instance, resets } = await createInstance(t)
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const delivered = t.mock.fn()
+  let transaction
+
+  const blocking = instance.call('block', [ctx => {
+    transaction = ctx.storage.transaction(async txn => {
+      await txn.put('key', 'uncommitted')
+      started.resolve()
+      await release.promise
+      await txn.get('key')
+    })
+    return transaction
+  }])
+  await started.promise
+  const waiting = instance.dispatch(delivered)
+
+  t.mock.timers.tick(29999)
+  await nextTurn()
+  deepStrictEqual(resets, [])
+  strictEqual(delivered.mock.callCount(), 0)
+
+  const rejected = Promise.all([rejects(blocking, blockTimeoutError), rejects(waiting, blockTimeoutError)])
+  t.mock.timers.tick(1)
+  await rejected
+  strictEqual(resets.length, 1)
+  strictEqual(delivered.mock.callCount(), 0)
+
+  // Node cannot cancel a promise already running in user code, but its storage is no longer usable.
+  release.resolve()
+  await rejects(transaction, blockTimeoutError)
+})
+
+test('a reset interrupts all pending blocks without waiting for their own deadlines', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { instance, resets } = await createInstance(t)
+  await instance.ready
+
+  const error = new Error('Second block failed.')
+  const first = instance.blockConcurrencyWhile(() => new Promise(() => {}))
+  const second = instance.blockConcurrencyWhile(async () => { throw error })
+
+  await Promise.all([rejects(first, error), rejects(second, error)])
+  await instance.idle()
+  deepStrictEqual(resets, [error])
+})
+
+for (const [scenario, initialize, expected] of [
+  ['throws', () => { throw new Error('Initialization failed.') }, { message: 'Initialization failed.' }],
+  ['rejects', () => {
+    const { promise, reject } = Promise.withResolvers()
+    reject()
+    return promise
+  }, { message: 'A callback passed to blockConcurrencyWhile() failed.' }],
+  ['times out', () => new Promise(() => {}), blockTimeoutError]
+]) {
+  test(`a constructor block that ${scenario} resets the object even if the returned promise is ignored`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { instance, resets } = await createInstance(t, {}, initialize)
+    const delivered = t.mock.fn()
+    const waiting = instance.dispatch(delivered)
+    const rejected = Promise.all([rejects(instance.ready, expected), rejects(waiting, expected)])
+
+    if (scenario === 'times out') {
+      t.mock.timers.tick(30000)
+    }
+
+    await rejected
+    strictEqual(resets.length, 1)
+    strictEqual(delivered.mock.callCount(), 0)
+  })
+}
 
 test('objects report the CPU time of the synchronous part of each event', async t => {
   const { instance, metrics } = await createInstance(t)

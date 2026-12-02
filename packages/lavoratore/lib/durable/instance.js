@@ -12,6 +12,7 @@ export { instanceStorage }
 // As on Cloudflare, the WebSockets of an object are closed with 1012 (service restart) when it is reset or evicted
 const resetCode = 1012
 const resetReason = 'Durable Object reset'
+const blockConcurrencyTimeout = 30000
 
 // WebSockets accepted by an object belong to it, and the messages it sends wait for its output gate
 setWebSocketHooks({
@@ -42,10 +43,13 @@ class InputGate {
   }
 
   unlock () {
-    if (--this.#locks > 0) {
-      return
+    if (--this.#locks === 0) {
+      this.wake()
     }
+  }
 
+  // A reset also wakes waiters, even if an operation still holds a lock.
+  wake () {
     const waiters = this.#waiters
     this.#waiters = []
 
@@ -189,6 +193,7 @@ export class Instance {
   #replicating
   #indexing
   #gate
+  #blocks = new Set()
   #waiting
   #limits
   #metrics
@@ -416,7 +421,7 @@ export class Instance {
       this.#gate.unlock()
     }
 
-    while (this.#gate.locked) {
+    while (!this.failed && this.#gate.locked) {
       await this.#gate.wait()
     }
 
@@ -449,7 +454,7 @@ export class Instance {
       try {
         await this.ready
 
-        while (this.#gate.locked) {
+        while (!this.failed && this.#gate.locked) {
           await this.#gate.wait()
         }
       } finally {
@@ -650,17 +655,37 @@ export class Instance {
     return this.#storage.peekAlarm()
   }
 
-  async blockConcurrencyWhile (fn) {
+  blockConcurrencyWhile (fn) {
+    const block = this.#runBlock(fn)
+
+    // Constructors commonly discard the promise. The reset still fails activation and queued events.
+    block.catch(() => {})
+    return block
+  }
+
+  async #runBlock (fn) {
+    this.#checkFailure()
+    const { promise: interrupted, reject } = Promise.withResolvers()
+    this.#blocks.add(reject)
+    this.#stopIdleTimer()
     this.#gate.lock()
 
+    const timer = setTimeout(() => {
+      reject(new Error('A call to blockConcurrencyWhile() in a Durable Object waited for too long.'))
+    }, blockConcurrencyTimeout)
+
     try {
-      return await instanceStorage.run(this, fn)
+      const result = await Promise.race([instanceStorage.run(this, async () => fn()), interrupted])
+      this.#checkFailure()
+      return result
     } catch (err) {
-      // As on Cloudflare, a failed blockConcurrencyWhile resets the object
-      this.fail(err)
-      throw err
+      // A callback can reject with any value, but resetting the instance requires an Error.
+      throw this.fail(err instanceof Error ? err : new Error('A callback passed to blockConcurrencyWhile() failed.', { cause: err }))
     } finally {
+      clearTimeout(timer)
+      this.#blocks.delete(reject)
       this.#gate.unlock()
+      this.#checkIdle()
     }
   }
 
@@ -687,6 +712,12 @@ export class Instance {
     if (!this.#failure) {
       this.#failure = err
       this.#storage?.abort(err)
+
+      for (const reject of this.#blocks) {
+        reject(err)
+      }
+
+      this.#gate.wake()
       this.#onReset(this, reason ?? (err.code === kOwnershipLost ? 'lease_lost' : 'error'), err)
     }
 
@@ -726,9 +757,9 @@ export class Instance {
     })
   }
 
-  // Resolves when no events are in progress
+  // Resolves when no events or blockConcurrencyWhile callbacks are in progress
   idle () {
-    if (this.#inflight === 0) {
+    if (this.#inflight === 0 && this.#blocks.size === 0) {
       return Promise.resolve()
     }
 
@@ -871,8 +902,8 @@ export class Instance {
   }
 
   // Whether the instance is idle, i.e. is waiting for its idle timeout: it is activated, no event runs or waits, the
-  // host is not about to give it one, no promise given to ctx.waitUntil() is pending, no alarm runs, and no WebSocket
-  // accepted without hibernation is open. Such an instance can be evicted before its timeout, to make room.
+  // host is not about to give it one, no blockConcurrencyWhile callback or promise given to ctx.waitUntil() is pending,
+  // no alarm runs, and no WebSocket accepted without hibernation is open. It can be evicted early to make room.
   get evictable () {
     return this.#idleTimer !== null && this.#pins === 0 && this.#started && !this.#closed && !this.draining
   }
@@ -906,7 +937,7 @@ export class Instance {
   }
 
   #checkIdle () {
-    if (this.#inflight > 0) {
+    if (this.#inflight > 0 || this.#blocks.size > 0) {
       return
     }
 
