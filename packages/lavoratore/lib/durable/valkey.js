@@ -384,11 +384,14 @@ export const namespacesInterval = 1000
 // "active-limit": the member moves at most the objects in memory a request allows, see DurableObjectHost.moveObjects()
 // "objects-index": the member writes the index of the objects of each namespace, see docs/design/objects-index.md,
 // unless its configuration turns it off, see featuresOf()
+// "followers": the member recovers the writes a follower holds before it restores an object, and follows other
+// members, see docs/design/follower-writes.md. Advertised when its configuration asks for it, see featuresOf()
 export const memberFeatures = ['owned-index', 'inactive-moves', 'active-limit', 'objects-index']
 
 // The features a member advertises with its configuration
-export function featuresOf (placement) {
-  return placement?.objectsIndex === false ? memberFeatures.filter(feature => feature !== 'objects-index') : memberFeatures
+export function featuresOf (placement, { followers = false } = {}) {
+  const features = placement?.objectsIndex === false ? memberFeatures.filter(feature => feature !== 'objects-index') : memberFeatures
+  return followers ? [...features, 'followers'] : features
 }
 
 // The most objects of a page of the index, and the most objects with a prefix which are read to keep the ones in

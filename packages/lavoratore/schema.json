@@ -3697,6 +3697,33 @@
                   "description": "The ID of the application running @platformatic/lavoratore-replication.",
                   "type": "string",
                   "default": "lavoratore-replication"
+                },
+                "confirmation": {
+                  "description": "What confirms a write of a replicated object. \"replica\": its upload to the replica. \"followers\": another member which saved it, or its upload, whichever comes first; the uploads go on in the background, and the next owner of an object recovers what its follower holds. It needs the \"coordinator\" placement, a Postgres replica, and the switch of the application to be on, see the \"durable-objects:followers\" command. Experimental: a member which is removed while it follows leaves objects which cannot start.",
+                  "enum": [
+                    "replica",
+                    "followers"
+                  ],
+                  "default": "replica"
+                },
+                "followers": {
+                  "description": "The limits of the confirmation of the writes on a follower.",
+                  "type": "object",
+                  "properties": {
+                    "maxFileSize": {
+                      "description": "The largest changes of a turn, in bytes, which are sent to the follower: larger ones wait for the replica.",
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 16777216
+                    },
+                    "maxPending": {
+                      "description": "The changes of one object, in bytes, its follower holds while they are not uploaded: past it, the writes wait for the replica.",
+                      "type": "integer",
+                      "minimum": 1,
+                      "default": 67108864
+                    }
+                  },
+                  "additionalProperties": false
                 }
               },
               "additionalProperties": false

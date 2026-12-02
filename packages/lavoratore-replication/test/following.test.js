@@ -1,0 +1,623 @@
+import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { Replicator } from '../index.js'
+import { FollowerStore } from '../lib/follower-store.js'
+import postgres from 'postgres'
+import { createTarget, parseReplicaUrl } from '../lib/targets.js'
+import { backends } from './backends.js'
+
+const owner = { member: 'member-1', pid: 1, started: 1 }
+
+// A promise a test settles when it wants
+function gate () {
+  let open
+  const closed = new Promise(resolve => {
+    open = resolve
+  })
+  return { closed, open }
+}
+
+async function setup (t, backend, options = {}) {
+  const folder = await mkdtemp(join(tmpdir(), 'lavoratore-following-'))
+  const url = backend.url
+  const prefix = `test/${randomUUID()}`
+  const target = createTarget(url)
+  await target.init()
+  const connections = []
+  const replicators = []
+  // What the tests hold back: the uploads of the files of the syncs, and the answers of the follower
+  // And what they make of them: uploads which are done and whose answer is lost, and the requests the follower got
+  // Also a publication which is written late, after its request failed, and cancellations which fail
+  const held = { uploads: null, appends: null, failAppends: false, lostAnswers: 0, appendCalls: 0, publication: null, published: null, slowPublication: null, slowPrefix: null, failUploads: false, failCancel: false, cancelCalls: 0, assignments: [], owners: [] }
+
+  t.after(async () => {
+    held.uploads?.open()
+    held.appends?.open()
+
+    for (const connection of connections) {
+      if (connection.isOpen) {
+        connection.close()
+      }
+    }
+
+    await Promise.all(replicators.map(replicator => replicator.close().catch(() => {})))
+    await target.close()
+    await rm(folder, { recursive: true, force: true })
+  })
+
+  // The store of the member which follows, on its own disk, which asks the replica as a follower does
+  const store = new FollowerStore({
+    path: join(folder, 'follower'),
+    inspect: async ({ objectKey, token }) => ({
+      registered: (await target.readGeneration(objectKey)) === BigInt(token),
+      deleting: false,
+      tombstone: false,
+      deletions: []
+    })
+  })
+  await store.open()
+
+  // The follower as an owner reaches it
+  const followers = {
+    assign ({ application, member, ...request }) {
+      held.assignments.push(request.assignment)
+      held.owners.push(request.owner)
+      return store.assign(request)
+    },
+    async append ({ application, member, ...request }) {
+      held.appendCalls++
+
+      if (held.failAppends) {
+        throw new Error('The follower does not answer.')
+      }
+
+      await held.appends?.closed
+      return store.append(request)
+    },
+    trim: ({ application, member, ...request }) => store.trim(request),
+    forget: ({ application, member, ...request }) => store.forget(request),
+    seal: ({ application, member, ...request }) => store.seal(request)
+  }
+
+  function open (name) {
+    const path = join(folder, `${name}.sqlite`)
+    const db = new DatabaseSync(path)
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0')
+    connections.push(db)
+    return { path, db }
+  }
+
+  // A replicator. The uploads of the files of the syncs of the first owner wait while the test holds them.
+  function replicatorFor (holdable = false) {
+    const replicator = new Replicator({
+      ...options,
+      followers,
+      createTarget (url) {
+        const target = createTarget(url)
+        const createClient = target.createClient.bind(target)
+        const publishFollowers = target.publishFollowers.bind(target)
+        const cancelFollowers = target.cancelFollowers.bind(target)
+
+        // A publication whose request fails and which is written all the same, once the test lets it
+        target.publishFollowers = async (prefix, publication) => {
+          // A publication which takes its time, the one of a replica or all of them
+          if (held.slowPrefix === null || held.slowPrefix === prefix) {
+            await held.slowPublication?.closed
+          }
+
+          if (held.publication === null) {
+            return publishFollowers(prefix, publication)
+          }
+
+          held.published = held.publication.closed.then(() => publishFollowers(prefix, publication))
+          throw new Error('the connection was lost')
+        }
+
+        target.cancelFollowers = (prefix, publication, options) => {
+          held.cancelCalls++
+
+          if (held.failCancel) {
+            throw new Error('the replica does not answer')
+          }
+
+          return cancelFollowers(prefix, publication, options)
+        }
+
+        target.createClient = prefix => {
+          const client = createClient(prefix)
+          const writeLtxFile = client.writeLtxFile.bind(client)
+
+          client.writeLtxFile = async (options, body) => {
+            if (holdable && options.level === 0) {
+              await held.uploads?.closed
+            }
+
+            if (held.failUploads && options.level === 0) {
+              throw new Error('the replica does not answer')
+            }
+
+            const info = await writeLtxFile(options, body)
+
+            if (options.level === 0 && held.lostAnswers > 0) {
+              held.lostAnswers--
+              throw new Error('the connection was lost')
+            }
+
+            return info
+          }
+
+          return client
+        }
+
+        return target
+      }
+    })
+
+    replicators.push(replicator)
+    return replicator
+  }
+
+  const following = { member: 'member-2', switchNumber: 1, owner }
+
+  // An owner with its follower: the first write, confirmed by the replica, then the assignment is published
+  async function ownerWithFollower (options = {}) {
+    const replicator = replicatorFor(true)
+    const { path, db } = open('owner')
+    await replicator.activate({ path, url, prefix, token: 1, followers: { ...following, ...options } })
+
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    db.exec("INSERT INTO t (v) VALUES ('one')")
+    await replicator.sync({ path })
+    await published()
+    return { replicator, path, db }
+  }
+
+  async function published () {
+    for (let i = 0; i < 200; i++) {
+      const record = await target.readFollowers(prefix)
+
+      if (record?.assignment) {
+        return record
+      }
+
+      await sleep(10)
+    }
+
+    throw new Error('No assignment was published.')
+  }
+
+  function values (path) {
+    const db = new DatabaseSync(path, { readOnly: true })
+    connections.push(db)
+    return db.prepare('SELECT v FROM t ORDER BY id').all().map(row => row.v)
+  }
+
+  // Another member takes the object over, with no copy of its database
+  async function takeover (token = 2) {
+    const { path } = open(`next-${token}`)
+    const replicator = replicatorFor()
+    const result = await replicator.activate({ path, url, prefix, token, followers: following })
+    return { replicator, path, result }
+  }
+
+  return { ownerWithFollower, takeover, values, held, store, target, prefix, url, published, replicatorFor, open, following }
+}
+
+for (const backend of backends) {
+  const { name } = backend
+  const skip = backend.skip || (createTarget(backend.url).supportsFollowers ? false : 'the record of the followers is not supported by this backend yet')
+
+  test(`a write is confirmed once the follower saved it, and the next owner serves it when the first one dies before the upload (${name})`, { skip }, async t => {
+    const { ownerWithFollower, takeover, values, held, store, target, prefix } = await setup(t, backend)
+    const { replicator, path, db } = await ownerWithFollower()
+
+    // The replica does not take the file: the sync ends all the same
+    held.uploads = gate()
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    const { txid } = await replicator.sync({ path })
+
+    strictEqual((await store.entries())[0].files, 1)
+    ok((await target.createClient(prefix).ltxFiles({ level: 0, seek: BigInt(txid), useMetadata: false })[Symbol.asyncIterator]().next()).done)
+
+    // The owner dies with its upload held: another member takes the object
+    const next = await takeover()
+    deepStrictEqual(values(next.path), ['one', 'two'])
+    strictEqual(next.result.txid, txid)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+  })
+
+  test(`the owner which was replaced confirms nothing more (${name})`, { skip }, async t => {
+    const { ownerWithFollower, takeover, values, held } = await setup(t, backend)
+    const { replicator, path, db } = await ownerWithFollower()
+
+    held.uploads = gate()
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path })
+    const next = await takeover()
+
+    // It was only stopped: it writes again, and neither its follower nor the replica takes it
+    held.uploads.open()
+    held.uploads = null
+    db.exec("INSERT INTO t (v) VALUES ('three')")
+    await rejects(replicator.sync({ path }), err => err.code === 'ERR_GENERATION_SUPERSEDED')
+    deepStrictEqual(values(next.path), ['one', 'two'])
+  })
+
+  test(`a follower which does not answer delays nothing the replica is ready to confirm (${name})`, { skip }, async t => {
+    const { ownerWithFollower, takeover, values, held } = await setup(t, backend)
+    const { replicator, path, db } = await ownerWithFollower()
+
+    held.appends = gate()
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path })
+
+    deepStrictEqual(values((await takeoverAfter(held, takeover)).path), ['one', 'two'])
+  })
+
+  test(`when the follower fails, the writes are confirmed by the replica and its record is cleared (${name})`, { skip }, async t => {
+    const { ownerWithFollower, held, target, prefix, store } = await setup(t, backend)
+    const { replicator, path, db } = await ownerWithFollower()
+
+    held.failAppends = true
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path })
+    db.exec("INSERT INTO t (v) VALUES ('three')")
+    const { txid } = await replicator.sync({ path })
+
+    strictEqual((await target.createClient(prefix).ltxFiles({ level: 0, seek: BigInt(txid), useMetadata: false })[Symbol.asyncIterator]().next()).done, false)
+
+    for (let i = 0; i < 200 && (await target.readFollowers(prefix)).assignment !== null; i++) {
+      await sleep(10)
+    }
+
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+
+    for (let i = 0; i < 200 && (await store.entries()).length > 0; i++) {
+      await sleep(10)
+    }
+
+    deepStrictEqual(await store.entries(), [])
+  })
+
+  test(`a file above the limit waits for the replica, and the follower gets the files after it (${name})`, { skip }, async t => {
+    const { ownerWithFollower, takeover, values, held, store } = await setup(t, backend)
+    const { replicator, path, db } = await ownerWithFollower({ maxFileSize: 16 * 1024 })
+
+    db.exec('INSERT INTO t (v) VALUES (hex(randomblob(49152)))')
+    await replicator.sync({ path })
+    strictEqual((await store.entries())[0].files, 0)
+
+    // With the large file uploaded, the follower confirms again
+    held.uploads = gate()
+    db.exec("INSERT INTO t (v) VALUES ('three')")
+    await replicator.sync({ path })
+    strictEqual((await store.entries())[0].files, 1)
+
+    const next = await takeover()
+    deepStrictEqual(values(next.path).map(value => value.length), [3, 98304, 5])
+  })
+
+  test(`an upload which is done and whose answer is lost is not sent again forever (${name})`, { skip }, async t => {
+    // Without the batches, whose queue looks for the file too: the owner is the one which finds it
+    const { ownerWithFollower, takeover, values, held, target, prefix } = await setup(t, backend, { batchUploads: false })
+    const { replicator, path, db } = await ownerWithFollower()
+
+    // The follower confirms the write, and the replica stores it without answering: writing it again fails, as a file
+    // which is there already
+    held.lostAnswers = 1
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path })
+
+    // The uploads after it do not wait behind it, nor does the release
+    db.exec("INSERT INTO t (v) VALUES ('three')")
+    await replicator.sync({ path })
+    await replicator.release({ path })
+    strictEqual(held.lostAnswers, 0)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+
+    const next = await takeover()
+    deepStrictEqual(values(next.path), ['one', 'two', 'three'])
+  })
+
+  test(`a follower slower than the replica holds no more files than the owner allows (${name})`, { skip }, async t => {
+    const { ownerWithFollower, takeover, values, held } = await setup(t, backend)
+    const { replicator, path, db } = await ownerWithFollower({ maxPending: 64 * 1024 })
+
+    // The follower does not answer, and the replica does: each write is confirmed by the replica, and its file stays
+    // in memory for the follower. Only the first one is sent: the ones after it would be held past the limit.
+    held.appends = gate()
+    held.appendCalls = 0
+
+    for (let i = 0; i < 4; i++) {
+      db.exec('INSERT INTO t (v) VALUES (hex(randomblob(20480)))')
+      await replicator.sync({ path })
+    }
+
+    strictEqual(held.appendCalls, 1)
+
+    // Once the follower answers, it gets the files again
+    held.appends.open()
+    held.appends = null
+    await sleep(100)
+    held.uploads = gate()
+    db.exec("INSERT INTO t (v) VALUES ('last')")
+    await replicator.sync({ path })
+    strictEqual(held.appendCalls, 2)
+
+    const next = await takeover()
+    deepStrictEqual(values(next.path).map(value => value.length), [3, 40960, 40960, 40960, 40960, 4])
+  })
+
+  test(`an assignment whose publication is neither known to be written nor canceled stays in use (${name})`, { skip }, async t => {
+    // With no snapshot at the release, the database is closed as soon as it is released
+    const { replicatorFor, open, following, held, store, target, prefix, url } = await setup(t, backend, { maxReleaseSnapshots: 0, settleDelay: 20 })
+    const replicator = replicatorFor()
+    const { path, db } = open('owner')
+    await replicator.activate({ path, url, prefix, token: 1, followers: following })
+
+    // The request of the publication fails, the publication is not written yet, and its cancellation fails too
+    held.publication = gate()
+    held.failCancel = true
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    db.exec("INSERT INTO t (v) VALUES ('one')")
+    await replicator.sync({ path })
+
+    for (let i = 0; i < 200 && held.cancelCalls === 0; i++) {
+      await sleep(10)
+    }
+
+    strictEqual(held.cancelCalls, 1)
+    const [assignment] = held.assignments
+
+    // The assignment is the one of this replication worker, in its process: another worker of the process, after a
+    // restart of the first, does not answer for it
+    deepStrictEqual(held.owners[0], { ...owner, session: replicator.session })
+
+    // A follower which cleans up asks the owner: the assignment is in use, and its entry is kept
+    strictEqual(replicator.usesAssignment(assignment), true)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+
+    // The publication is written at last: the record names an entry which is still there
+    held.publication.open()
+    held.publication = null
+    strictEqual((await held.published).published, true)
+    strictEqual((await target.readFollowers(prefix)).assignment, assignment)
+    deepStrictEqual((await store.entries()).map(entry => entry.assignment), [assignment])
+
+    // The object is released and its database closed while the replica still does not answer: the assignment stays
+    // in use, and its entry is kept
+    await replicator.release({ path })
+    ok(held.cancelCalls > 1)
+    strictEqual(replicator.usesAssignment(assignment), true)
+    strictEqual((await target.readFollowers(prefix)).assignment, assignment)
+
+    strictEqual(replicator.unsettledAssignments, 1)
+
+    // Once the replica answers it is canceled, with nobody asking, and the follower forgets the entry
+    held.failCancel = false
+
+    for (let i = 0; i < 300 && replicator.unsettledAssignments > 0; i++) {
+      await sleep(10)
+    }
+
+    strictEqual(replicator.unsettledAssignments, 0)
+    strictEqual(replicator.usesAssignment(assignment), false)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+
+    for (let i = 0; i < 200 && (await store.entries()).length > 0; i++) {
+      await sleep(10)
+    }
+
+    deepStrictEqual(await store.entries(), [])
+  })
+
+  test(`an assignment which is being published when its database is closed stays in use until it is canceled (${name})`, { skip }, async t => {
+    const { replicatorFor, open, following, held, store, target, prefix, url } = await setup(t, backend, { maxReleaseSnapshots: 0, settleDelay: 20 })
+    const replicator = replicatorFor()
+    const { path, db } = open('owner')
+    await replicator.activate({ path, url, prefix, token: 1, followers: following })
+
+    // The follower accepted the assignment, and its publication is on its way
+    held.slowPublication = gate()
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    db.exec("INSERT INTO t (v) VALUES ('one')")
+    await replicator.sync({ path })
+
+    for (let i = 0; i < 200 && held.assignments.length === 0; i++) {
+      await sleep(10)
+    }
+
+    const [assignment] = held.assignments
+    ok(assignment)
+
+    // The last sync of the release fails: the database is closed with the publication still on its way
+    held.failUploads = true
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await rejects(replicator.release({ path }), /the replica does not answer/)
+    strictEqual(replicator.usesAssignment(assignment), true)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+
+    // The publication is written, for an owner which is gone: it is canceled, and the follower forgets the entry
+    held.slowPublication.open()
+    held.slowPublication = null
+
+    for (let i = 0; i < 300 && replicator.unsettledAssignments > 0; i++) {
+      await sleep(10)
+    }
+
+    strictEqual(replicator.unsettledAssignments, 0)
+    strictEqual(replicator.usesAssignment(assignment), false)
+    const record = await target.readFollowers(prefix)
+    strictEqual(record.assignment, null)
+    strictEqual(record.revision, 2)
+
+    for (let i = 0; i < 200 && (await store.entries()).length > 0; i++) {
+      await sleep(10)
+    }
+
+    deepStrictEqual(await store.entries(), [])
+  })
+
+  test(`a publication which does not end holds no other assignment back (${name})`, { skip }, async t => {
+    const { replicatorFor, open, following, held, target, prefix, url } = await setup(t, backend, { maxReleaseSnapshots: 0, settleDelay: 20 })
+    const replicator = replicatorFor()
+
+    // The first object is closed while its assignment is being published, which does not end
+    const first = open('first')
+    await replicator.activate({ path: first.path, url, prefix, token: 1, followers: following })
+    held.slowPublication = gate()
+    held.slowPrefix = prefix
+    first.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    await replicator.sync({ path: first.path })
+
+    for (let i = 0; i < 200 && held.assignments.length === 0; i++) {
+      await sleep(10)
+    }
+
+    held.failUploads = true
+    first.db.exec("INSERT INTO t (v) VALUES ('one')")
+    await rejects(replicator.release({ path: first.path }), /the replica does not answer/)
+    held.failUploads = false
+    strictEqual(replicator.unsettledAssignments, 1)
+
+    // The second one is closed with a publication which has no answer and could not be canceled
+    const other = `${prefix}-other`
+    const second = open('second')
+    await replicator.activate({ path: second.path, url, prefix: other, token: 1, followers: following })
+    held.publication = gate()
+    held.failCancel = true
+    second.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    await replicator.sync({ path: second.path })
+
+    for (let i = 0; i < 200 && held.cancelCalls === 0; i++) {
+      await sleep(10)
+    }
+
+    await replicator.release({ path: second.path })
+    strictEqual(replicator.unsettledAssignments, 2)
+
+    // Once the replica answers, the second one is canceled, with nobody asking and the first one still on its way
+    held.failCancel = false
+
+    for (let i = 0; i < 300 && replicator.unsettledAssignments > 1; i++) {
+      await sleep(10)
+    }
+
+    strictEqual(replicator.unsettledAssignments, 1)
+    strictEqual(replicator.usesAssignment(held.assignments[0]), true)
+    strictEqual(replicator.usesAssignment(held.assignments[1]), false)
+
+    // And the first one as soon as its publication ends
+    held.slowPublication.open()
+    held.slowPublication = null
+
+    for (let i = 0; i < 300 && replicator.unsettledAssignments > 0; i++) {
+      await sleep(10)
+    }
+
+    strictEqual(replicator.unsettledAssignments, 0)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+  })
+
+  test(`a cancellation which waits for a lock holds no other assignment back (${name})`, { skip }, async t => {
+    const { replicatorFor, open, following, held, prefix, url } = await setup(t, backend, { maxReleaseSnapshots: 0, settleDelay: 20, cancelLockTimeout: 200 })
+    const replicator = replicatorFor()
+    const { connection, schema, tablePrefix } = parseReplicaUrl(url)
+    const sql = postgres(connection, { onnotice () {} })
+    t.after(() => sql.end({ timeout: 1 }))
+
+    // Two objects are closed with a publication which has no answer and could not be canceled
+    const prefixes = [prefix, `${prefix}-other`]
+    held.publication = gate()
+    held.failCancel = true
+
+    for (const [index, objectPrefix] of prefixes.entries()) {
+      const { path, db } = open(`object-${index}`)
+      await replicator.activate({ path, url, prefix: objectPrefix, token: 1, followers: following })
+      db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+      await replicator.sync({ path })
+
+      for (let i = 0; i < 200 && held.cancelCalls <= index; i++) {
+        await sleep(10)
+      }
+
+      await replicator.release({ path })
+    }
+
+    strictEqual(replicator.unsettledAssignments, 2)
+
+    // The record of the first one is locked by a write which is not committed
+    const reserved = await sql.reserve()
+    await reserved`BEGIN`
+    await reserved`SELECT 1 FROM ${sql(`${schema}.${tablePrefix}_followers`)} WHERE prefix = ${prefixes[0]} FOR UPDATE`
+
+    try {
+      // The replica answers again: the second one is canceled while the first one waits for its lock
+      held.failCancel = false
+
+      for (let i = 0; i < 500 && replicator.unsettledAssignments > 1; i++) {
+        await sleep(10)
+      }
+
+      strictEqual(replicator.unsettledAssignments, 1)
+      strictEqual(replicator.usesAssignment(held.assignments[0]), true)
+      strictEqual(replicator.usesAssignment(held.assignments[1]), false)
+    } finally {
+      await reserved`ROLLBACK`
+      reserved.release()
+    }
+
+    for (let i = 0; i < 500 && replicator.unsettledAssignments > 0; i++) {
+      await sleep(10)
+    }
+
+    strictEqual(replicator.unsettledAssignments, 0)
+  })
+
+  test(`an object which is released leaves no file on its follower and no record (${name})`, { skip }, async t => {
+    const { ownerWithFollower, takeover, values, store, target, prefix } = await setup(t, backend)
+    const { replicator, path, db } = await ownerWithFollower()
+
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path })
+    await replicator.release({ path })
+
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+
+    for (let i = 0; i < 200 && (await store.entries()).length > 0; i++) {
+      await sleep(10)
+    }
+
+    deepStrictEqual(await store.entries(), [])
+    deepStrictEqual(values((await takeover()).path), ['one', 'two'])
+  })
+
+  test(`the files a follower saved are trimmed once they are uploaded (${name})`, { skip }, async t => {
+    const { ownerWithFollower, store } = await setup(t, backend)
+    const { replicator, path, db } = await ownerWithFollower()
+
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path })
+
+    for (let i = 0; i < 200 && (await store.entries())[0].files > 0; i++) {
+      await sleep(10)
+    }
+
+    const [entry] = await store.entries()
+    strictEqual(entry.files, 0)
+    strictEqual(entry.sealed, false)
+  })
+}
+
+// The answer of the follower is held for good: the takeover seals it all the same, once the append is let go
+async function takeoverAfter (held, takeover) {
+  held.appends.open()
+  held.appends = null
+  return takeover()
+}

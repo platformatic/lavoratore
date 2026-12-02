@@ -4,7 +4,8 @@ import { needsDurableObjects, resolveDurableObjectsConfig } from './durable/conf
 import { idFromName, isValidId, objectKey as objectKeyOf } from './durable/ids.js'
 import { Mover } from './durable/move.js'
 import { rebuildAlarmIndex, rebuildOwnedIndex } from './durable/rebuild.js'
-import { applyCatalog, catalogStatus, loadCatalog } from './durable/status.js'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { applyCatalog, catalogStatus, kFollowersSwitchLifetime, loadCatalog, membersWithoutFollowers, openFollowersSwitch } from './durable/status.js'
 import { loadWranglerConfig } from './wrangler.js'
 
 // Why a move was refused, see performMove()
@@ -178,6 +179,104 @@ async function rebuildIndex (logger, configFile, _args, { application, logFatalE
 
   if (!supported) {
     logger.warn(`A live member of the application "${application.id}" runs a version of Lavoratore which does not maintain the index: the objects it places are not indexed until the command runs again.`)
+  }
+}
+
+// wattpm <application>:durable-objects:followers on|off|status|pending|abandon
+async function followers (logger, configFile, args, { application, parseArgs = parseCommandArgs, logFatalError }) {
+  const config = await loadDurableObjectsConfig(application.id, configFile)
+  const { values, positionals } = parseArgs({ args, options: { store: { type: 'string' }, object: { type: 'string' } }, allowPositionals: true, strict: false })
+  const action = positionals[0] ?? 'status'
+
+  if (!config) {
+    logFatalError(logger, `The application "${application.id}" has no Durable Objects.`)
+    return
+  }
+
+  if (!['on', 'off', 'status', 'pending', 'abandon'].includes(action) || (action === 'abandon' && Boolean(values.store) === Boolean(values.object))) {
+    logFatalError(logger, `Usage: ${application.id}:durable-objects:followers on|off|status|pending, or abandon (--store <store ID> | --object <object key>)`)
+    return
+  }
+
+  if (!config.replication || config.placement.type !== 'coordinator') {
+    logFatalError(logger, 'The writes of Durable Objects are confirmed on followers with a replica and the "coordinator" placement only.')
+    return
+  }
+
+  const followersSwitch = await openFollowersSwitch(config)
+
+  try {
+    const { on, number, version } = await followersSwitch.load()
+
+    if (action === 'status') {
+      logger.info(`The confirmation of the writes of the Durable Objects of "${application.id}" on followers is ${on ? 'on' : 'off'} (switch ${number}).`)
+      return
+    }
+
+    if (!followersSwitch.supported) {
+      logFatalError(logger, 'The replica of this application does not keep the record of the followers yet: only a Postgres replica does.')
+      return
+    }
+
+    // The objects whose last writes may be on a follower and not in the replica
+    if (action === 'pending') {
+      const pending = await followersSwitch.pending()
+
+      for (const { prefix, followers: list } of pending) {
+        logger.info(`${prefix}: followed by ${list.map(follower => `${follower.member} (store ${follower.store})`).join(', ')}`)
+      }
+
+      logger.info(pending.length === 0
+        ? 'No Durable Object has writes on a follower: every confirmed write is in the replica.'
+        : `${pending.length} Durable Objects may have writes which only their follower holds. They are uploaded by their owners, or recovered when the objects are activated.`)
+      return
+    }
+
+    // A follower which is gone for good: its objects start from the replica, without what it held
+    if (action === 'abandon') {
+      const abandoned = await followersSwitch.abandon(values.store ? { store: values.store } : { prefix: values.object })
+
+      for (const prefix of abandoned) {
+        logger.warn(`${prefix}: the writes its follower held, if any, are given up.`)
+      }
+
+      logger.info(abandoned.length === 0
+        ? 'No Durable Object names this follower: nothing was given up.'
+        : `${abandoned.length} Durable Objects start from the replica from now on: the writes which were confirmed and not uploaded are lost.`)
+      return
+    }
+
+    if ((action === 'on') === on) {
+      logger.info(`The confirmation of the writes on followers is ${on ? 'on' : 'off'} already (switch ${number}).`)
+      return
+    }
+
+    if (action === 'on') {
+      // A member which does not know about followers would take an object over without the writes its follower holds
+      const missing = await membersWithoutFollowers(config, { logger })
+
+      if (missing.length > 0) {
+        logFatalError(logger, `These members do not have "confirmation": "followers" in their storage configuration, or run a version of Lavoratore without it: ${missing.join(', ')}.`)
+        return
+      }
+    }
+
+    if (!(await followersSwitch.commit({ on: action === 'on', number: number + 1 }, version))) {
+      logFatalError(logger, 'The switch of the followers was changed by another command meanwhile: nothing was written.')
+      return
+    }
+
+    if (action === 'on') {
+      logger.info(`The confirmation of the writes on followers is on (switch ${number + 1}): the members use it for the objects they activate from now on.`)
+      return
+    }
+
+    // A member which did not read the switch yet may still save a file: no copy of the switch outlives this wait
+    logger.info(`The confirmation of the writes on followers is off (switch ${number + 1}): waiting ${kFollowersSwitchLifetime / 1000} seconds, the time a member uses its copy of the switch for.`)
+    await sleep(kFollowersSwitchLifetime + 1000)
+    logger.info('No follower saves a write from now on: the writes wait for the replica. The writes the followers hold are uploaded by their owners, or recovered when their objects are activated.')
+  } finally {
+    await followersSwitch.close()
   }
 }
 
@@ -656,10 +755,31 @@ export function createCommands (id) {
   const indexCommand = `${id}:durable-objects:rebuild-index`
   const objectsCommand = `${id}:durable-objects:objects`
   const diagnoseCommand = `${id}:durable-objects:diagnose`
+  const followersCommand = `${id}:durable-objects:followers`
 
   return {
-    commands: { [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply, [moveCommand]: move, [indexCommand]: rebuildIndex, [objectsCommand]: objects, [diagnoseCommand]: diagnose },
+    commands: { [followersCommand]: followers, [command]: rebuildAlarms, [statusCommand]: status, [applyCommand]: apply, [moveCommand]: move, [indexCommand]: rebuildIndex, [objectsCommand]: objects, [diagnoseCommand]: diagnose },
     help: {
+      [followersCommand]: {
+        usage: `${followersCommand} on|off|status|pending, or ${followersCommand} abandon (--store <store ID> | --object <object key>)`,
+        description: 'Turn on or off the confirmation of the writes of the Durable Objects on followers, with the coordinator placement and a replica',
+        footer: `
+With the switch on, a member whose storage has "confirmation": "followers"
+confirms a write once another member saved it, or once it is uploaded to the
+replica, whichever comes first, and uploads it in the background. A member which
+takes an object over first recovers what the follower of its previous owner
+holds. "on" is refused while a live member cannot do that. "off" takes effect
+on every member within ten seconds, which the command waits for: from then on
+the writes wait for the replica, as without followers.
+
+"pending" lists the objects whose last writes may be on a follower and not in
+the replica yet, with the member and the store which hold them. An object whose
+owner died does not start until its follower answered. When the follower is
+gone for good, i.e. its disk is lost, "abandon" gives up what it held, for
+every object which names its store or for one object: they start from the
+replica, and the writes which were confirmed and not uploaded are lost.
+`
+      },
       [objectsCommand]: {
         usage: `${objectsCommand} --class <name> [--prefix <start of the name> | --name <object name> | --id <id>] [--in-memory] [--member <memberId>] [--offset <n>] [--limit <n>]`,
         description: 'List the Durable Objects of a class, with the Watt instance each is placed on, with the coordinator placement',

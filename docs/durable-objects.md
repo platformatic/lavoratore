@@ -514,6 +514,59 @@ Restoring a database fully before the object starts takes time proportional to i
 - When the object is evicted before every page is restored, the restore stops, and the next activation restores the database again. So does a crash: an incomplete database is never used or uploaded.
 - The paged VFS is a native library, prebuilt for Linux (glibc and musl) and macOS. Where it cannot load, on another platform or with the permission model of Node.js, which forbids SQLite extensions, databases are restored fully, with a warning. Set `replication.pagedRestore.enabled` to `false` to always restore them fully.
 
+### Confirming writes on a follower
+
+Experimental. With a Postgres replica and the `coordinator` placement, a write can be confirmed before it reaches the replica: once another Watt instance, the **follower** of the owner, saved it on its disk. The upload to the replica goes on in the background, and the turn which wrote does not wait for it.
+
+```json
+{
+  "lavoratore": {
+    "durableObjects": {
+      "storage": {
+        "path": "{PLT_DO_STORAGE_PATH}",
+        "replica": "{PLT_DO_REPLICA_URL}",
+        "confirmation": "followers"
+      }
+    }
+  }
+}
+```
+
+`"confirmation": "followers"` makes a Watt instance able to: nothing changes until the switch of the application is on, which is one setting for all its Watt instances, kept in the replica:
+
+```sh
+wattpm <application>:durable-objects:followers on
+wattpm <application>:durable-objects:followers status
+wattpm <application>:durable-objects:followers off
+```
+
+`on` is refused while a live Watt instance does not have the setting, or runs a version of Lavoratore without it: such an instance would take an object over without the writes its follower holds. `off` takes effect on every Watt instance within ten seconds, which the command waits for.
+
+How it works:
+
+- A Watt instance has one follower for all its objects, chosen among the other Watt instances which are alive, promoted and not draining. With a single Watt instance, the writes wait for the replica, as without the setting.
+- The first write of an object after its activation waits for the replica. Meanwhile its owner asks its follower, and records it in the replica. From then on a write is confirmed when the follower saved it or when it is uploaded, whichever comes first: a follower which is slow, or down, delays nothing.
+- The changes of a turn larger than `storage.followers.maxFileSize` (16 MiB) wait for the replica, as do the writes of an object whose follower already holds `storage.followers.maxPending` bytes (64 MiB) which are not uploaded.
+- When an object is evicted, moved or drained, its last changes are uploaded first, as always: nothing is left on the follower.
+- A Watt instance which takes over an object, because its owner died, first asks the follower of that owner for what it holds, uploads it, and only then restores the object. It can be the follower itself.
+- A Watt instance which is drained, or stops, takes no new object to follow, and is not `drained` until it holds nothing: the owners which use it upload what it holds, and the objects whose owner died are activated on another Watt instance. The result of the drain counts what is left as `followed`.
+
+What it trades:
+
+- Without it, a confirmed write is in the replica. With it, a confirmed write is in the replica or on the disk of the follower, until it is uploaded, usually some milliseconds later. **A write which was confirmed and not uploaded is lost when the owner and the disk of its follower are lost together**: two Watt instances on the same node which fails, or every Watt instance stopped at once without the time to drain.
+- **An object whose owner died does not start until the follower answered.** It is never started without its last writes on its own: when the follower is gone for good, i.e. a pod deleted with its disk, an operator gives up what it held.
+
+```sh
+# The objects whose last writes may be on a follower, with the member and the store which hold them
+wattpm <application>:durable-objects:followers pending
+
+# The follower is gone for good: its objects start from the replica, without what it held
+wattpm <application>:durable-objects:followers abandon --store <store ID>
+wattpm <application>:durable-objects:followers abandon --object <object key>
+```
+
+Not supported yet: an S3 replica, for which `on` is refused, and more than one follower. Before rolling back to a version of Lavoratore without followers, turn the switch off and wait until `pending` lists nothing: that version would start the objects it lists without their last writes.
+
 ### Limiting the restores
 
 A Watt instance which receives an object in use restores its database at once, and several others can send it objects together: the rebalancer, the drain of a member, a rollout. `replication.maxRestoreBytes`, in the configuration of the replication application, limits the bytes it restores at once for them. It is counted for the whole Watt instance, whatever the number of its Lavoratore applications, and there is no limit by default.

@@ -7,7 +7,8 @@ export const noopMetrics = {
   filled: noop,
   budget: noop,
   snapshotDeferred: noop,
-  releases: noop
+  releases: noop,
+  uploaded: noop
 }
 
 const seconds = start => Number(process.hrtime.bigint() - start) / 1e9
@@ -52,8 +53,17 @@ export function createMetrics (prometheus) {
     help: 'Databases of Durable Objects closed at their release without their last snapshot, as too many waited open for theirs.'
   })
 
+  const batches = metric(client.Histogram, {
+    name: 'lavoratore_do_replication_batch_files',
+    help: 'Files of the syncs of the Durable Objects uploaded to the replica in one transaction: one when few uploads run, more when they wait.',
+    buckets: [1, 2, 4, 8, 16, 32, 64]
+  })
+
   // start is a process.hrtime.bigint() value
   return {
+    uploaded (files) {
+      batches.observe(files)
+    },
     syncQueued (start) {
       queue.observe(seconds(start))
     },

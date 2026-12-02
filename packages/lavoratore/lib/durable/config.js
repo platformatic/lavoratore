@@ -64,7 +64,13 @@ function resolveReplication (storage = {}, applications) {
     throw new Error(`The Durable Objects replica must be a Postgres or S3 URL, got "${url.protocol}//…".`)
   }
 
-  return { url: storage.replica, application }
+  // Whether this member is able to confirm writes on a follower, and to follow: whether it does is the switch of the
+  // application, see DurableObjectHost.followersSwitch()
+  const followers = storage.confirmation === 'followers'
+    ? { maxFileSize: storage.followers?.maxFileSize ?? 16 * 1024 * 1024, maxPending: storage.followers?.maxPending ?? 64 * 1024 * 1024 }
+    : null
+
+  return { url: storage.replica, application, followers }
 }
 
 // The host other members reach this one at, when placement.address is not set: the first external IPv4 address,

@@ -35,7 +35,7 @@ async function isolatePostgres (t, url, id) {
   t.after(async () => {
     const sql = postgres(connection, { onnotice () {} })
 
-    for (const table of ['files', 'chunks', 'generations', 'leases', 'deletions', 'catalog']) {
+    for (const table of ['files', 'chunks', 'generations', 'leases', 'deletions', 'catalog', 'followers']) {
       await sql`DROP TABLE IF EXISTS ${sql(`${schema}.${tablePrefix}_${table}`)}`
     }
 

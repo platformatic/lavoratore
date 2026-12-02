@@ -81,8 +81,8 @@ test('replicas are stored in Postgres or S3', () => {
   const replica = url =>
     resolveDurableObjectsConfig({ application: 'app', root: '/root', wrangler: {}, options: { storage: { path: 'data', replica: url } } }).replication
 
-  deepStrictEqual(replica('postgres://user:pass@host/db'), { url: 'postgres://user:pass@host/db', application: 'lavoratore-replication' })
-  deepStrictEqual(replica('s3://bucket/prefix?region=eu-west-1'), { url: 's3://bucket/prefix?region=eu-west-1', application: 'lavoratore-replication' })
+  deepStrictEqual(replica('postgres://user:pass@host/db'), { url: 'postgres://user:pass@host/db', application: 'lavoratore-replication', followers: null })
+  deepStrictEqual(replica('s3://bucket/prefix?region=eu-west-1'), { url: 's3://bucket/prefix?region=eu-west-1', application: 'lavoratore-replication', followers: null })
 
   throws(() => replica('s3://key:secret@bucket/prefix'), /cannot contain credentials/)
   throws(() => replica('s3:///prefix'), /must contain the bucket/)

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.1.0.json",
+  "lavoratore": {
+    "durableObjects": {
+      "storage": {
+        "path": "{PLT_TESTS_DO_STORAGE}",
+        "replica": "{PLT_TESTS_REPLICA_URL}",
+        "confirmation": "followers"
+      },
+      "placement": {
+        "type": "coordinator",
+        "redis": "{PLT_TESTS_VALKEY_URL}",
+        "keyPrefix": "{PLT_TESTS_KEY_PREFIX}",
+        "memberId": "{PLT_TESTS_MEMBER_ID}",
+        "address": "ws://127.0.0.1:{PLT_TESTS_DO_PORT}",
+        "listen": {
+          "host": "127.0.0.1",
+          "port": "{PLT_TESTS_DO_PORT}"
+        },
+        "strategy": "round-robin",
+        "ttl": 10,
+        "leaseTtl": 5000,
+        "drainTimeout": "{PLT_TESTS_DRAIN_TIMEOUT}",
+        "promoted": "{PLT_TESTS_PROMOTED}",
+        "rebalance": {
+          "enabled": "{PLT_TESTS_REBALANCE}",
+          "interval": "{PLT_TESTS_REBALANCE_INTERVAL}",
+          "activeObjects": "{PLT_TESTS_REBALANCE_ACTIVE_OBJECTS}",
+          "policy": "{PLT_TESTS_REBALANCE_POLICY}"
+        }
+      },
+      "idleTimeout": "{PLT_TESTS_IDLE_TIMEOUT}"
+    }
+  }
+}

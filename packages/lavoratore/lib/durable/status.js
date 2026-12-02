@@ -26,6 +26,63 @@ async function importFromProject (specifier) {
   }
 }
 
+// How long a member uses its copy of the switch of the followers before it reads it again, see FollowerSwitch in
+// @platformatic/lavoratore-replication: turning the switch off takes effect everywhere once this time has passed
+export const kFollowersSwitchLifetime = 10000
+
+// The switch which tells whether the owners of the application may confirm their writes on followers, kept next to
+// the catalog in the replica: { load(), commit({ on, number }, version), supported, close() }. load() resolves to
+// { on, number, version }. See docs/design/follower-writes.md.
+export async function openFollowersSwitch (config) {
+  const { application, replication } = config
+  let createTarget
+
+  try {
+    ;({ createTarget } = await importFromProject('@platformatic/lavoratore-replication/lib/targets.js'))
+  } catch {
+    throw new Error('The switch of the followers is stored in the replica: install @platformatic/lavoratore-replication to reach it.')
+  }
+
+  const target = createTarget(replication.url)
+  await target.init({ verify: false })
+  const key = `${application}:followers`
+
+  return {
+    supported: target.supportsFollowers === true,
+    async load () {
+      const { document, version } = await target.loadCatalog(key)
+      return { on: document?.on === true, number: document?.revision ?? 0, version }
+    },
+    commit: ({ on, number }, version) => target.commitCatalog(key, { on, revision: number }, version),
+    // The objects whose last writes may be on a follower, and giving them up: see PostgresTarget
+    pending: async () => (await target.pendingFollowers()).filter(record => record.prefix.startsWith(`${application}/`)),
+    abandon: options => target.abandonFollowers({ ...options, application }),
+    close: () => target.close()
+  }
+}
+
+// The live members of the application which cannot recover the writes a follower holds, or follow
+export async function membersWithoutFollowers (config, { logger = silentLogger } = {}) {
+  const { application, placement } = config
+  const registry = new ValkeyRegistry({ url: placement.redis, keyPrefix: placement.keyPrefix, application, strategy: placement.strategy, commandTimeout: 10000, logger })
+
+  try {
+    const missing = []
+
+    for (const { memberId } of await registry.listLiveMembers()) {
+      const member = await registry.getMember(memberId)
+
+      if (member !== null && !member.features.includes('followers')) {
+        missing.push(memberId)
+      }
+    }
+
+    return missing
+  } finally {
+    await registry.close()
+  }
+}
+
 // The catalog of the namespaces, where the hosts store it: { load(), commit(document, version), close(), name }
 export async function openCatalogStore (config, { logger = silentLogger } = {}) {
   const { application, placement, storagePath, replication } = config
