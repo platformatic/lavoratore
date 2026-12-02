@@ -99,6 +99,16 @@ test('replicas are stored in Postgres or S3', () => {
   throws(() => withApplications(['app', 'lavoratore-replication'], 'replicas'), /needs the application "replicas"/)
 })
 
+test('SQLite synchronous mode defaults to NORMAL with a replica and FULL without one', () => {
+  const synchronous = storage => resolveDurableObjectsConfig({ application: 'app', root: '/root', wrangler: {}, options: { storage } }).storageSynchronous
+  const replica = 'postgres://host/db'
+
+  strictEqual(synchronous(), 'FULL')
+  strictEqual(synchronous({ replica }), 'NORMAL')
+  strictEqual(synchronous({ replica, synchronous: 'FULL' }), 'FULL')
+  throws(() => synchronous({ synchronous: 'NORMAL' }), /requires the "storage.replica" option/)
+})
+
 test('the configuration merges Wrangler and the application configuration', () => {
   const config = resolveDurableObjectsConfig({
     application: 'app',

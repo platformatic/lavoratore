@@ -3183,13 +3183,14 @@ export class DurableObjectHost {
       const path = this.#databasePath(record, id)
       // The URI to open the database with, when it is restored page by page
       let uri = null
+      let synchronous = 'FULL'
 
       if (this.#replication) {
-        ;({ token, uri } = await this.#activateReplica(instance, path, token, reservation))
+        ;({ token, uri, synchronous } = await this.#activateReplica(instance, path, token, reservation))
       }
 
       try {
-        await instance.start(path, token, uri)
+        await instance.start(path, token, uri, synchronous)
       } catch (err) {
         // The database has a newer token than the registry, which can only happen if the registry lost data, since
         // this thread holds the lease
@@ -3200,7 +3201,7 @@ export class DurableObjectHost {
         }
 
         this.#logger.warn({ objectKey: key }, 'The fencing token of a Durable Object was behind its database. The registry might have lost data.')
-        await instance.start(path, raised, uri)
+        await instance.start(path, raised, uri, synchronous)
       }
 
       // Rebuild the alarm index entry if it was lost, or left behind by an update which failed
@@ -3270,13 +3271,15 @@ export class DurableObjectHost {
     const { objectKey, record } = instance
 
     try {
-      const { restored, paged = false, uri = null } = await this.#replication.activate({ objectKey, path, token, reservation })
+      const { restored, paged = false, uri = null, supportsNormal } = await this.#replication.activate({ objectKey, path, token, reservation })
 
       if (restored) {
         this.#metrics.restored(record.className, paged)
       }
 
-      return { token, uri }
+      // An older replication application can reuse a local copy after a restart without checking its WAL.
+      const synchronous = supportsNormal === true ? this.#config.storageSynchronous : 'FULL'
+      return { token, uri, synchronous }
     } catch (err) {
       const raised = err.generation === undefined ? null : await this.#registry.raiseFence(objectKey, this.#owner, err.generation + 1)
 

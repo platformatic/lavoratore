@@ -5,7 +5,7 @@ import { deepStrictEqual, ok, rejects, strictEqual, throws } from 'node:assert'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -287,6 +287,38 @@ for (const backend of backends) {
     strictEqual(count(open('local').db), 2)
   })
 
+  test(`a restarted replication worker restores acknowledged writes lost from the local WAL (${name})`, { skip }, async t => {
+    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend)
+    const { path, db } = open('local')
+    const activation = { path, url, prefix, token: 1 }
+
+    db.exec('PRAGMA synchronous = NORMAL')
+    await replicator.activate(activation)
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)')
+    const { checkpoint } = await replicator.sync({ path, checkpoint: true })
+    strictEqual(runCheckpoint(db, checkpoint, 'TRUNCATE'), true)
+    const checkpointed = await readFile(path)
+
+    db.exec('INSERT INTO t VALUES (2)')
+    strictEqual((await replicator.sync({ path })).txid, '2')
+    strictEqual(count(db), 2)
+
+    // Closing SQLite would checkpoint the acknowledged write. Restore the earlier database image and discard the
+    // WAL, leaving the generation and cached TXID intact, to model a power loss before checkpointing.
+    await replicator.close()
+    db.close()
+    await writeFile(path, checkpointed)
+    await rm(`${path}-wal`, { force: true })
+    await rm(`${path}-shm`, { force: true })
+    const stale = open('local').db
+    strictEqual(count(stale), 1)
+    stale.close()
+
+    const restarted = replicatorFor()
+    deepStrictEqual(await restarted.activate(activation), { restored: true, paged: false, uri: null, txid: '2' })
+    strictEqual(count(open('local').db), 2)
+  })
+
   test(`databases are snapshotted, with retention by default only with Postgres (${name})`, { skip }, async t => {
     const { replicator, replicatorFor, open, replica, url, prefix } = await setup(t, backend, { snapshotTxids: 3 })
 
@@ -346,9 +378,9 @@ for (const backend of backends) {
     await replicator.close()
     deepStrictEqual(await snapshots(replica, prefix), [['1', '2']])
 
-    // With no changes since the last snapshot, nothing is snapshotted again
+    // A restarted replication worker restores the database. With no subsequent changes it does not snapshot again.
     const again = replicatorFor()
-    deepStrictEqual(await again.activate({ path: first.path, url, prefix, token: 2 }), { restored: false, paged: false, uri: null, txid: '2' })
+    deepStrictEqual(await again.activate({ path: first.path, url, prefix, token: 2 }), { restored: true, paged: false, uri: null, txid: '2' })
     await again.release({ path: first.path })
     await again.close()
     deepStrictEqual(await snapshots(replica, prefix), [['1', '2']])

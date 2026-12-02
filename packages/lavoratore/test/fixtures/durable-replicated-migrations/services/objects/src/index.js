@@ -15,6 +15,10 @@ class Counter extends DurableObject {
     return { value, other: result.value }
   }
 
+  synchronous () {
+    return this.ctx.storage.sql.exec('SELECT synchronous FROM pragma_synchronous').one()
+  }
+
   // Writes 100 KiB of random data
   fill () {
     const count = (this.ctx.storage.kv.get('count') ?? 0) + 1
@@ -41,7 +45,7 @@ export default {
     const [, kind, name, action = 'increment'] = new URL(request.url).pathname.split('/')
     const binding = env[kind.toUpperCase()]
 
-    if (!binding || !['increment', 'fill', 'digest', 'relay'].includes(action)) {
+    if (!binding || !['increment', 'fill', 'digest', 'relay', 'synchronous'].includes(action)) {
       return new Response('Not Found', { status: 404 })
     }
 

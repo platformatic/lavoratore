@@ -389,6 +389,12 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
   const secret = options.secret
   const keys = new Map()
   const replication = resolveReplication(options.storage, applications)
+  const storageSynchronous = options.storage?.synchronous ?? (replication ? 'NORMAL' : 'FULL')
+
+  if (storageSynchronous === 'NORMAL' && !replication) {
+    throw new Error('The "NORMAL" SQLite synchronous mode of Durable Objects requires the "storage.replica" option.')
+  }
+
   // What whoever runs the deployment told about it, see readDeploymentContext()
   const deployment = readDeploymentContext(env)
   const placement = resolvePlacement(options.placement, replication !== null, applications, deployment.context)
@@ -404,6 +410,7 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
     declaration,
     catalogRefreshInterval: options.catalogRefreshInterval ?? 10000,
     storagePath: resolve(root, options.storage?.path ?? defaultStoragePath),
+    storageSynchronous,
     idleTimeout: options.idleTimeout ?? 70000,
     limits: resolveLimits(options.limits),
     // The objects each thread keeps in memory, see memory.js: null disables the cap on their number, or the eviction

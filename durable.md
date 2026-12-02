@@ -441,7 +441,7 @@ Each object gets one SQLite database, opened with the built-in `node:sqlite` (`D
   <application>/<namespaceKeyId>/<id[0:2]>/<id>.sqlite
 ```
 
-Pragmas: `journal_mode=WAL`, `synchronous=FULL` (the output gate relies on commits being durable), `foreign_keys=ON`.
+Pragmas: `journal_mode=WAL`, `foreign_keys=ON`, and `synchronous=FULL` for local storage (the output gate relies on locally durable commits). With replicated storage, `storage.synchronous` defaults to `NORMAL` and can be set to `FULL`.
 
 Reserved tables, following Cloudflare's reserved `_cf_` prefix:
 
@@ -502,7 +502,7 @@ sqlite-js-stream reads a database's `-wal` file directly, turns the committed pa
 
 **Write path.** For each committed turn ([§9.3](#93-write-coalescing)):
 
-1. The implicit transaction commits locally (fsync), as with local storage.
+1. The implicit transaction commits to the local WAL. `NORMAL` skips the per-commit WAL sync; `FULL` still performs it.
 2. The host asks the replication thread of the pod to `sync()` the object. The replication thread builds the LTX file from the WAL and uploads it as a fenced write (below).
 3. The output gate opens when the upload is acknowledged. RPC results, `fetch` responses, outgoing `fetch()` calls and calls to other objects and service bindings made after that turn are released only then, so every acknowledged write is in the replica. `ctx.storage.sync()` resolves at the same point.
 
