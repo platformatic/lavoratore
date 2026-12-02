@@ -41,6 +41,18 @@ async function createStorage (t, options = {}) {
   return { storage, events, dir }
 }
 
+test('only replicated storage can use SQLite synchronous NORMAL', async t => {
+  for (const [options, expected] of [
+    [{}, 2],
+    [{ synchronous: 'NORMAL' }, 2],
+    [{ replicated: true, synchronous: 'FULL' }, 2],
+    [{ replicated: true, synchronous: 'NORMAL' }, 1]
+  ]) {
+    const { storage } = await createStorage(t, options)
+    strictEqual(storage.sql.exec('SELECT synchronous FROM pragma_synchronous').one().synchronous, expected)
+  }
+})
+
 test('sql.exec returns cursors', async t => {
   const { storage } = await createStorage(t)
   const { sql } = storage

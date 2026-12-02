@@ -72,6 +72,11 @@ export const durableObjects = {
             'The URL every object is replicated to: a Postgres URL, i.e. "postgres://user:password@host/database", whose "schema" and "tablePrefix" query parameters set where the tables are created, or an S3 URL, i.e. "s3://bucket/prefix", whose "region", "endpoint" and "forcePathStyle" query parameters configure S3-compatible stores. S3 credentials come from the standard AWS environment variables, files and roles. Requires the replication application.',
           type: 'string'
         },
+        synchronous: {
+          description: 'SQLite synchronous mode for object databases. Defaults to "NORMAL" with "storage.replica" and "FULL" otherwise. "NORMAL" requires a replica.',
+          type: 'string',
+          enum: ['FULL', 'NORMAL']
+        },
         replication: {
           description: 'The ID of the application running @platformatic/lavoratore-replication.',
           type: 'string',

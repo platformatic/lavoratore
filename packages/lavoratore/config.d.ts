@@ -1263,6 +1263,10 @@ export interface PlatformaticLavoratoreConfig {
          */
         replica?: string;
         /**
+         * SQLite synchronous mode for object databases. Defaults to "NORMAL" with "storage.replica" and "FULL" otherwise. "NORMAL" requires a replica.
+         */
+        synchronous?: "FULL" | "NORMAL";
+        /**
          * The ID of the application running @platformatic/lavoratore-replication.
          */
         replication?: string;

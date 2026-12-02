@@ -1,5 +1,6 @@
 import { Replica } from '@platformatic/sqlite-js-stream'
 import { databaseUri } from '@platformatic/sqlite-js-stream-paged-vfs'
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -27,19 +28,19 @@ function inactive (path) {
   return error
 }
 
-// The generation the local copy of a database was last activated under, kept next to it. A copy whose position matches
-// the replica can still differ from it: an owner whose upload of a transaction failed, then another owner which
-// restored the replica and uploaded a different transaction with the same number. The copy is current only when no
-// other generation registered on the replica since the one recorded here.
+// The local activation records the fencing generation and the replication worker that checked the copy. A matching
+// TXID and generation aren't enough after a crash: the LTX may have survived on the replica while the local WAL did
+// not. A new worker restores the copy before it can be reused. Legacy records contain only the generation.
 function generationPath (path) {
   return `${path}-generation`
 }
 
-async function readGeneration (path) {
+async function readActivation (path) {
   try {
-    return BigInt((await readFile(generationPath(path), 'utf8')).trim())
+    const [session, generation] = (await readFile(generationPath(path), 'utf8')).trim().split('\n')
+    return generation === undefined ? { generation: BigInt(session), session: null } : { generation: BigInt(generation), session }
   } catch {
-    return null
+    return { generation: null, session: null }
   }
 }
 
@@ -66,6 +67,7 @@ async function readGeneration (path) {
 // other pages are restored in the background. Until then, the database is not snapshotted, which would read every
 // page. Releasing it stops the restore: the next activation restores it again.
 export class Replicator {
+  #session = randomUUID()
   #targets
   #databases
   #chains
@@ -135,10 +137,9 @@ export class Replicator {
     return this.#budget.cancel(id)
   }
 
-  // Prepares a database for its new owner, restoring it from the replica unless the local copy is current: at the
-  // position of the replica, and activated under the last generation registered on it. Returns whether the database
-  // was restored, whether page by page, the URI the owner must open it with (that of the paged VFS when restored page
-  // by page, or null for the path) and the TXID of the replica.
+  // Prepares a database for its new owner, restoring it from the replica unless it was last activated by this worker
+  // under the last registered generation and is at the replica's position. Returns whether the database was restored,
+  // whether page by page, its paged VFS URI (or null for the path) and the TXID of the replica.
   //
   // The activation is counted in the budget of the restores before anything is read, as one of unknown size, unless
   // it carries the reservation of a move, which gave its size: with a reservation which expired, it fails. It is
@@ -169,9 +170,9 @@ export class Replicator {
       // its counters, cannot both register it: the second one is refused, like a lower token, and the host raises its
       // token past the generation. Only the owner which claimed the generation registers it again, when its object
       // wakes from hibernation.
-      const activated = await readGeneration(path)
+      const activated = await readActivation(path)
       const generation = BigInt(token)
-      const registered = activated === generation ? await target.readGeneration(prefix) : await target.claimGeneration(prefix, generation)
+      const registered = activated.generation === generation ? await target.readGeneration(prefix) : await target.claimGeneration(prefix, generation)
 
       // Registering first means that no former owner can upload anything the restore below would miss. With S3, it
       // also records the fence which hides the later uploads of former owners, before resolving.
@@ -199,7 +200,7 @@ export class Replicator {
           replica.close()
           await rm(`${path}-litestream`, { recursive: true, force: true })
         }
-      } else if (!existsSync(path) || (await replica.localPos()) !== remote || registered === null || activated !== registered) {
+      } else if (activated.session !== this.#session || registered === null || activated.generation !== registered || !existsSync(path) || (await replica.localPos()) !== remote) {
         // A database a paged restore did not complete has no local position, so it is restored again
         replica.close()
         let size
@@ -218,7 +219,7 @@ export class Replicator {
       try {
         // The folder of a new database does not exist yet
         await mkdir(dirname(path), { recursive: true })
-        await writeFile(generationPath(path), String(token))
+        await writeFile(generationPath(path), `${this.#session}\n${generation}`)
       } catch (err) {
         // Nobody will open the database: the restore in the background is stopped, as when a database is released
         if (filled !== null) {

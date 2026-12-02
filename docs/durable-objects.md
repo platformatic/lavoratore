@@ -356,7 +356,7 @@ Without it, every thread of the application refreshes the record, with an estima
 
 ## Storage
 
-Each object has its own SQLite database in `<storage.path>/<application>/<namespace>/`, opened with `node:sqlite` in WAL mode with `synchronous=FULL`.
+Each object has its own SQLite database in `<storage.path>/<application>/<namespace>/`, opened with `node:sqlite` in WAL mode. Local-only databases use `synchronous=FULL`; see [replication](#replication) for the replicated setting.
 
 - `ctx.storage.sql.exec()` returns a cursor with `toArray()`, `one()`, `raw()`, `columnNames`, `rowsRead` and `rowsWritten`. Scripts with multiple statements are supported, and bindings apply to the last statement. Transaction statements and the `_cf_` and `_plt_` tables are rejected.
 - `ctx.storage.kv` is the synchronous key-value API, and `ctx.storage.get()`, `put()`, `delete()`, `deleteAll()` and `list()` are the asynchronous one. Both use the same data, and values are serialized with the structured clone algorithm.
@@ -492,7 +492,8 @@ where `replication/watt.json` is:
 All the `replication` options are optional.
 
 - The changes of each turn are uploaded before the output gate opens: results, `fetch()` requests, calls to other objects and service bindings, and `ctx.storage.sync()` wait for them, so every acknowledged write is in the replica. Turns committed while an upload is in progress are uploaded together by the next one.
-- When an object is activated, the database is restored from the replica unless the local copy is current: at the position of the replica, and last activated under the generation registered on the replica. A copy whose last upload failed, while another owner restored the replica and wrote to it, can be at the same position with other contents: it is restored, not reused. Large databases are restored page by page: see [restoring large objects](#restoring-large-objects).
+- `storage.synchronous` defaults to `NORMAL` with a replica. This skips the local WAL sync on each commit; the replica acknowledgment is the durability guarantee. Set it to `FULL` to sync the local WAL on each commit as well. Without a replica, only `FULL` is allowed. During a rolling upgrade the host uses `FULL` until the replication application supports recovery with `NORMAL`.
+- When an object is activated, the database is restored unless its local copy is at the replica's position and was last activated by the same replication worker under the last registered generation. After a replication worker restart, the cached position alone cannot tell whether the WAL survived a crash. Large databases are restored page by page: see [restoring large objects](#restoring-large-objects). If downgrading the replication application after using `NORMAL`, discard the local object database cache first so the older version restores from the replica.
 - The lease token of the owner is the generation of the replica. A new owner registers it before restoring the object, and the uploads of a former owner fail afterwards: the former owner is reset, and nothing it did after losing the lease is acknowledged. Postgres rejects them; S3 hides them from restores and the former owner learns it right after uploading.
 - The WAL is checkpointed once it is larger than 4 MiB, after a replication covering all of it. The next uploads continue from the new WAL, so they only hold the changes.
 - `placement.orphanPolicy` defaults to `restore`: the objects of a dead member move to another member, which restores them.

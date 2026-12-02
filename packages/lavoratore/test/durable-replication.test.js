@@ -196,6 +196,15 @@ for (const backend of backends) {
     await again.runtime.close()
   })
 
+  test(`replicated Durable Objects run with SQLite synchronous NORMAL by default (${name})`, { skip: backend.skip }, async t => {
+    process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `synchronous-${randomUUID()}`)
+
+    const { start } = migrationsRuntime(t)
+    const { runtime, json } = await start('v1')
+    deepStrictEqual(await json('/counter/a/synchronous'), { synchronous: 1 })
+    await runtime.close()
+  })
+
   test(`calls between Durable Objects wait for the output gate with replicated storage (${name})`, { skip: skipLocal }, async t => {
     process.env.PLT_TESTS_REPLICA_URL = await backend.isolate(t, backend.url, `gates-${randomUUID()}`)
 

@@ -104,7 +104,7 @@ export class ObjectStorage {
   // for a database the replication application restores page by page. A query then waits for the pages it reads which
   // are not restored yet, blocking the thread for a round trip to the replica; one that cannot get them fails, which
   // resets the instance.
-  constructor ({ path, uri = null, token, objectKey, sql = true, replicated = false, limits = defaultLimits, hooks = {} }) {
+  constructor ({ path, uri = null, token, objectKey, sql = true, replicated = false, synchronous = 'FULL', limits = defaultLimits, hooks = {} }) {
     mkdirSync(dirname(path), { recursive: true })
 
     this.#path = path
@@ -132,9 +132,8 @@ export class ObjectStorage {
     this.#db = new DatabaseSync(uri ?? path)
 
     try {
-      this.#db.exec(
-        'PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1000;'
-      )
+      const mode = replicated && synchronous === 'NORMAL' ? 'NORMAL' : 'FULL'
+      this.#db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = ${mode}; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1000;`)
 
       if (replicated) {
         this.#db.exec('PRAGMA wal_autocheckpoint = 0')

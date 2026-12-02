@@ -70,7 +70,7 @@ export class ReplicationCapability extends BaseCapability {
     }
 
     getMessaging().handle({
-      activate: handle(message => replicator.activate(message)),
+      activate: handle(async message => ({ ...await replicator.activate(message), supportsNormal: true })),
       // The restores the moves of objects to this Watt instance ask for, see RestoreBudget
       reserve: handle(message => replicator.reserve(message)),
       renewReservation: handle(message => replicator.renewReservation(message)),
