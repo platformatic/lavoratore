@@ -1270,6 +1270,23 @@ export interface PlatformaticLavoratoreConfig {
          * The ID of the application running @platformatic/lavoratore-replication.
          */
         replication?: string;
+        /**
+         * What confirms a write of a replicated object. "replica": its upload to the replica. "followers": another member which saved it, or its upload, whichever comes first; the uploads go on in the background, and the next owner of an object recovers what its follower holds. It needs the "coordinator" placement, a Postgres replica, and the switch of the application to be on, see the "durable-objects:followers" command. Experimental: a member which is removed while it follows leaves objects which cannot start.
+         */
+        confirmation?: "replica" | "followers";
+        /**
+         * The limits of the confirmation of the writes on a follower.
+         */
+        followers?: {
+          /**
+           * The largest changes of a turn, in bytes, which are sent to the follower: larger ones wait for the replica.
+           */
+          maxFileSize?: number;
+          /**
+           * The changes of one object, in bytes, its follower holds while they are not uploaded: past it, the writes wait for the replica.
+           */
+          maxPending?: number;
+        };
       };
       placement?: {
         /**

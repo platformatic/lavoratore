@@ -26,9 +26,12 @@ export class Replication {
   //
   // reservation is the one of the move which brought the object here, see reserve(): the activation fails, without
   // restoring anything, when it expired.
-  async activate ({ objectKey, path, token, reservation = null }) {
+  //
+  // followers tells that the owner may confirm its writes on a follower, see Replicator.activate(), and application is
+  // the Lavoratore application the replication application reaches the members through.
+  async activate ({ objectKey, path, token, reservation = null, followers = null, application = null }) {
     try {
-      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token), ...(reservation === null ? {} : { reservation }) })
+      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token), ...(reservation === null ? {} : { reservation }), ...(followers === null ? {} : { followers }), ...(application === null ? {} : { application }) })
     } catch (err) {
       if (err.code === kReservationExpired) {
         const error = new Error(err.message)
@@ -52,6 +55,33 @@ export class Replication {
 
       throw this.#unavailable(err, `Cannot restore the Durable Object "${objectKey}"`, true)
     }
+  }
+
+  // A call to this Watt instance as a follower, served by the store of its replication application: see FollowerStore.
+  // path is where the store is, and application the one whose switch allows followers.
+  async follower (method, { path, application, request = undefined, ...rest }) {
+    try {
+      return await this.#send(`follower:${method}`, { path, url: this.#url, application, ...(request === undefined ? {} : { request }), ...rest })
+    } catch (err) {
+      if (err.message?.includes('No workers available') || String(err.code).endsWith('_HANDLER_NOT_FOUND')) {
+        throw this.#unavailable(err, 'This member cannot follow Durable Objects', true)
+      }
+
+      throw err
+    }
+  }
+
+  // The switch which tells whether the owners of an application may use followers, as { on, number }, kept next to
+  // the catalog. It is off until the command turns it on.
+  async loadFollowersSwitch (application) {
+    const { document, version } = await this.#send('loadCatalog', { url: this.#url, application: `${application}:followers` })
+    return { on: document?.on === true, number: document?.revision ?? 0, version }
+  }
+
+  // Turns the switch on or off, unless another writer changed it meanwhile: returns whether it was written
+  async commitFollowersSwitch (application, { on, number, version }) {
+    const result = await this.#send('commitCatalog', { url: this.#url, application: `${application}:followers`, document: { on, revision: number }, version })
+    return result.committed
   }
 
   // Resolves to a checkpoint token, with checkpoint, or null

@@ -1,0 +1,6 @@
+{
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.1.0.json",
+  "replication": {
+    "maxRestoreBytes": "{PLT_TESTS_MAX_RESTORE_BYTES}"
+  }
+}

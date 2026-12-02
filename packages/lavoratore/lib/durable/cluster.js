@@ -76,6 +76,12 @@ class MemberGateway extends RpcTarget {
     return this.#node.handle(this.#session, router => router.cancelReservation(this.#node.application, id))
   }
 
+  // A call of an owner to this member as its follower, or of a member which takes over an object it followed: see
+  // FollowerStore, in @platformatic/lavoratore-replication
+  follower (method, request) {
+    return this.#node.handle(this.#session, router => router.follower(this.#node.application, method, request))
+  }
+
   // The leases held and the evictions, uploads and moves in flight in the threads of this member, for its drain
   pending () {
     return this.#node.handle(this.#session, router => router.pending(this.#node.application))
@@ -324,6 +330,11 @@ export class ClusterNode {
 
   pending (member) {
     return this.#send(member, 'pending', gateway => gateway.pending())
+  }
+
+  // Asks a member which follows the objects of this one, see MemberGateway.follower()
+  follower (member, method, request) {
+    return this.#send(member, 'follower', gateway => gateway.follower(method, request))
   }
 
   // Asks a member to move objects of a namespace to another member, for the rebalancer, which holds the claim as owner

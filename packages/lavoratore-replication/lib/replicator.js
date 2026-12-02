@@ -4,12 +4,28 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { RestoreBudget } from './budget.js'
+import { Following } from './following.js'
 import { noopMetrics } from './metrics.js'
-import { createTarget, kGenerationSuperseded } from './targets.js'
+import { createTarget, kGenerationSuperseded, tombstoneGeneration } from './targets.js'
 
 export { defaultTablePrefix, kGenerationSuperseded, parseReplicaUrl } from './targets.js'
 export const kNamespaceDeleted = 'PLT_LAVORATORE_NAMESPACE_DELETED'
+export const kFollowersUnavailable = 'PLT_LAVORATORE_FOLLOWERS_UNAVAILABLE'
+export const kFollowersGap = 'PLT_LAVORATORE_FOLLOWERS_GAP'
+
+function followersUnavailable (prefix) {
+  const error = new Error(`The last writes of the Durable Object "${prefix}" are on a follower which does not answer: the object cannot start without them.`)
+  error.code = kFollowersUnavailable
+  return error
+}
+
+function followersGap (prefix, position, txid) {
+  const error = new Error(`The files a follower holds for the Durable Object "${prefix}" start at the transaction ${txid}, and its replica ends at ${position}: they cannot be applied.`)
+  error.code = kFollowersGap
+  return error
+}
 
 function namespaceDeleted (prefix) {
   const error = new Error(`The Durable Object namespace "${prefix}" was deleted.`)
@@ -21,6 +37,9 @@ function namespaceDeleted (prefix) {
 function namespacePrefix (prefix) {
   return prefix.split('/').slice(0, 2).join('/') + '/'
 }
+
+// The longest wait between two rounds which settle the assignments closed databases left, see #settleLater()
+const maxSettleDelay = 60000
 
 function inactive (path) {
   const error = new Error(`The database "${path}" is not being replicated.`)
@@ -68,7 +87,15 @@ async function readActivation (path) {
 // page. Releasing it stops the restore: the next activation restores it again.
 export class Replicator {
   #session = randomUUID()
+  #closed = false
+  #settleDelay
+  #cancelLockTimeout
+  #settlingAll = null
+  // The assignments of closed databases which are not settled, see #closeDatabase(): assignment -> { settle, settling }
+  #unsettled = new Map()
   #targets
+  #followers
+  #batchUploads
   #databases
   #chains
   #maintenance
@@ -93,7 +120,14 @@ export class Replicator {
   // maxRestoreBytes limits the restores the moves of objects to this Watt instance ask for, see RestoreBudget: without
   // it they are counted and not limited. budget is replaceable, for the tests.
   // maxReleaseSnapshots is the number of released databases which may wait open for their last snapshot
-  constructor ({ maxReleaseSnapshots = 100, snapshotTxids = 1000, snapshotInterval = 86400000, retention, pagedRestore = {}, maxRestoreBytes = null, budget = null, logger, metrics = noopMetrics, createTarget: create = createTarget }) {
+  // followers reaches the members which follow the owners of this Watt instance, see docs/design/follower-writes.md:
+  // seal({ member, objectKey, token }) resolves to { store, entries } and forget({ member, objectKey, assignment })
+  // to nothing. Without it, the Watt instance knows nothing of followers and recovers nothing from them.
+  constructor ({ maxReleaseSnapshots = 100, snapshotTxids = 1000, snapshotInterval = 86400000, retention, pagedRestore = {}, maxRestoreBytes = null, budget = null, logger, metrics = noopMetrics, createTarget: create = createTarget, followers = null, batchUploads = true, settleDelay = 1000, cancelLockTimeout = 5000 }) {
+    this.#settleDelay = settleDelay
+    this.#cancelLockTimeout = cancelLockTimeout
+    this.#followers = followers
+    this.#batchUploads = batchUploads
     this.#targets = new Map()
     this.#databases = new Map()
     this.#chains = new Map()
@@ -144,7 +178,12 @@ export class Replicator {
   // The activation is counted in the budget of the restores before anything is read, as one of unknown size, unless
   // it carries the reservation of a move, which gave its size: with a reservation which expired, it fails. It is
   // counted until its restore ends, the one in the background included, or until it is known that nothing is restored.
-  activate ({ path, url, prefix, token, reservation = null }) {
+  //
+  // followers tells that the owner may confirm its writes on a follower, as { member, switchNumber, owner,
+  // maxFileSize, maxPending }: the member to ask, null when there is none, the number of the switch which allows it,
+  // and the process of the owner. The record it publishes its follower in is created with the generation. Whatever
+  // it says, a record which names followers is recovered from first: see #recover().
+  activate ({ path, url, prefix, token, reservation = null, followers = false, application = null }) {
     let restore
 
     try {
@@ -172,7 +211,9 @@ export class Replicator {
       // wakes from hibernation.
       const activated = await readActivation(path)
       const generation = BigInt(token)
-      const registered = activated.generation === generation ? await target.readGeneration(prefix) : await target.claimGeneration(prefix, generation)
+      const registered = activated.generation === generation
+        ? await target.readGeneration(prefix)
+        : await target.claimGeneration(prefix, generation, { followers: Boolean(followers) && this.#followers !== null && target.supportsFollowers })
 
       // Registering first means that no former owner can upload anything the restore below would miss. With S3, it
       // also records the fence which hides the later uploads of former owners, before resolving.
@@ -185,8 +226,19 @@ export class Replicator {
         throw namespaceDeleted(namespacePrefix(prefix))
       }
 
-      const replica = new Replica(path, client)
-      const remote = await replica.calcPos()
+      // With a follower, the files of the syncs go to it while they are uploaded: see Following
+      const following = followers && this.#followers !== null && target.supportsFollowers
+        // The owner of its assignments is this replication worker, in the process the host named: see session
+        ? new Following({ client, target, prefix, generation, followers: this.#followers, application, logger: this.#logger, cancelLockTimeout: this.#cancelLockTimeout, ...followers, owner: { ...followers.owner, session: this.#session } })
+        : null
+      const replica = new Replica(path, following?.client ?? client)
+      let remote = await replica.calcPos()
+
+      // The previous owner may have confirmed writes which only its follower has: they are uploaded before anything
+      // is restored
+      if (this.#followers !== null && target.supportsFollowers) {
+        remote = await this.#recover({ target, client, prefix, generation, remote, application })
+      }
       // Before the restore, so that activating a database restored page by page does not wait for one more request
       // while its pages are restored
       const snapshot = await replica.maxLTXFileInfo(9)
@@ -239,7 +291,8 @@ export class Replicator {
         maintaining: false,
         released: false,
         awaitingSnapshot: false,
-        filling: filled !== null
+        filling: filled !== null,
+        following
       })
 
       if (filled !== null) {
@@ -276,6 +329,211 @@ export class Replicator {
 
       throw err
     })
+  }
+
+  // What a follower asks the replica before it accepts an assignment, see FollowerStore: whether the token is the
+  // generation registered for the object, and the deletions of its namespace
+  async inspectFollowed ({ url, objectKey, token }) {
+    const target = await this.#getTarget(url)
+
+    if (!target.supportsFollowers) {
+      return { registered: false, deleting: false, tombstone: false, deletions: [] }
+    }
+
+    // The generation and the assignment come from one statement: the cleanup decides from the two together
+    const [{ generation, assignment }, { tags, deleting }] = await Promise.all([target.inspectFollowers(objectKey), target.deletions(namespacePrefix(objectKey))])
+
+    return {
+      registered: generation !== null && generation === BigInt(token),
+      deleting,
+      tombstone: generation === tombstoneGeneration,
+      deletions: tags,
+      // For the cleanup of the entries: the generation of the replica, and the assignment its record names
+      generation: generation === null ? null : generation.toString(),
+      assignment
+    }
+  }
+
+  // Whether an owner of this Watt instance uses an assignment, see Following.uses()
+  usesAssignment (assignment) {
+    for (const database of this.#databases.values()) {
+      if (database.following?.uses(assignment)) {
+        return true
+      }
+    }
+
+    // One whose database is closed and whose publication is neither known to be written nor canceled, see
+    // #closeDatabase(): it is in use until it is settled, which each question tries again
+    if (!this.#unsettled.has(assignment)) {
+      return false
+    }
+
+    this.#settleUnsettled(assignment)
+    return true
+  }
+
+  // Tries to settle an assignment a closed database left, unless a try is running. Resolves to whether it is settled.
+  #settleUnsettled (assignment) {
+    const left = this.#unsettled.get(assignment)
+
+    if (left === undefined) {
+      return Promise.resolve(true)
+    }
+
+    left.settling ??= left.settle()
+      .then(settled => {
+        if (settled) {
+          this.#unsettled.delete(assignment)
+        }
+
+        return settled
+      }, err => {
+        this.#logger?.debug({ err, assignment }, 'Cannot settle the assignment of a Durable Object to its follower.')
+        return false
+      })
+      .finally(() => {
+        left.settling = null
+      })
+
+    return left.settling
+  }
+
+  // Settles the assignments closed databases left, in the background: a follower asks about one only while it holds
+  // its entry, and the next owner may have told it to forget the entry already, so that nobody would ever ask. One
+  // loop for all of them, one assignment at a time, for as long as the replicator lives and some are left: the delay
+  // between two rounds grows up to a limit, and starts again when a round settled something.
+  #settleLater () {
+    this.#settlingAll ??= this.#settleAll().finally(() => {
+      this.#settlingAll = null
+
+      // One which came as the loop was ending
+      if (this.#unsettled.size > 0 && !this.#closed) {
+        this.#settleLater()
+      }
+    })
+  }
+
+  async #settleAll () {
+    let delay = this.#settleDelay
+
+    while (!this.#closed && this.#unsettled.size > 0) {
+      let settled = false
+
+      for (const assignment of Array.from(this.#unsettled.keys())) {
+        if (this.#closed) {
+          return
+        }
+
+        settled = (await this.#settleUnsettled(assignment)) || settled
+      }
+
+      if (this.#unsettled.size === 0) {
+        return
+      }
+
+      delay = settled ? this.#settleDelay : delay
+      await sleep(delay, undefined, { ref: false })
+      delay = Math.min(delay * 2, maxSettleDelay)
+    }
+  }
+
+  // The assignments of closed databases which are not settled yet
+  get unsettledAssignments () {
+    return this.#unsettled.size
+  }
+
+  // This replication worker, among the ones its process had: see sameOwner() in the capability
+  get session () {
+    return this.#session
+  }
+
+  // The follower of an assignment asks its owner to release it, see Following.drop()
+  dropAssignment (assignment) {
+    for (const database of this.#databases.values()) {
+      database.following?.drop(assignment)
+    }
+  }
+
+  // Uploads what a follower of the previous owner holds and the replica does not have, then clears the record which
+  // names the follower. Returns the position of the replica afterwards.
+  //
+  // One follower of the record is enough: a write was confirmed only once all of them saved it. Its answer counts
+  // when it comes from the store the record names and has the assignment of the record, made under this record: a
+  // member which restarted with an empty disk has another store, and what it holds, nothing, is not what the
+  // assignment held. When none answers so, the activation fails, and is tried again by the next call: the object
+  // does not start without its writes.
+  async #recover ({ target, client, prefix, generation, remote, application }) {
+    const record = await target.readFollowers(prefix)
+
+    if (record === null || record.assignment === null) {
+      return remote
+    }
+
+    let found = null
+
+    for (const follower of record.followers) {
+      let sealed
+
+      try {
+        sealed = await this.#followers.seal({ application, member: follower.member, objectKey: prefix, token: generation.toString() })
+      } catch (err) {
+        this.#logger?.debug({ err, prefix, member: follower.member }, 'A follower of a Durable Object did not answer.')
+        continue
+      }
+
+      if (sealed.store !== follower.store) {
+        this.#logger?.warn({ prefix, member: follower.member, expected: follower.store, store: sealed.store }, 'A follower of a Durable Object answered from another store: its disk was replaced.')
+        continue
+      }
+
+      const entry = sealed.entries.find(entry => entry.assignment === record.assignment && entry.recordId === record.id)
+
+      if (entry === undefined) {
+        this.#logger?.error({ prefix, member: follower.member, assignment: record.assignment }, 'A follower of a Durable Object does not have the assignment its record names.')
+        continue
+      }
+
+      found = { follower, entry }
+      break
+    }
+
+    if (found === null) {
+      throw followersUnavailable(prefix)
+    }
+
+    const files = found.entry.files.map(({ txid, file }) => ({ txid: BigInt(txid), file })).sort((a, b) => (a.txid < b.txid ? -1 : 1))
+    let position = remote
+    let uploaded = 0
+
+    for (const { txid, file } of files) {
+      // Uploaded already, by the previous owner or by an owner which died while it recovered
+      if (txid <= position) {
+        continue
+      }
+
+      if (txid !== position + 1n) {
+        throw followersGap(prefix, position, txid)
+      }
+
+      await client.writeLtxFile({ level: 0, minTXID: txid, maxTXID: txid }, (async function * () { yield file })())
+      position = txid
+      uploaded++
+    }
+
+    const { cleared } = await target.clearFollowers(prefix, { id: record.id, revision: record.revision, generation, assignment: record.assignment })
+
+    if (!cleared) {
+      throw new Error(`The record of the followers of the Durable Object "${prefix}" changed while its files were recovered.`)
+    }
+
+    this.#logger?.info({ prefix, member: found.follower.member, files: uploaded }, 'Recovered the last writes of a Durable Object from its follower.')
+
+    // Nothing depends on the follower anymore: it is told in the background, and forgets on its own otherwise
+    Promise.resolve()
+      .then(() => this.#followers.forget({ application, member: found.follower.member, objectKey: prefix, assignment: record.assignment }))
+      .catch(err => this.#logger?.debug({ err, prefix }, 'A follower of a Durable Object was not told to forget its assignment.'))
+
+    return position
   }
 
   // Uploads the changes committed so far. Returns the TXID of the replica.
@@ -322,6 +580,9 @@ export class Replicator {
 
       try {
         await database.replica.sync()
+        // The files a follower holds are uploaded, and its record cleared, before the owner releases its lease: the
+        // next owner has nothing to recover
+        await database.following?.release()
         txid = await database.replica.pos()
       } catch (err) {
         this.#closeDatabase(path, database)
@@ -386,6 +647,7 @@ export class Replicator {
   }
 
   async close () {
+    this.#closed = true
     // Releases received meanwhile may schedule more work
     let maintenance
 
@@ -428,6 +690,11 @@ export class Replicator {
       ready = Promise.resolve()
         .then(async () => {
           const target = this.#createTarget(url)
+
+          // The small files of the syncs are uploaded together when several wait, see PostgresTarget.batchUploads()
+          if (this.#batchUploads) {
+            target.batchUploads?.({ onBatch: files => this.#metrics.uploaded?.(files) })
+          }
 
           try {
             await target.init()
@@ -478,6 +745,16 @@ export class Replicator {
 
   #closeDatabase (path, database) {
     database.replica.close()
+
+    // The assignments it leaves unsettled are kept: a follower which asks about them must not delete their entries
+    for (const { id, settle, ready } of database.following?.unsettled() ?? []) {
+      this.#unsettled.set(id, { settle, settling: null })
+      this.#settleLater()
+      // One which is being published is settled as soon as its publication ends, whatever the loop waits for
+      ready?.then(() => this.#settleUnsettled(id))
+    }
+
+    database.following?.close()
 
     if (database.awaitingSnapshot) {
       database.awaitingSnapshot = false
@@ -530,6 +807,8 @@ export class Replicator {
     }
 
     try {
+      // A snapshot and the retention read the replica: the files a follower holds are uploaded first
+      await database.following?.drain()
       const snapshot = await database.replica.snapshot()
 
       if (snapshot) {

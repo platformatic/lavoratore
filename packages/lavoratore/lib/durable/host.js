@@ -3,6 +3,7 @@ import { getITC, getMessaging, getSendHealthSignal, getWorkerId } from '@platfor
 import { newMessagePortRpcSession, RpcTarget } from 'capnweb'
 import { existsSync, rmSync } from 'node:fs'
 import { hostname } from 'node:os'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { threadId } from 'node:worker_threads'
@@ -26,7 +27,7 @@ import { LocalRegistry } from './registry.js'
 import { kDurableObjectMessage } from './router.js'
 import { Replication } from './replication.js'
 import { BurstLog, ResetLog, ResetQueue } from './resets.js'
-import { featuresOf, kIndexPageLimit, namespacesInterval, ValkeyRegistry } from './valkey.js'
+import { featuresOf, kIndexPageLimit, namespacesInterval, processIncarnation, ValkeyRegistry } from './valkey.js'
 import { flushWebSocketCloses, toRpcResult } from './websocket.js'
 
 const kFetchWrapped = Symbol.for('plt.lavoratore.durableObjects.fetchWrapped')
@@ -49,6 +50,11 @@ export const kMoveMessage = 'plt:lavoratore:durable-objects:move'
 export const kDrainMessage = 'plt:lavoratore:drain'
 // Asks a thread for the work it has in flight, see DurableObjectHost.pendingMember()
 export const kPendingMessage = 'plt:lavoratore:durable-objects:pending'
+// Sent by the replication application to reach a member which follows the objects of this one, or which this one
+// took an object over from: { member, method, request }, see docs/design/follower-writes.md
+export const kFollowerCallMessage = 'plt:lavoratore:follower:call'
+// How long the choice of the follower of this member, and its copy of the switch, are used before they are read again
+const followerChoiceLifetime = 5000
 // Asks a member to move objects of a namespace to another member, for the rebalancer: { from, keyId, count, to }, where
 // from is this member or another one, which it asks in turn
 export const kMoveObjectsMessage = 'plt:lavoratore:durable-objects:move-objects'
@@ -258,6 +264,10 @@ class HostGateway extends RpcTarget {
     return this.#host.renewReservation(id)
   }
 
+  follower (method, request) {
+    return this.#host.followerCall(method, request)
+  }
+
   cancelReservation (id) {
     return this.#host.cancelReservation(id)
   }
@@ -318,6 +328,7 @@ export class DurableObjectHost {
   #local
   #registry
   #replication
+  #followerChoice = null
   #releasing
   // The release of the lease of the instance last evicted, by object, while it is pending
   #releases
@@ -522,6 +533,7 @@ export class DurableObjectHost {
       messaging.handle(kMoveMessage, message => this.moveObject(message))
       messaging.handle(kDrainMessage, message => this.requestDrain(message ?? {}))
       messaging.handle(kPendingMessage, () => this.#pendingHere())
+      messaging.handle(kFollowerCallMessage, message => this.callFollower(message))
       messaging.handle(kMoveObjectsMessage, message => this.requestMoves(message))
       messaging.handle(kMemberLoadsMessage, message => this.requestLoads(message ?? {}))
       messaging.handle(kLoadsMessage, () => this.#loadsHere())
@@ -819,7 +831,7 @@ export class DurableObjectHost {
   // What the member advertises with its record, see ValkeyRegistry.setMemberNamespaces()
   #advertisement () {
     // The features are those of this version of Lavoratore, which is the one which serves the requests of the others
-    return { namespaces: this.#hostedNamespaces(), deployment: this.#deploymentInfo, features: featuresOf(this.#config.placement) }
+    return { namespaces: this.#hostedNamespaces(), deployment: this.#deploymentInfo, features: featuresOf(this.#config.placement, { followers: Boolean(this.#config.replication?.followers) }) }
   }
 
   // Whether the objects are placed across members, i.e. the placement is "coordinator": only then is there something
@@ -1006,8 +1018,29 @@ export class DurableObjectHost {
     }
 
     await this.#stopDrain()
+    // Its store of followed objects takes assignments again, before the other members are told that it does: a drain
+    // closed it, and it would refuse every assignment until the replication application is restarted
+    await this.#setFollowerDraining(false)
     await this.#registry.setMemberDraining(this.#memberId, false)
     return { resumed: true }
+  }
+
+  // Whether this member follows at all, and where its store is
+  #followerStore () {
+    if (!this.#replication || !this.#config.replication.followers) {
+      return null
+    }
+
+    return { path: join(this.#config.storagePath, '.followers'), application: this.#application }
+  }
+
+  // Closes the store of the objects this member follows to new assignments and new files, or opens it again
+  async #setFollowerDraining (draining) {
+    const where = this.#followerStore()
+
+    if (where !== null) {
+      await this.#replication.follower('draining', { ...where, draining })
+    }
   }
 
   #indexRecords () {
@@ -2676,9 +2709,87 @@ export class DurableObjectHost {
       }
     })
 
+    // What this member holds as a follower of the others goes too: once for the Watt instance, whose store it is
+    if (!own || (getWorkerId({ throwOnMissing: false }) ?? 0) === 0) {
+      const followed = await this.#drainFollowed({ deadline, signal })
+
+      if (followed !== null) {
+        result.followed = followed
+
+        if (followed > 0 && result.status === 'drained') {
+          result.status = 'partial'
+        }
+      }
+    }
+
     const level = result.status === 'drained' ? 'info' : 'warn'
     this.#logger[level]({ ...result, own }, result.status === 'drained' ? 'Moved the Durable Objects of this member away.' : 'Some Durable Objects of this member were not moved away.')
     return result
+  }
+
+  // The second part of a drain: what this member holds for the owners which use it as their follower, see
+  // docs/design/follower-writes.md. A member which is removed with an entry leaves an object which cannot start, so
+  // the member takes no new object to follow and saves no more file, then waits until its store has no entry:
+  //
+  // - the owners which are alive upload what it holds and release their assignments, as they are asked to;
+  // - the objects whose owner is gone are activated on another member, which recovers what this one holds.
+  //
+  // Returns the entries which are left when the time of the drain is over, or null when this member follows nothing.
+  async #drainFollowed ({ deadline, signal }) {
+    const where = this.#followerStore()
+
+    if (where === null) {
+      return null
+    }
+
+    let remaining = []
+
+    try {
+      await this.#setFollowerDraining(true)
+
+      for (;;) {
+        ;({ remaining } = await this.#replication.follower('cleanup', where))
+
+        if (remaining.length === 0 || Date.now() >= deadline || signal?.aborted) {
+          break
+        }
+
+        for (const { objectKey, orphan } of remaining) {
+          if (orphan) {
+            await this.#takeOverElsewhere(objectKey)
+          }
+        }
+
+        await sleep(Math.min(500, Math.max(deadline - Date.now(), 0)), null, { ref: false })
+      }
+    } catch (err) {
+      this.#logger.warn({ err: ensureLoggableError(err) }, 'Cannot empty what this member holds as a follower of other members.')
+      return Math.max(remaining.length, 1)
+    }
+
+    if (remaining.length > 0) {
+      this.#logger.warn({ objects: remaining.map(entry => entry.objectKey).slice(0, 20), count: remaining.length }, 'This member still holds the last writes of Durable Objects of other members: they cannot start without it.')
+    }
+
+    return remaining.length
+  }
+
+  // Has an object whose owner is gone activated, by the member it is placed on now: that member recovers what this
+  // one holds for it. The resolution applies the orphan policy, so an object whose member died is placed on a live
+  // one first; a move would not do, since it refuses an object which has no placement left.
+  async #takeOverElsewhere (objectKey) {
+    try {
+      const owner = await this.#resolveOwner(objectKey, true)
+
+      // Placed here: it is activated here, recovered from the store of this member, and moved with the others
+      if (owner.memberId === this.#memberId) {
+        await this.#router.prepare(this.#application, objectKey, null, null)
+      } else {
+        await this.#cluster.prepare(owner, objectKey)
+      }
+    } catch (err) {
+      this.#logger.debug({ err: ensureLoggableError(err), objectKey }, 'Cannot have a Durable Object this member follows activated on another member.')
+    }
   }
 
   // Stops an object which was moved to another member, in the thread owning it, see #evictMoved(). The token is the
@@ -3271,7 +3382,8 @@ export class DurableObjectHost {
     const { objectKey, record } = instance
 
     try {
-      const { restored, paged = false, uri = null, supportsNormal } = await this.#replication.activate({ objectKey, path, token, reservation })
+      const followers = await this.#followersFor()
+      const { restored, paged = false, uri = null, supportsNormal } = await this.#replication.activate({ objectKey, path, token, reservation, followers, application: this.#application })
 
       if (restored) {
         this.#metrics.restored(record.className, paged)
@@ -3292,6 +3404,95 @@ export class DurableObjectHost {
       // The reservation of the restore, when the activation is the one of a move, was kept for this
       return this.#activateReplica(instance, path, raised, reservation)
     }
+  }
+
+  // What the replication application needs to confirm the writes of an object of this member on a follower: the
+  // member which follows, the number of the switch which allows it, and the process of this owner. Null when this
+  // member is not configured for it, or the switch of the application is off: the writes wait for the replica.
+  //
+  // A member has one follower for all its objects, the same for all its threads, chosen by a hash among the other
+  // members which are alive, promoted, not draining and able to follow. The member is null when there is none.
+  async #followersFor () {
+    const limits = this.#config.replication?.followers
+
+    if (!limits || !this.#cluster) {
+      return null
+    }
+
+    if (this.#followerChoice === null || Date.now() - this.#followerChoice.at > followerChoiceLifetime) {
+      this.#followerChoice = { at: Date.now(), choice: this.#chooseFollower() }
+    }
+
+    let choice
+
+    try {
+      choice = await this.#followerChoice.choice
+    } catch (err) {
+      this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot choose the follower of this member: its writes wait for the replica.')
+      this.#followerChoice = null
+      return null
+    }
+
+    return choice.on ? { member: choice.member, switchNumber: choice.number, owner: { member: this.#memberId, ...processIncarnation() }, ...limits } : null
+  }
+
+  async #chooseFollower () {
+    const { on, number } = await this.#replication.loadFollowersSwitch(this.#application)
+
+    if (!on) {
+      return { on, number, member: null }
+    }
+
+    let chosen = null
+    let highest = ''
+
+    for (const { memberId } of await this.#registry.listLiveMembers()) {
+      if (memberId === this.#memberId) {
+        continue
+      }
+
+      const member = await this.#registry.getMember(memberId)
+
+      if (member === null || member.draining || !member.promoted || !member.features.includes('followers')) {
+        continue
+      }
+
+      const score = createHash('sha256').update(`${this.#memberId}/${memberId}`).digest('hex')
+
+      if (score > highest) {
+        highest = score
+        chosen = memberId
+      }
+    }
+
+    return { on, number, member: chosen }
+  }
+
+  // A call of the replication application of this Watt instance to another member, as its follower or as the
+  // follower of the previous owner of an object
+  async callFollower ({ member: memberId, method, request }) {
+    // The follower of the previous owner of an object can be the member which takes it over
+    if (memberId === this.#memberId) {
+      return this.followerCall(method, request)
+    }
+
+    const member = await this.#registry.getMember(memberId)
+
+    if (member === null) {
+      throw unavailable(`The member "${memberId}", which follows Durable Objects of this one, is not alive.`, true)
+    }
+
+    return this.#cluster.follower(member, method, request)
+  }
+
+  // A call of another member to this one as its follower: it is served by the store of the replication application
+  // of the Watt instance, under the storage path of this application
+  async followerCall (method, request) {
+    if (!this.#replication || !this.#config.replication.followers) {
+      throw unavailable('This member does not follow Durable Objects.', true)
+    }
+
+    return this.#replication.follower(method, { path: join(this.#config.storagePath, '.followers'), application: this.#application, request })
   }
 
   // Deletes the replicas of the namespaces deleted by the applied migrations. Unlike local data, replicas are shared by

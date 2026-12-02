@@ -104,6 +104,101 @@ export function parseReplicaUrl (url) {
   throw new Error(`Unsupported replica URL "${parsed.protocol}//…": only Postgres and S3 replicas are supported.`)
 }
 
+// The uploads of the small files of the syncs, of all the objects, are batched when several wait: see
+// PostgresTarget.batchUploads(). A file above maxBatchFileSize is uploaded by itself, as a stream.
+const maxBatchFileSize = 256 * 1024
+const maxBatchFiles = 64
+const maxBatchBytes = 4 * 1024 * 1024
+// The uploads which run at once before the others wait, and are batched: below it, a file is uploaded as it comes
+const maxBatchFlushes = 4
+
+// Looks in a replica for a file which was written to it. Resolves to its info when it is there with the same bytes,
+// and to null otherwise: for a write whose answer was lost, which is then done, and for which writing again fails for
+// good, as a file which is there already. The size alone does not tell: another owner can have written other
+// transactions under the same numbers.
+export async function findStored (client, options, file) {
+  const { level, minTXID, maxTXID } = options
+
+  try {
+    // The files come in the order of their transactions: the first one from this transaction on is the file, or the
+    // file is not there
+    const { value: info } = await client.ltxFiles({ level, seek: minTXID, useMetadata: false })[Symbol.asyncIterator]().next()
+
+    if (!info || info.minTXID !== minTXID || info.maxTXID !== maxTXID || info.size !== file.byteLength) {
+      return null
+    }
+
+    const chunks = []
+
+    for await (const chunk of await client.openLtxFile({ level, minTXID, maxTXID, offset: 0, size: 0 })) {
+      chunks.push(chunk)
+    }
+
+    return Buffer.concat(chunks).equals(Buffer.from(file.buffer, file.byteOffset, file.byteLength)) ? info : null
+  } catch {
+    // The replica cannot be read: nothing tells that the file is there, and the failure of the write stands
+    return null
+  }
+}
+
+// Reads a body up to a size. Resolves to { file }, the whole body, when it fits, and to { stream }, the body again
+// as it would have been read, when it does not: what was read so far, then the rest. A file of level 0 can be a
+// snapshot of a whole database, after its WAL was reset: it is never held in memory to find out that it is large.
+export async function readUpTo (body, limit) {
+  const iterator = body[Symbol.asyncIterator]()
+  const chunks = []
+  let size = 0
+
+  for (;;) {
+    const { value, done } = await iterator.next()
+
+    if (done) {
+      return { file: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks) }
+    }
+
+    const chunk = typeof value === 'string' ? Buffer.from(value) : value
+    chunks.push(chunk)
+    size += chunk.byteLength
+
+    if (size > limit) {
+      break
+    }
+  }
+
+  async function * rest () {
+    try {
+      yield * chunks
+      chunks.length = 0
+
+      for (;;) {
+        const { value, done } = await iterator.next()
+
+        if (done) {
+          return
+        }
+
+        yield value
+      }
+    } finally {
+      // The writer stopped before the end: the source is closed
+      await iterator.return?.()
+    }
+  }
+
+  return { stream: rest() }
+}
+
+// A row of the followers table, as the record the owners read
+function followersRecord (row) {
+  return {
+    id: row.id,
+    revision: Number(row.revision),
+    generation: row.generation === null ? null : BigInt(row.generation),
+    assignment: row.assignment,
+    followers: row.followers === null ? null : JSON.parse(row.followers)
+  }
+}
+
 export function createTarget (url) {
   const options = parseReplicaUrl(url)
   return options.type === 's3' ? new S3Target(options) : new PostgresTarget(options)
@@ -112,6 +207,14 @@ export function createTarget (url) {
 // Replicas stored in Postgres, in tables shared by all the objects
 export class PostgresTarget {
   type = 'postgres'
+  // The record of the followers of a replica is kept, see readFollowers()
+  supportsFollowers = true
+  // The replica client writes several files in one transaction: not before sqlite-js-stream-pg has writeLtxFiles()
+  supportsBatches = typeof PgReplicaClient.writeLtxFiles === 'function'
+
+  #batching = null
+  #queue = []
+  #flushes = 0
   // Postgres checks the generation in the transaction which deletes files, so retention is safe
   defaultRetention = true
 
@@ -163,6 +266,19 @@ export class PostgresTarget {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
       )
     `
+    // The followers of the owner of each replica, see docs/design/follower-writes.md. A row lives as long as the
+    // generation of its replica: the generations are in a table of the replica client, so the two are changed in one
+    // transaction which locks the row of the generation.
+    await sql`
+      CREATE TABLE IF NOT EXISTS ${this.#table('followers')} (
+        prefix TEXT PRIMARY KEY,
+        id TEXT NOT NULL,
+        revision BIGINT NOT NULL DEFAULT 0,
+        generation BIGINT,
+        assignment TEXT,
+        followers TEXT
+      )
+    `
   }
 
   // Returns { document, version }, with a null document when the application has no catalog yet
@@ -205,12 +321,24 @@ export class PostgresTarget {
     return row ? BigInt(row.generation) : null
   }
 
+  // The deletions of a namespace which started, as { tags, deleting }: a follower tells from them the entries of
+  // an object which was deleted. A migration writes its marker in the transaction which deletes, and a deletion
+  // through the catalog leaves a tombstone, which is told from the generation: no deletion is ever seen half done.
+  async deletions (prefix) {
+    const rows = await this.#sql`SELECT tag FROM ${this.#table('deletions')} WHERE prefix = ${prefix} ORDER BY tag`
+    return { tags: rows.map(row => row.tag), deleting: false }
+  }
+
   // Registers a generation on the replica, above the registered one, and returns the registered one (null when none).
   // The claims of a replica are serialized: the row is locked until the end of the transaction, and its first insertion
   // by an advisory lock, so that the generation read is the one replaced, and two owners given the same token, after the
   // registry lost its counters, cannot both register it, unlike with the replica clients, which accept the registered
   // generation again. Throws ERR_GENERATION_SUPERSEDED when the generation is not above the registered one.
-  claimGeneration (prefix, generation) {
+  //
+  // With followers, the record of the followers of the replica is created with it, if it is not there: it gets its
+  // ID, which a replica created again after a deletion does not share. The followers of the previous generation
+  // stay in it, for the owner which registers to recover from them.
+  claimGeneration (prefix, generation, { followers = false } = {}) {
     const table = this.#table('generations')
 
     return this.#sql.begin(async tx => {
@@ -227,18 +355,295 @@ export class PostgresTarget {
         ON CONFLICT (prefix) DO UPDATE SET generation = EXCLUDED.generation
       `
 
+      if (followers) {
+        await tx`INSERT INTO ${this.#table('followers')} (prefix, id) VALUES (${prefix}, ${randomUUID()}) ON CONFLICT DO NOTHING`
+      }
+
       return previous
     })
   }
 
+  // The generation of a replica and the assignment its record names, read together, as { generation, assignment }:
+  // for a follower which cleans up, which deletes an entry when a later generation registered and the record does not
+  // name it. Read one after the other, the assignment could be the one before a publication and the generation the one
+  // after the takeover which followed it.
+  async inspectFollowers (prefix) {
+    const [row] = await this.#sql`
+      SELECT generations.generation, followers.assignment
+      FROM ${this.#table('generations')} AS generations
+      LEFT JOIN ${this.#table('followers')} AS followers ON followers.prefix = generations.prefix
+      WHERE generations.prefix = ${prefix}
+    `
+    return row ? { generation: BigInt(row.generation), assignment: row.assignment } : { generation: null, assignment: null }
+  }
+
+  // The record of the followers of a replica, as { id, revision, generation, assignment, followers }, or null when
+  // the replica has none: its generation was never claimed with followers. generation is the one which published the
+  // assignment, and followers its list of { member, store }; all three are null when no assignment is published.
+  async readFollowers (prefix) {
+    const [row] = await this.#sql`
+      SELECT id, revision, generation, assignment, followers FROM ${this.#table('followers')} WHERE prefix = ${prefix}
+    `
+    return row ? followersRecord(row) : null
+  }
+
+  // Publishes an assignment, for the owner whose generation is the registered one. The write names the record it
+  // expects: its ID, its revision, and no assignment. Returns { published: true, record } when it was written, or was
+  // written by an earlier attempt whose answer was lost, and { published: false, record } when the record is not the
+  // expected one, with the record as it is, null when there is none. Throws ERR_GENERATION_SUPERSEDED when another
+  // generation is registered.
+  publishFollowers (prefix, { id, revision, generation, assignment, followers }) {
+    return this.#changeFollowers(prefix, generation, async (tx, table) => {
+      const [row] = await tx`
+        UPDATE ${table} SET revision = revision + 1, generation = ${generation.toString()}, assignment = ${assignment}, followers = ${JSON.stringify(followers)}
+        WHERE prefix = ${prefix} AND id = ${id} AND revision = ${revision} AND assignment IS NULL
+        RETURNING id, revision, generation, assignment, followers
+      `
+
+      if (row) {
+        return { published: true, record: followersRecord(row) }
+      }
+
+      const [current] = await tx`SELECT id, revision, generation, assignment, followers FROM ${table} WHERE prefix = ${prefix}`
+      const record = current ? followersRecord(current) : null
+      return { published: record !== null && record.id === id && record.assignment === assignment, record }
+    })
+  }
+
+  // Clears an assignment, for the owner which releases its object or the one which recovered from its followers: the
+  // generation is the registered one, the one of the caller. The write names the ID of the record, its revision and
+  // the assignment. Returns { cleared: true, record } when the record does not name the assignment anymore, by this
+  // write or an earlier attempt, and { cleared: false, record } when the record is not the expected one.
+  clearFollowers (prefix, { id, revision, generation, assignment }) {
+    return this.#changeFollowers(prefix, generation, async (tx, table) => {
+      const [row] = await tx`
+        UPDATE ${table} SET revision = revision + 1, generation = NULL, assignment = NULL, followers = NULL
+        WHERE prefix = ${prefix} AND id = ${id} AND revision = ${revision} AND assignment = ${assignment}
+        RETURNING id, revision, generation, assignment, followers
+      `
+
+      if (row) {
+        return { cleared: true, record: followersRecord(row) }
+      }
+
+      const [current] = await tx`SELECT id, revision, generation, assignment, followers FROM ${table} WHERE prefix = ${prefix}`
+      const record = current ? followersRecord(current) : null
+
+      // A retry finds the record already cleared: later than the revision it named, with the same ID and no
+      // assignment, or another one. A record with another ID is the one of another replica: nothing was cleared in it.
+      return { cleared: record !== null && record.id === id && record.revision > revision && record.assignment !== assignment, record }
+    })
+  }
+
+  // Cancels a publication whose answer was lost, for the owner which sent it: it may be written, be on its way, or
+  // never come. In one write, the record is cleared if it names the assignment, and its revision is raised if it is
+  // still the one the publication expects, so that a publication which comes later is refused. The write waits for one
+  // which is being committed, for lockTimeout milliseconds at most: past it the cancellation fails, to be sent again,
+  // so that one which waits for long holds nothing else back. After it the record does not name the assignment, and
+  // never will: the follower can forget it. Returns the record.
+  cancelFollowers (prefix, { id, revision, generation, assignment }, { lockTimeout = 5000 } = {}) {
+    return this.#changeFollowers(prefix, generation, async (tx, table) => {
+      await tx`
+        UPDATE ${table} SET revision = revision + 1, generation = NULL, assignment = NULL, followers = NULL
+        WHERE prefix = ${prefix} AND id = ${id} AND (assignment = ${assignment} OR (assignment IS NULL AND revision = ${revision}))
+      `
+
+      const [current] = await tx`SELECT id, revision, generation, assignment, followers FROM ${table} WHERE prefix = ${prefix}`
+      return current ? followersRecord(current) : null
+    }, { lockTimeout })
+  }
+
+  // The replicas whose record names followers, i.e. whose last writes may be on a follower and not here, as
+  // [{ prefix, generation, assignment, followers }]: for the operator, and before a rollback to a version without
+  // followers
+  async pendingFollowers () {
+    const rows = await this.#sql`
+      SELECT prefix, id, revision, generation, assignment, followers FROM ${this.#table('followers')}
+      WHERE assignment IS NOT NULL ORDER BY prefix
+    `
+    return rows.map(row => ({ prefix: row.prefix, ...followersRecord(row) }))
+  }
+
+  // Gives up what followers hold: clears the records which name a store, or the one of a replica, whatever their
+  // generation, so that their objects start from the replica alone. For an operator, when a follower is gone for
+  // good: the writes which were confirmed and not uploaded are lost. Returns the prefixes of the replicas.
+  //
+  // The table is shared by the applications which replicate here: with application, only its replicas are concerned,
+  // whatever the store or the object named, and a command of one application cannot give up the writes of another.
+  // The store is matched as a whole, not as a part of the record.
+  async abandonFollowers ({ store = null, prefix = null, application = null }) {
+    const sql = this.#sql
+    const table = this.#table('followers')
+    const mine = application === null ? sql`TRUE` : sql`starts_with(prefix, ${`${application}/`})`
+    const rows = store !== null
+      ? await sql`
+          UPDATE ${table} SET revision = revision + 1, generation = NULL, assignment = NULL, followers = NULL
+          WHERE assignment IS NOT NULL AND ${mine}
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements(followers::jsonb) AS follower WHERE follower->>'store' = ${store})
+          RETURNING prefix
+        `
+      : await sql`
+          UPDATE ${table} SET revision = revision + 1, generation = NULL, assignment = NULL, followers = NULL
+          WHERE assignment IS NOT NULL AND ${mine} AND prefix = ${prefix} RETURNING prefix
+        `
+
+    return rows.map(row => row.prefix).sort()
+  }
+
+  // A change of the record of the followers, in a transaction which holds the row of the generation, so that no
+  // generation is registered meanwhile: a former owner cannot change the record
+  //
+  // With lockTimeout, in milliseconds, the transaction gives up when it waits that long for a lock, i.e. for a write
+  // of the same record which is not committed: it fails, and nothing is changed.
+  #changeFollowers (prefix, generation, fn, { lockTimeout = null } = {}) {
+    return this.#sql.begin(async tx => {
+      if (lockTimeout !== null) {
+        await tx.unsafe(`SET LOCAL lock_timeout = ${Math.max(1, Math.trunc(lockTimeout))}`)
+      }
+
+      const [row] = await tx`SELECT generation FROM ${this.#table('generations')} WHERE prefix = ${prefix} FOR SHARE`
+      const registered = row ? BigInt(row.generation) : null
+
+      if (registered !== generation) {
+        throw superseded(registered ?? 0n)
+      }
+
+      return fn(tx, this.#table('followers'))
+    })
+  }
+
   createClient (prefix) {
-    return new PgReplicaClient({
+    const client = new PgReplicaClient({
       sql: this.#sql,
       prefix,
       schema: this.#schema,
       tablePrefix: this.#tablePrefix,
       createTables: false
     })
+
+    if (this.#batching !== null) {
+      const write = client.writeLtxFile.bind(client)
+
+      // The files of the syncs are small and many, one per object which wrote: they go through the queue of the
+      // target. The snapshots and the compactions are uploaded as before.
+      client.writeLtxFile = async (options, body) => {
+        if (options.level !== 0) {
+          return write(options, body)
+        }
+
+        const { file, stream } = await readUpTo(body, maxBatchFileSize)
+
+        if (stream) {
+          return write(options, stream)
+        }
+
+        return this.#enqueue({ client, options, file, single: () => write(options, (async function * () { yield file })()) })
+      }
+    }
+
+    return client
+  }
+
+  // Batches the uploads of the files of the syncs: each pays a transaction of its own otherwise, and with many
+  // objects which write at once the commits of Postgres bound the writes of the Watt instance.
+  //
+  // A file is uploaded as it comes while few uploads run. Past that the files wait, and those which wait are written
+  // together, in one transaction, by the next upload which ends: the more the replica is behind, the larger the
+  // batches. The generation of each replica is checked in that transaction, and only the files of a replica which
+  // was taken over fail. onBatch is called with the number of files of each upload.
+  batchUploads ({ onBatch = null } = {}) {
+    if (this.supportsBatches) {
+      this.#batching = { onBatch }
+    }
+  }
+
+  // Writes one file by itself: the only one which waits, or one of a batch which failed as a whole. The file may be
+  // stored although the write failed, when the answer was lost: the one of its batch, or the one of this very write,
+  // whatever became of the batch. It is then found there, with its bytes, and is written.
+  async #writeAlone (entry) {
+    try {
+      entry.resolve(await entry.single())
+    } catch (err) {
+      const info = err.code !== kGenerationSuperseded ? await findStored(entry.client, entry.options, entry.file) : null
+
+      if (info !== null) {
+        entry.resolve(info)
+      } else {
+        entry.reject(err)
+      }
+    }
+  }
+
+  #enqueue (entry) {
+    const { promise, resolve, reject } = Promise.withResolvers()
+    this.#queue.push({ ...entry, resolve, reject })
+
+    if (this.#flushes < maxBatchFlushes) {
+      this.#flush()
+    }
+
+    return promise
+  }
+
+  async #flush () {
+    this.#flushes++
+
+    try {
+      while (this.#queue.length > 0) {
+        const batch = []
+        const prefixes = new Set()
+        const later = []
+        let bytes = 0
+
+        // One file for each replica in a batch: a second one waits for the next, so that it is never written when the
+        // one before it was not, which would leave a hole in the history of its replica
+        while (this.#queue.length > 0 && batch.length < maxBatchFiles && (batch.length === 0 || bytes + this.#queue[0].file.byteLength <= maxBatchBytes)) {
+          const entry = this.#queue.shift()
+
+          if (prefixes.has(entry.client.prefix)) {
+            later.push(entry)
+            continue
+          }
+
+          prefixes.add(entry.client.prefix)
+          bytes += entry.file.byteLength
+          batch.push(entry)
+        }
+
+        this.#queue.unshift(...later)
+
+        this.#batching.onBatch?.(batch.length)
+
+        if (batch.length === 1) {
+          await this.#writeAlone(batch[0])
+          continue
+        }
+
+        let results
+
+        try {
+          results = await PgReplicaClient.writeLtxFiles(batch.map(({ client, options, file }) => ({ client, level: options.level, minTXID: options.minTXID, maxTXID: options.maxTXID, body: file })))
+        } catch (err) {
+          // Nothing was written, e.g. for a file which is there already, or it is not known: each file gets its own
+          // answer, and one which is stored already, by the batch or by its own write, is not a failure
+          for (const entry of batch) {
+            await this.#writeAlone(entry)
+          }
+
+          continue
+        }
+
+        for (let i = 0; i < batch.length; i++) {
+          if (results[i].error) {
+            batch[i].reject(results[i].error)
+          } else {
+            batch[i].resolve(results[i].info)
+          }
+        }
+      }
+    } finally {
+      this.#flushes--
+    }
   }
 
   // The deletion is recorded in the same transaction: concurrent deletions wait for this one on the primary key, then
@@ -276,8 +681,10 @@ export class PostgresTarget {
         await this.createClient(replica).deleteAll()
       }
 
-      // The generations are not files, so deleteAll keeps them
+      // The generations are not files, so deleteAll keeps them. The records of the followers go with them: a replica
+      // created again under the same prefix gets a record with another ID.
       await tx`DELETE FROM ${table('generations')} WHERE starts_with(prefix, ${prefix})`
+      await tx`DELETE FROM ${table('followers')} WHERE starts_with(prefix, ${prefix})`
 
       return rows.length
     })
@@ -300,6 +707,11 @@ export class PostgresTarget {
 
     return sql.begin(async tx => {
       await tx`UPDATE ${table('generations')} SET generation = ${tombstoneGeneration.toString()} WHERE starts_with(prefix, ${prefix})`
+      // No owner will ever recover from the followers of a deleted namespace: their assignments end here
+      await tx`
+        UPDATE ${table('followers')} SET revision = revision + 1, generation = NULL, assignment = NULL, followers = NULL
+        WHERE starts_with(prefix, ${prefix}) AND assignment IS NOT NULL
+      `
 
       const rows = await tx`
         SELECT DISTINCT prefix FROM ${table('files')} WHERE starts_with(prefix, ${prefix})
@@ -326,6 +738,10 @@ export class PostgresTarget {
 // objects.
 export class S3Target {
   type = 's3'
+  // Not yet: the record of the followers belongs in generation.json, which the S3 replica client writes again with
+  // the generation and its fences only when a generation is registered. Until it keeps the other fields, a record
+  // written there would not survive the takeover which must read it.
+  supportsFollowers = false
   // S3 deletions are best effort: a superseded owner which pauses between its generation check and its DeleteObjects
   // request can still delete files after a new owner took over, which can leave a gap that a later restore hits. Files
   // are therefore kept unless retention is enabled explicitly.

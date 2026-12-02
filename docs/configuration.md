@@ -47,6 +47,10 @@ Supported object properties:
   - **`storage.path`**: The folder storing the object databases and the registry, relative to the application root. Default: `.lavoratore/durable-objects`.
   - **`storage.replica`**: The URL every object is replicated to (see [replication](durable-objects.md#replication)): a Postgres URL, whose `schema` and `tablePrefix` query parameters set where the tables are created, or an S3 URL, `s3://bucket/prefix`.
   - **`storage.replication`**: The ID of the application running `@platformatic/lavoratore-replication`. Default: `lavoratore-replication`.
+  - **`storage.confirmation`**: What confirms a write of a replicated object: `replica`, its upload to the replica, or `followers`, another Watt instance which saved it or its upload, whichever comes first (see [confirming writes on a follower](durable-objects.md#confirming-writes-on-a-follower)). Experimental. Requires a Postgres `storage.replica`, the `coordinator` placement, and the switch of the application to be on. Default: `replica`.
+  - **`storage.followers`**: The limits of the confirmation on a follower. Supported object properties:
+    - **`maxFileSize`**: The largest changes of a turn, in bytes, which are sent to the follower: larger ones wait for the replica. Default: `16777216`.
+    - **`maxPending`**: The changes of one object, in bytes, its follower holds while they are not uploaded: past it, the writes wait for the replica. Default: `67108864`.
   - **`placement.type`**: How objects are placed. `local` places them on the workers of the application in the current process. `coordinator` places them across all the Watt instances running the application, using Valkey (see [running on multiple instances](durable-objects.md#running-on-multiple-instances)). Default: `local`.
   - **`placement.leaseTtl`**: Milliseconds after which the lease of an object expires if its owner thread stops renewing it. Default: `10000`.
   - **`placement.redis`**: The URL of the Valkey (or Redis) server. Required by the `coordinator` placement.

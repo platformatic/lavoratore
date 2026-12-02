@@ -97,6 +97,12 @@ export class DurableObjectRouter {
     return this.#call(application, 'reserve-restore', false, gateway => gateway.cancelReservation(id))
   }
 
+  // A call to this member as a follower: any thread serves it, since the store of a follower is the one of the Watt
+  // instance, in its replication application
+  follower (application, method, request) {
+    return this.#call(application, 'follower', false, gateway => gateway.follower(method, request))
+  }
+
   // The work in flight in the threads of this member, counted by any of them (see DurableObjectHost.pendingMember())
   pending (application) {
     return this.#call(application, 'pending', false, gateway => gateway.pending())
