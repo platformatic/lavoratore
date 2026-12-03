@@ -1,4 +1,6 @@
 import { kMetadata } from '@platformatic/foundation'
+// The arguments of the commands are parsed with node:util. wattpm gives the commands a parseArgs of its own in their
+// context, with another signature, parseArgs(args, options): it is not used
 import { parseArgs as parseCommandArgs } from 'node:util'
 import { needsDurableObjects, resolveDurableObjectsConfig } from './durable/config.js'
 import { idFromName, isValidId, objectKey as objectKeyOf } from './durable/ids.js'
@@ -68,7 +70,7 @@ export async function loadDurableObjectsConfig (application, configFile) {
 }
 
 // wattpm <application>:durable-objects:apply [--readmit] [--approval <generation>]
-async function apply (logger, configFile, args = [], { application, parseArgs = parseCommandArgs, logFatalError }) {
+async function apply (logger, configFile, args = [], { application, logFatalError }) {
   const loaded = await loadApplication(application.id, configFile)
 
   if (!loaded) {
@@ -79,7 +81,7 @@ async function apply (logger, configFile, args = [], { application, parseArgs = 
   let values
 
   try {
-    ;({ values } = parseArgs({ args, options: { readmit: { type: 'boolean', default: false }, approval: { type: 'string' } }, strict: true }))
+    ;({ values } = parseCommandArgs({ args, options: { readmit: { type: 'boolean', default: false }, approval: { type: 'string' } }, strict: true }))
   } catch (err) {
     logFatalError(logger, err.message)
     return
@@ -183,9 +185,9 @@ async function rebuildIndex (logger, configFile, _args, { application, logFatalE
 }
 
 // wattpm <application>:durable-objects:followers on|off|status|pending|abandon
-async function followers (logger, configFile, args, { application, parseArgs = parseCommandArgs, logFatalError }) {
+async function followers (logger, configFile, args, { application, logFatalError }) {
   const config = await loadDurableObjectsConfig(application.id, configFile)
-  const { values, positionals } = parseArgs({ args, options: { store: { type: 'string' }, object: { type: 'string' } }, allowPositionals: true, strict: false })
+  const { values, positionals } = parseCommandArgs({ args, options: { store: { type: 'string' }, object: { type: 'string' } }, allowPositionals: true, strict: false })
   const action = positionals[0] ?? 'status'
 
   if (!config) {
@@ -281,7 +283,7 @@ async function followers (logger, configFile, args, { application, parseArgs = p
 }
 
 // wattpm <application>:durable-objects:move
-async function move (logger, configFile, args, { application, parseArgs, logFatalError }) {
+async function move (logger, configFile, args, { application, logFatalError }) {
   const config = await loadDurableObjectsConfig(application.id, configFile)
 
   if (!config) {
@@ -292,7 +294,7 @@ async function move (logger, configFile, args, { application, parseArgs, logFata
   let values
 
   try {
-    ;({ values } = parseArgs({
+    ;({ values } = parseCommandArgs({
       args,
       options: {
         class: { type: 'string' },
@@ -457,7 +459,7 @@ function parseCount (value, fallback) {
 }
 
 // wattpm <application>:durable-objects:objects
-async function objects (logger, configFile, args, { application, parseArgs, logFatalError }) {
+async function objects (logger, configFile, args, { application, logFatalError }) {
   const config = await loadDurableObjectsConfig(application.id, configFile)
 
   if (!config) {
@@ -468,7 +470,7 @@ async function objects (logger, configFile, args, { application, parseArgs, logF
   let values
 
   try {
-    ;({ values } = parseArgs({
+    ;({ values } = parseCommandArgs({
       args,
       options: {
         class: { type: 'string' },
