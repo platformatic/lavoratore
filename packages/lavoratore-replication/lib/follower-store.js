@@ -34,7 +34,12 @@ async function writeDurable (directory, name, data) {
   await syncDirectory(directory)
 }
 
+// Windows has no sync of a directory: the sync of its handle fails with EPERM, so it is skipped there
 async function syncDirectory (directory) {
+  if (process.platform === 'win32') {
+    return
+  }
+
   const handle = await open(directory, 'r')
 
   try {
