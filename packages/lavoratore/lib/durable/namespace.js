@@ -3,23 +3,31 @@ import { afterOutputGate } from './gate.js'
 import { idFromName, isValidId, newUniqueId } from './ids.js'
 import { fromRpcResult } from './websocket.js'
 
-// The IDs made by a namespace, with its key: get() does not validate them again, which costs an HMAC. An ID made by
-// another namespace, or by something else, is validated.
-const minted = new WeakMap()
-
 // How many names a namespace remembers the ID of: deriving one costs two HMACs
 const rememberedNames = 10000
 
 // Sets the name of an ID which had none: the first name an active object is addressed with
 export const kSetName = Symbol('plt.lavoratore.durableObjectId.setName')
 
+// The key of the namespace which made an ID, or null: read by the namespaces only, through keyOf
+let keyOf
+
 export class DurableObjectId {
   #id
   #name
+  #key
 
-  constructor (id, name) {
+  // key is the key of the namespace which made the ID, when one did: get() of a namespace with that key does not
+  // validate the ID again, which costs an HMAC. An ID made by another namespace, or by something else, is validated.
+  // The key is compared by identity and never leaves the namespaces, so code which builds an ID cannot claim it.
+  constructor (id, name, key = null) {
     this.#id = id
     this.#name = name
+    this.#key = key
+  }
+
+  static {
+    keyOf = id => id.#key
   }
 
   get name () {
@@ -123,7 +131,7 @@ export class DurableObjectNamespace {
   }
 
   get (id, _options) {
-    if (!(id instanceof DurableObjectId) || (minted.get(id) !== this.#key && !isValidId(this.#key, id.toString()))) {
+    if (!(id instanceof DurableObjectId) || (keyOf(id) !== this.#key && !isValidId(this.#key, id.toString()))) {
       throw new TypeError('The ID is not a Durable Object ID of this namespace.')
     }
 
@@ -131,9 +139,7 @@ export class DurableObjectNamespace {
   }
 
   #mint (id, name) {
-    const durableObjectId = new DurableObjectId(id, name)
-    minted.set(durableObjectId, this.#key)
-    return durableObjectId
+    return new DurableObjectId(id, name, this.#key)
   }
 
   getByName (name, options) {

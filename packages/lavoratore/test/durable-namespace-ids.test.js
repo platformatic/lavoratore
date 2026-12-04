@@ -49,11 +49,14 @@ test('a namespace takes the ID another namespace of the same application made, a
   const { namespace: sibling } = createNamespace()
   const { namespace: foreign } = createNamespace('another secret')
   const forged = new DurableObjectId('0'.repeat(64))
+  const claimed = new DurableObjectId('0'.repeat(64), undefined, createApplicationKey('secret', 'app'))
 
   ok(namespace.get(sibling.idFromName('alpha')))
   throws(() => namespace.get(foreign.idFromName('alpha')), /not a Durable Object ID of this namespace/)
   throws(() => namespace.get(foreign.newUniqueId()), /not a Durable Object ID of this namespace/)
   throws(() => namespace.get(forged), /not a Durable Object ID of this namespace/)
+  // An ID built with a key which is equal to the one of the namespace, and is not it
+  throws(() => namespace.get(claimed), /not a Durable Object ID of this namespace/)
   throws(() => namespace.get(namespace.idFromName('alpha').toString()), /not a Durable Object ID of this namespace/)
   throws(() => namespace.idFromString(foreign.newUniqueId().toString()), /Invalid Durable Object ID/)
   throws(() => namespace.idFromString('not an id'), /Invalid Durable Object ID/)
