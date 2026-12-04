@@ -1,5 +1,6 @@
 import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -227,6 +228,21 @@ test('the entries tell what they are of, who made them and what they hold', asyn
     { objectKey, assignment: 'a', token: '5', recordId: 'record-1', owner, deletions: [], sealed: false, files: 1, bytes: 5 },
     { objectKey: 'app/0123456789abcdef/object-2', assignment: 'b', token: '3', recordId: 'record-2', owner, deletions: [], sealed: false, files: 0, bytes: 0 }
   ])
+})
+
+// The entries are listed beside the calls of the objects: a trim can delete a file between the listing of an entry and
+// the reading of its files. A link to nothing stands for such a file: it is listed, and it is not there to read.
+test('the entries do not count a file which is gone when it is read', { skip: process.platform === 'win32' }, async t => {
+  const { store, path } = await createStore(t)
+  await assign(store, 'a')
+  await append(store, 'a', 41, '12345')
+
+  const entry = join(path, 'objects', createHash('sha256').update(objectKey).digest('hex'), 'entries', 'a')
+  await symlink(join(entry, 'missing'), join(entry, '00000000000000000042.ltx'))
+
+  const [listed] = await store.entries()
+  strictEqual(listed.files, 1)
+  strictEqual(listed.bytes, 5)
 })
 
 test('an assignment is refused while the namespace is being deleted, and for a deleted one', async t => {

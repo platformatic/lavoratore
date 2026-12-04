@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { dirname, join, sep } from 'node:path'
 
 export const kFollowerDraining = 'PLT_LAVORATORE_FOLLOWER_DRAINING'
@@ -322,19 +322,22 @@ export class FollowerStore {
         }
 
         let bytes = 0
-        const files = await this.#files(entry)
+        let files = 0
 
-        for (const file of files) {
-          const handle = await open(join(entry, file), 'r')
-
+        for (const file of await this.#files(entry)) {
           try {
-            bytes += (await handle.stat()).size
-          } finally {
-            await handle.close()
+            bytes += (await stat(join(entry, file))).size
+            files++
+          } catch (err) {
+            // This runs beside the calls of the objects, not in their queues: a file which was listed can be gone by
+            // now, trimmed once it was uploaded, and is not counted
+            if (err.code !== 'ENOENT') {
+              throw err
+            }
           }
         }
 
-        entries.push({ ...description, files: files.length, bytes })
+        entries.push({ ...description, files, bytes })
       }
     }
 
