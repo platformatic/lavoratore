@@ -3,6 +3,7 @@
 
 import { AsyncResource } from 'node:async_hooks'
 import { deserialize, serialize } from 'node:v8'
+import { rememberBody } from '../buffered-body.js'
 
 const CONNECTING = 0
 const OPEN = 1
@@ -557,11 +558,43 @@ function Response (body, init) {
     return createWebSocketResponse(webSocket, init, newTarget)
   }
 
-  return Reflect.construct(OriginalResponse, [body, init], newTarget)
+  const response = Reflect.construct(OriginalResponse, [body, init], newTarget)
+
+  if (typeof body === 'string') {
+    rememberBody(response, body)
+  }
+
+  return response
 }
 
 Response.prototype = OriginalResponse.prototype
 Object.setPrototypeOf(Response, OriginalResponse)
+
+// Response.json() of the original class does not go through the constructor above: this one does, so that its body is
+// remembered too. The data is serialized once, here or by the original: an initializer the original has its own
+// errors for is left to it before anything is serialized.
+Response.json = function json (data, init = {}) {
+  if (init === null || typeof init !== 'object') {
+    return OriginalResponse.json(data, init)
+  }
+
+  const body = JSON.stringify(data)
+
+  // As the original does for what has no JSON, i.e. undefined, a function or a symbol
+  if (body === undefined) {
+    throw new TypeError('Value is not JSON serializable')
+  }
+
+  const headers = new Headers(init.headers)
+
+  if (!headers.has('content-type')) {
+    headers.set('content-type', 'application/json')
+  }
+
+  // The members of a ResponseInit are read one by one, as the original does: the initializer can be a Response, whose
+  // status and status text are getters of its prototype, which a spread would leave out
+  return new Response(body, { status: init.status, statusText: init.statusText, headers, webSocket: init.webSocket })
+}
 
 // The WebSocket client of Node.js, whose messages wait for the output gate of the Durable Object sending them, in order,
 // like those of the ends of a pair and fetch() requests

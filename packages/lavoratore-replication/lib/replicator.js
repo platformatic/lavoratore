@@ -232,11 +232,15 @@ export class Replicator {
         ? new Following({ client, target, prefix, generation, followers: this.#followers, application, logger: this.#logger, cancelLockTimeout: this.#cancelLockTimeout, ...followers, owner: { ...followers.owner, session: this.#session } })
         : null
       const replica = new Replica(path, following?.client ?? client)
-      let remote = await replica.calcPos()
+      // The position of the replica is kept by the Replica, for its first sync, which would otherwise read it again
+      // from the replica: nobody else can move it, since the generation was registered above. It is not kept when
+      // the recovery below can upload files past it.
+      const recovers = this.#followers !== null && target.supportsFollowers
+      let remote = recovers ? await replica.calcPos() : await replica.pos()
 
       // The previous owner may have confirmed writes which only its follower has: they are uploaded before anything
       // is restored
-      if (this.#followers !== null && target.supportsFollowers) {
+      if (recovers) {
         remote = await this.#recover({ target, client, prefix, generation, remote, application })
       }
       // Before the restore, so that activating a database restored page by page does not wait for one more request

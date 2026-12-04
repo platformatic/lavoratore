@@ -1,5 +1,5 @@
 import { Readable } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
+import { takeBufferedBody } from './buffered-body.js'
 
 const bodylessMethods = new Set(['GET', 'HEAD'])
 
@@ -58,6 +58,20 @@ export async function writeResponse (res, response) {
     headers['set-cookie'] = cookies
   }
 
+  // A body which was given whole, as a string, is written at once with its length: the most common case, i.e. JSON
+  // and text, costs one write to the socket and no stream
+  // Not with trailers, which need the chunked coding: such a response is written from its stream, as before
+  const buffered = headers.trailer === undefined ? takeBufferedBody(response) : undefined
+
+  if (buffered !== undefined) {
+    // One framing only: a length, and no transfer coding the Worker asked for
+    delete headers['transfer-encoding']
+    headers['content-length'] = Buffer.byteLength(buffered)
+    res.writeHead(response.status, response.statusText, headers)
+    res.end(buffered)
+    return
+  }
+
   res.writeHead(response.status, response.statusText, headers)
 
   if (!response.body) {
@@ -65,7 +79,70 @@ export async function writeResponse (res, response) {
     return
   }
 
-  await pipeline(Readable.from(response.body), res)
+  await writeBody(res, response.body)
+}
+
+// Writes a stream to the response, chunk by chunk as they come. This is what pipeline() of node:stream does, which
+// costs several times more for each response: it waits for the socket when it is full, it stops reading the body when
+// the client goes away, and a body which fails is thrown, for the caller to destroy the response.
+async function writeBody (res, body) {
+  const reader = body.getReader()
+  let closed = false
+
+  function onClose () {
+    closed = true
+    reader.cancel().catch(noop)
+  }
+
+  // The client can be gone already, when it left while the Worker was making the response: the body is canceled
+  // here too, or what feeds it would go on for nobody
+  if (res.destroyed) {
+    onClose()
+  } else {
+    res.once('close', onClose)
+  }
+
+  try {
+    while (true) {
+      // A response which was closed takes no more chunks: its body was canceled
+      if (closed) {
+        return
+      }
+
+      const { done, value } = await reader.read()
+
+      if (done) {
+        break
+      }
+
+      if (!closed && !res.write(value)) {
+        await drained(res)
+      }
+    }
+
+    if (!closed) {
+      res.end()
+    }
+  } finally {
+    res.removeListener('close', onClose)
+    reader.releaseLock()
+  }
+}
+
+function noop () {}
+
+// Resolves when the response takes chunks again, or when it closes: a wait for a drain must not outlive the response
+function drained (res) {
+  return new Promise(resolve => {
+    function done () {
+      res.removeListener('drain', done)
+      res.removeListener('close', done)
+      resolve()
+    }
+
+    res.once('drain', done)
+    res.once('close', done)
+  })
 }
 
 // Clones a Fetch API Request (which can come from a different undici instance) into fetch() arguments
