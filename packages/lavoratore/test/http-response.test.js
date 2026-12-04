@@ -1,24 +1,49 @@
 import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { createServer } from 'node:http'
 import { connect } from 'node:net'
 import { test } from 'node:test'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'undici'
 import { writeResponse } from '../lib/http.js'
 import { installWebSocketGlobals } from '../lib/shims/websocket.js'
 
 installWebSocketGlobals()
 
-// A server which answers with the Response the test makes, and tells how writeResponse ended
+// A server which answers with the Response the test makes, and tells how writeResponse ended: outcomes has one entry
+// for each response, and settled() resolves once the first one is there. unawaited counts the chunks written while
+// the response was still waiting for a drain.
 async function serve (t, makeResponse) {
   const outcomes = []
+  const events = new EventEmitter()
+  const writes = { unawaited: 0 }
+
+  function settle (outcome) {
+    outcomes.push(outcome)
+    events.emit('settled')
+  }
+
   const server = createServer((req, res) => {
-    writeResponse(res, makeResponse(req)).then(() => outcomes.push('written'), err => {
-      outcomes.push(err)
+    const write = res.write
+
+    res.write = function (...args) {
+      if (this.writableNeedDrain) {
+        writes.unawaited++
+      }
+
+      return write.apply(this, args)
+    }
+
+    writeResponse(res, makeResponse(req)).then(() => settle('written'), err => {
+      settle(err)
       res.destroy(err)
     })
   })
+
+  async function settled () {
+    while (outcomes.length === 0) {
+      await once(events, 'settled')
+    }
+  }
 
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -27,7 +52,7 @@ async function serve (t, makeResponse) {
     server.close()
   })
 
-  return { url: `http://127.0.0.1:${server.address().port}`, outcomes }
+  return { url: `http://127.0.0.1:${server.address().port}`, outcomes, settled, writes }
 }
 
 test('a body given as a string is written at once, with its length', async t => {
@@ -219,11 +244,12 @@ test('a stream is written chunk by chunk as it comes, chunked', async t => {
   deepStrictEqual(outcomes, ['written'])
 })
 
-test('a large body waits for the client which reads slowly, and arrives whole', async t => {
+test('a large body is written no faster than the socket takes it, and arrives whole', async t => {
+  // Each chunk is larger than what the response buffers, so each write asks for a drain
   const chunk = new Uint8Array(64 * 1024).fill(97)
   const chunks = 64
   let pulled = 0
-  const { url, outcomes } = await serve(t, () => new Response(new ReadableStream({
+  const { url, outcomes, writes } = await serve(t, () => new Response(new ReadableStream({
     pull (controller) {
       if (pulled++ === chunks) {
         controller.close()
@@ -235,23 +261,20 @@ test('a large body waits for the client which reads slowly, and arrives whole', 
 
   const { body } = await request(url)
 
-  // Nobody reads yet: the socket fills, and the body is not pulled to its end
-  await sleep(200)
-  ok(pulled < chunks, `${pulled} chunks were pulled from a body nobody reads`)
-
   let received = 0
   for await (const data of body) {
     received += data.length
   }
 
   strictEqual(received, chunks * chunk.length)
+  strictEqual(writes.unawaited, 0)
   deepStrictEqual(outcomes, ['written'])
 })
 
 test('the body is canceled when the client goes away', async t => {
   let canceled
   const cancellation = new Promise(resolve => { canceled = resolve })
-  const { url, outcomes } = await serve(t, () => new Response(new ReadableStream({
+  const { url, outcomes, settled } = await serve(t, () => new Response(new ReadableStream({
     start (controller) {
       controller.enqueue(new TextEncoder().encode('first'))
     },
@@ -267,14 +290,15 @@ test('the body is canceled when the client goes away', async t => {
   socket.destroy()
 
   ok(await cancellation)
-  await sleep(50)
+  await settled()
   deepStrictEqual(outcomes, ['written'])
 })
 
 test('the body is canceled when the client left before the response was made', async t => {
   let canceled
   const cancellation = new Promise(resolve => { canceled = resolve })
-  let locked = null
+  let written
+  const locked = new Promise(resolve => { written = resolve })
   const server = createServer((req, res) => {
     // The Worker answers after the client went away
     res.once('close', async () => {
@@ -288,7 +312,7 @@ test('the body is canceled when the client left before the response was made', a
       })
 
       await writeResponse(res, new Response(body))
-      locked = body.locked
+      written(body.locked)
     })
   })
 
@@ -302,12 +326,11 @@ test('the body is canceled when the client left before the response was made', a
   const socket = connect(server.address().port, '127.0.0.1')
   await once(socket, 'connect')
   socket.write('GET / HTTP/1.1\r\nhost: localhost\r\n\r\n')
-  await sleep(50)
+  await once(server, 'request')
   socket.destroy()
 
   ok(await cancellation)
-  await sleep(50)
-  strictEqual(locked, false)
+  strictEqual(await locked, false)
 })
 
 test('a body which fails is thrown, for the caller to destroy the response', async t => {
