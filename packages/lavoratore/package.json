@@ -65,6 +65,7 @@
     "iovalkey": "^0.4.0",
     "json5": "^2.2.3",
     "light-my-request": "^6.0.0",
+    "mnemonist": "^0.40.8",
     "postgres": "^4.0.0",
     "ws": "^8.22.0"
   },

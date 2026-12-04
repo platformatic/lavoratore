@@ -1,9 +1,15 @@
+import { createRequire } from 'node:module'
 import { pipelined } from '../pipelining.js'
 import { afterOutputGate } from './gate.js'
 import { idFromName, isValidId, newUniqueId } from './ids.js'
 import { fromRpcResult } from './websocket.js'
 
-// How many names a namespace remembers the ID of: deriving one costs two HMACs
+// mnemonist gives its modules one by one to require() only: the whole library is not loaded for one of them
+const LRUCache = createRequire(import.meta.url)('mnemonist/lru-cache')
+
+// How many names a namespace remembers the ID of, the least recently used going first: deriving an ID costs two
+// HMACs, about 4 microseconds, and a name which is remembered about 50 nanoseconds. A Worker with more names than
+// this pays the HMACs for those which are not remembered, as it would without the cache.
 const rememberedNames = 10000
 
 // Sets the name of an ID which had none: the first name an active object is addressed with
@@ -91,7 +97,7 @@ export class DurableObjectNamespace {
   #application
   #className
   #key
-  #names = new Map()
+  #names = null
 
   constructor ({ router, application, className, key }) {
     this.#router = router
@@ -106,16 +112,13 @@ export class DurableObjectNamespace {
 
   idFromName (name) {
     name = String(name)
+
+    // Made at the first name: the cache takes its room at once, and not every namespace derives IDs from names
+    this.#names ??= new LRUCache(rememberedNames)
     let id = this.#names.get(name)
 
     if (id === undefined) {
       id = idFromName(this.#key, name)
-
-      // The oldest name goes when there are too many: a Worker can derive IDs from names without a bound
-      if (this.#names.size >= rememberedNames) {
-        this.#names.delete(this.#names.keys().next().value)
-      }
-
       this.#names.set(name, id)
     }
 
