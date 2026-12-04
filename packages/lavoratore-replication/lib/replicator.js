@@ -15,6 +15,27 @@ export const kNamespaceDeleted = 'PLT_LAVORATORE_NAMESPACE_DELETED'
 export const kFollowersUnavailable = 'PLT_LAVORATORE_FOLLOWERS_UNAVAILABLE'
 export const kFollowersGap = 'PLT_LAVORATORE_FOLLOWERS_GAP'
 
+// The error of sqlite-js-stream for a replica whose generations changed during each of the listings of a call: it
+// could not tell which files are part of the replica, and returned nothing. It is transient.
+const kReplicaChanging = 'ERR_REPLICA_CHANGING'
+
+// Calls fn again, a few times, while the replica it reads is changing: with S3, the position of a replica and the
+// plan of a restore are read under one state of its generations, and fail when owners register one after the other
+// meanwhile. An owner which goes on failing was most likely replaced, which its next upload tells.
+export async function whileReplicaChanges (fn, { attempts = 3, delay = 50 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn()
+    } catch (err) {
+      if (err?.code !== kReplicaChanging || attempt === attempts) {
+        throw err
+      }
+
+      await sleep(delay * attempt)
+    }
+  }
+}
+
 function followersUnavailable (prefix) {
   const error = new Error(`The last writes of the Durable Object "${prefix}" are on a follower which does not answer: the object cannot start without them.`)
   error.code = kFollowersUnavailable
@@ -236,7 +257,7 @@ export class Replicator {
       // from the replica: nobody else can move it, since the generation was registered above. It is not kept when
       // the recovery below can upload files past it.
       const recovers = this.#followers !== null && target.supportsFollowers
-      let remote = recovers ? await replica.calcPos() : await replica.pos()
+      let remote = await whileReplicaChanges(() => recovers ? replica.calcPos() : replica.pos())
 
       // The previous owner may have confirmed writes which only its follower has: they are uploaded before anything
       // is restored
@@ -557,8 +578,8 @@ export class Replicator {
         throw inactive(path)
       }
 
-      const token = checkpoint ? await database.replica.prepareCheckpoint() : (await database.replica.sync(), null)
-      const txid = await database.replica.pos()
+      const token = await whileReplicaChanges(async () => checkpoint ? database.replica.prepareCheckpoint() : (await database.replica.sync(), null))
+      const txid = await whileReplicaChanges(() => database.replica.pos())
 
       if (!checkpoint && !database.filling && this.#snapshotDue(database, txid)) {
         this.#scheduleMaintenance(path, database)
@@ -583,11 +604,11 @@ export class Replicator {
       let txid
 
       try {
-        await database.replica.sync()
+        await whileReplicaChanges(() => database.replica.sync())
         // The files a follower holds are uploaded, and its record cleared, before the owner releases its lease: the
         // next owner has nothing to recover
         await database.following?.release()
-        txid = await database.replica.pos()
+        txid = await whileReplicaChanges(() => database.replica.pos())
       } catch (err) {
         this.#closeDatabase(path, database)
         throw err
@@ -724,12 +745,12 @@ export class Replicator {
     const start = process.hrtime.bigint()
 
     if (!enabled) {
-      await replica.restore({ outputPath: path })
+      await whileReplicaChanges(() => replica.restore({ outputPath: path }))
       this.#metrics.restored(false, start)
       return { filled: null, size: null }
     }
 
-    const result = await replica.restorePaged({ ...options, onMiss: (pgno, pages, milliseconds) => this.#metrics.pageMissed(milliseconds) })
+    const result = await whileReplicaChanges(() => replica.restorePaged({ ...options, onMiss: (pgno, pages, milliseconds) => this.#metrics.pageMissed(milliseconds) }))
     this.#metrics.restored(result.paged, start)
 
     if (result.unavailable && !this.#warnedUnavailable) {

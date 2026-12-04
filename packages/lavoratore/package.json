@@ -59,7 +59,7 @@
     "@platformatic/foundation": "^3.75.0",
     "@platformatic/generators": "^3.75.0",
     "@platformatic/globals": "^3.75.0",
-    "@platformatic/sqlite-js-stream": "^0.8.0",
+    "@platformatic/sqlite-js-stream": "^0.9.0",
     "ajv": "^8.12.0",
     "capnweb": "^0.13.0",
     "iovalkey": "^0.4.0",
