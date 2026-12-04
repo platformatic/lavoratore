@@ -162,10 +162,23 @@ test('Response.json() serializes its data once', () => {
   ok(Response.json(data) instanceof Response)
   strictEqual(calls, 1)
 
-  // An initializer which is left to the original: still once
+  // An initializer which is left to the original, which takes null or throws, depending on the version of Node.js:
+  // once in the first case, never more than once in the second
   calls = 0
-  strictEqual(Response.json(data, null).status, 200)
-  strictEqual(calls, 1)
+  let response = null
+
+  try {
+    response = Response.json(data, null)
+  } catch (err) {
+    ok(err instanceof TypeError)
+  }
+
+  if (response !== null) {
+    strictEqual(response.status, 200)
+    strictEqual(calls, 1)
+  } else {
+    ok(calls <= 1)
+  }
 })
 
 test('a body with trailers is written chunked, from its stream', async t => {
