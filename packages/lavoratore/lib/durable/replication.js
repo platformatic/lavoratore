@@ -33,10 +33,13 @@ export class Replication {
   // resumes is the token of the lease before, when the registry told that this owner released it and nobody acquired
   // it since: the activation may then keep the generation of the replica, see Replicator.activate().
   //
+  // kept tells that this owner held the lease of the token since it released the database, i.e. that the object was
+  // dormant: nothing is read from the replica then, see Replicator.activate().
+  //
   // activation names the activation, see Instance: sync() and release() carry it.
-  async activate ({ objectKey, path, token, activation = null, resumes = null, reservation = null, followers = null, application = null }) {
+  async activate ({ objectKey, path, token, activation = null, resumes = null, kept = false, reservation = null, followers = null, application = null }) {
     try {
-      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token), steps: true, ...(activation === null ? {} : { activation }), ...(resumes === null ? {} : { resumes: String(resumes) }), ...(reservation === null ? {} : { reservation }), ...(followers === null ? {} : { followers }), ...(application === null ? {} : { application }) })
+      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token), steps: true, ...(activation === null ? {} : { activation }), ...(resumes === null ? {} : { resumes: String(resumes) }), ...(kept ? { kept: true } : {}), ...(reservation === null ? {} : { reservation }), ...(followers === null ? {} : { followers }), ...(application === null ? {} : { application }) })
     } catch (err) {
       if (err.code === kReservationExpired) {
         const error = new Error(err.message)

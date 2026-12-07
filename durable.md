@@ -171,6 +171,8 @@ Everything can also be set in the application configuration file, which takes pr
 | `placement.leaseTtl` | `10000` | Object lease TTL in milliseconds, see [§7.2](#72-exclusive-ownership-leases-and-fencing). |
 | `placement.orphanPolicy` | `wait` | What to do with objects whose pod is dead, see [§10.3](#103-local-storage-and-pod-failure). |
 | `idleTimeout` | `70000` | Milliseconds of inactivity, with no requests in flight and no pending alarm handler, before an instance is evicted. |
+| `dormantTimeout` | `60000` | Milliseconds for which the thread keeps the lease of an instance it evicted, see [§10.2](#102-eviction-and-shutdown). `0` releases it at the eviction. |
+| `maxDormantObjects` | `10000` | Evicted objects each thread keeps the lease of. |
 | `limits` | Cloudflare's | Per-object limits, see [§9.7](#97-limits). `false` disables all of them. Phase 3. |
 | `secret` | derived | Key used to derive and validate IDs, see [§6](#6-identity). |
 
@@ -622,7 +624,7 @@ Concurrent first calls for the same object on the same thread share a single act
 
 ### 10.2 Eviction and shutdown
 
-- **Idle eviction:** after `idleTimeout` with an empty queue, no in-flight calls, no pending `waitUntil` and no running alarm handler, the host commits, closes the database and releases the lease. The destination binding is **kept**: it records where the object's data lives (with local storage) and keeps routing warm.
+- **Idle eviction:** after `idleTimeout` with an empty queue, no in-flight calls, no pending `waitUntil` and no running alarm handler, the host commits and closes the database. It keeps the lease for `dormantTimeout` more, renewing it: the object is dormant, and a call which wakes it on the same thread after a clean release skips the acquisition of the lease and the verification of the replica, see [dormant objects](docs/design/dormant-objects.md). The lease is released when that time is over, when the object is moved, and when the member drains or stops. The destination binding is **kept**: it records where the object's data lives (with local storage) and keeps routing warm.
 - **Graceful shutdown** (application stop, worker restart, pod termination):
   1. Stop accepting new calls (`NotOwner` with no hint, so callers re-resolve).
   2. Let in-flight calls finish for up to `leaseTtl` milliseconds (the lease is renewed meanwhile).

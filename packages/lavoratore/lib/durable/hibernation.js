@@ -21,6 +21,10 @@ export class HibernationRecord {
   // The ID of the lease the host keeps for the object, see LocalRegistry.acquireLease()
   leaseId = null
   leaseValidUntil = 0
+  // The object was evicted without hibernatable WebSockets, and the host keeps its lease until dormantUntil, see
+  // DurableObjectsHost: the record is then only what holds the lease
+  dormant = false
+  dormantUntil = 0
   releasing = null
   dropped = false
   autoResponse = null

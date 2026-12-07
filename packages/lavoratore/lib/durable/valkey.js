@@ -81,9 +81,10 @@ const acquireLeaseScript = `
 // keys, then the destination key of each object. The lease of a moved object is neither extended nor deleted: its
 // owner stops the object within the validity of the lease and releases it, see DurableObjectHost.
 //
-// The renewal carries what changed in the objects since the one before, for the index of the objects: from ARGV[4],
-// five values per object, i.e. its index in KEYS, its hash, its state, the size of its database and its open
-// WebSockets, the last two empty when they are not known. They are written for the leases which were renewed only.
+// The renewal carries what changed in the objects since the one before, for the index of the objects: after the
+// IDs of the leases, seven values per object, i.e. its index in KEYS, its hash, its state, the size of its database
+// and its open WebSockets, those two empty when they are not known, then the index of the objects in memory of its
+// namespace and its ID. They are written for the leases which were renewed only.
 //
 // ARGV[4] has the token of each lease, separated by commas, or nothing: with them, a lease is extended only while its
 // token is the one given, so that the renewal of an activation which arrives after the owner released the lease and
@@ -129,10 +130,18 @@ const renewLeasesScript = `
     end
   end
 
-  for i = 6, #ARGV, 5 do
+  for i = 6, #ARGV, 7 do
     if held[tonumber(ARGV[i])] then
       local info = ARGV[i + 1]
       redis.call('HSET', info, 'state', ARGV[i + 2])
+
+      -- A dormant object is not in memory: it leaves the index of those which are, and comes back to it, where it
+      -- was, when it wakes under the lease which was kept, which no acquisition tells
+      if ARGV[i + 2] == 'dormant' then
+        redis.call('ZREM', ARGV[i + 5], ARGV[i + 6])
+      elseif redis.call('ZSCORE', ARGV[i + 5], ARGV[i + 6]) == false then
+        redis.call('ZADD', ARGV[i + 5], tonumber(redis.call('HGET', info, 'activatedAt') or '0') or 0, ARGV[i + 6])
+      end
 
       if ARGV[i + 3] ~= '' then
         redis.call('HSET', info, 'storageBytes', ARGV[i + 3])
@@ -881,7 +890,8 @@ export class ValkeyRegistry {
         const index = indexes.get(objectKey)
 
         if (index !== undefined) {
-          changes.push(index, this.#infoKey(objectKey), state, storageBytes ?? '', webSockets ?? '')
+          const { keyId, id } = splitObjectKey(objectKey)
+          changes.push(index, this.#infoKey(objectKey), state, storageBytes ?? '', webSockets ?? '', this.#activeKey(keyId), id)
         }
       }
     }
@@ -1043,24 +1053,28 @@ export class ValkeyRegistry {
         const pipeline = this.#redis.pipeline()
 
         for (const scannedId of scanned) {
-          pipeline.zscore(active, scannedId).exists(this.#leaseKey(`${this.#application}/${keyId}/${scannedId}`))
+          const scannedKey = `${this.#application}/${keyId}/${scannedId}`
+          pipeline.zscore(active, scannedId).exists(this.#leaseKey(scannedKey)).hget(this.#infoKey(scannedKey), 'state')
         }
 
-        // In memory are the objects with a lease. Those the index has in memory without one were left by an owner
+        // In memory are the objects with a lease, but the dormant ones, whose owner keeps the lease of an object it
+        // evicted. Those the index has in memory without one were left by an owner
         // which died: they are repaired here, before the page is cut, so that it has no idle object and counts none
         const answers = scanned.length > 0 ? await pipeline.exec() : []
         const kept = []
         const dead = []
 
         for (let i = 0; i < scanned.length; i++) {
-          const [[scoreErr, score], [leaseErr, held]] = answers.slice(i * 2, i * 2 + 2)
+          const [[scoreErr, score], [leaseErr, held], [stateErr, state]] = answers.slice(i * 3, i * 3 + 3)
 
-          if (scoreErr || leaseErr) {
-            throw scoreErr ?? leaseErr
+          if (scoreErr || leaseErr || stateErr) {
+            throw scoreErr ?? leaseErr ?? stateErr
           }
 
           if (held === 1) {
-            kept.push(scanned[i])
+            if (state !== 'dormant') {
+              kept.push(scanned[i])
+            }
           } else if (score !== null) {
             dead.push(`${this.#application}/${keyId}/${scanned[i]}`)
           }
@@ -1117,7 +1131,7 @@ export class ValkeyRegistry {
     let nextOffset = from + ids.length
 
     if (inMemory && id === null && memberId === null) {
-      const live = objects.filter(object => object.state !== 'idle')
+      const live = objects.filter(object => object.state !== 'idle' && object.state !== 'dormant')
 
       // The objects removed from the ranks do not count, those which could not be removed still do
       if (ranked) {
@@ -1185,7 +1199,7 @@ export class ValkeyRegistry {
 
       // A lease tells that the object is in memory, whatever its hash says: its owner can run a version of
       // Lavoratore which does not write it
-      const state = owner === null ? 'idle' : info.state === 'hibernated' ? 'hibernated' : 'active'
+      const state = owner === null ? 'idle' : info.state === 'hibernated' || info.state === 'dormant' ? info.state : 'active'
 
       if (owner === null && (info.state !== 'idle' || score !== null)) {
         dead.push(objectKeys[i])

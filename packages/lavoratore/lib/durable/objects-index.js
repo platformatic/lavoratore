@@ -26,7 +26,8 @@ export function indexUpdatesOf (instances, { webSocketsOf, start = 0, budget = k
     const index = (start + n) % count
     const instance = instances[index]
     const hibernated = instance.hibernated === true
-    const state = hibernated ? 'hibernated' : 'active'
+    // Evicted while its owner keeps its lease: with its hibernatable WebSockets open, or dormant
+    const state = hibernated ? (instance.dormant ? 'dormant' : 'hibernated') : 'active'
     let storageBytes
 
     if (hibernated) {

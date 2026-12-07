@@ -363,6 +363,25 @@ export class PostgresTarget {
     })
   }
 
+  // The generation registered on the replica, as readGeneration(), for the owner which claimed `generation` and
+  // wakes under it with a follower to get: while that generation is the registered one, the record of the followers
+  // is created if it is not there. An owner which claimed before the mode was on has none, and claims nothing when
+  // it wakes under the same lease.
+  ensureFollowers (prefix, generation) {
+    const table = this.#table('generations')
+
+    return this.#sql.begin(async tx => {
+      const [row] = await tx`SELECT generation FROM ${table} WHERE prefix = ${prefix} FOR UPDATE`
+      const registered = row ? BigInt(row.generation) : null
+
+      if (registered !== null && registered === generation) {
+        await tx`INSERT INTO ${this.#table('followers')} (prefix, id) VALUES (${prefix}, ${randomUUID()}) ON CONFLICT DO NOTHING`
+      }
+
+      return registered
+    })
+  }
+
   // The generation of a replica, the assignment its record names and the ID of that record, read together, as
   // { generation, assignment, record }:
   // for a follower which cleans up, which deletes an entry when a later generation registered and the record does not

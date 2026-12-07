@@ -221,6 +221,11 @@ export class Instance {
   // host kept for the object while it hibernated, if it did: the lease is then the same one, and so is its token
   leaseId = null
   keptLease = null
+  // That lease, as { token, leaseId, leaseValidUntil }, for the activation which goes on under it without asking the
+  // registry: see DurableObjectsHost
+  kept = null
+  // The renewal of its lease was refused while the instance was closing: the host does not keep that lease
+  leaseRefused = false
   // The name of this activation for the replication application: its syncs and its release carry it, and those of
   // another activation of the object, which can have the same token after the registry lost data, touch nothing
   activation = randomUUID()

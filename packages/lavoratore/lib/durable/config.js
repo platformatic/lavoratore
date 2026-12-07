@@ -418,6 +418,9 @@ export function resolveDurableObjectsConfig ({ application, applications, root, 
     storagePath: resolve(root, options.storage?.path ?? defaultStoragePath),
     storageSynchronous,
     idleTimeout: options.idleTimeout ?? 70000,
+    // How long a thread keeps the lease of an object it evicted, and how many of them at most: 0 keeps none
+    dormantTimeout: options.dormantTimeout ?? 60000,
+    maxDormantObjects: options.maxDormantObjects ?? 10000,
     limits: resolveLimits(options.limits),
     // The objects each thread keeps in memory, see memory.js: null disables the cap on their number, or the eviction
     // under memory pressure

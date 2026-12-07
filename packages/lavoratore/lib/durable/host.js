@@ -371,6 +371,10 @@ export class DurableObjectHost {
   #lastRenewal
   #indexCursor
   #hibernations
+  // The records of the objects which are dormant, the one evicted first comes first: see #evict()
+  #dormant
+  // Whether this member drains, as this thread last read it: nothing stays dormant on a member which drains
+  #memberDraining
   #internalClasses
   #catalogStore
   #deployment
@@ -402,6 +406,8 @@ export class DurableObjectHost {
     this.#key = config.getApplicationKey(config.application)
     this.#instances = new Map()
     this.#hibernations = new Map()
+    this.#dormant = new Set()
+    this.#memberDraining = false
     this.#releasing = new Set()
     this.#releases = new Map()
     this.#closing = false
@@ -450,9 +456,15 @@ export class DurableObjectHost {
     return this.#instances.values()
   }
 
-  // The records of the objects which were evicted while their hibernatable WebSockets stay open
+  // The records of the objects which were evicted while the host keeps their lease: those whose hibernatable
+  // WebSockets stay open, and those which are dormant, see #evict()
   get hibernated () {
     return Array.from(this.#hibernations.values()).filter(record => record.hibernated)
+  }
+
+  // How many of them are dormant
+  get dormant () {
+    return this.#dormant.size
   }
 
   async start () {
@@ -511,7 +523,7 @@ export class DurableObjectHost {
         key: this.#config.getClusterKey(),
         // Objects are spread evenly across the threads, so this estimates the load of the member. lavoratore-caposquadra
         // sums the active instances of all the threads instead.
-        getLoad: () => (this.#instances.size + this.hibernated.length) * Math.max(getMessaging().getWorkers(this.#application).length, 1),
+        getLoad: () => (this.#instances.size + this.hibernated.length - this.#dormant.size) * Math.max(getMessaging().getWorkers(this.#application).length, 1),
         // The event loop utilization of the busiest thread of the member, as this thread last gathered it
         getUtilization: () => this.#publishedUtilization(),
         getAdvertisement: () => this.#advertisement(),
@@ -1024,6 +1036,7 @@ export class DurableObjectHost {
     // closed it, and it would refuse every assignment until the replication application is restarted
     await this.#setFollowerDraining(false)
     await this.#registry.setMemberDraining(this.#memberId, false)
+    this.#memberDraining = false
     return { resumed: true }
   }
 
@@ -2005,7 +2018,8 @@ export class DurableObjectHost {
       // is not open, i.e. during the activation
       return { objectKey, inflight: instance.inflight, webSockets, lastUsed: instance.lastUsed, load: instance.sampleLoad(), bytes: instance.knownDatabaseSize, moving: instance.draining || instance.closing }
     }
-    if (record?.hibernated) {
+    // A dormant object is not in memory, and moves as an idle one: its lease is released by the move
+    if (record?.hibernated && !record.dormant) {
       // No database is open: the size is not known
       return { objectKey, inflight: 0, webSockets: record.size, lastUsed: 0, load: 0, bytes: null, moving: false }
     }
@@ -2023,7 +2037,7 @@ export class DurableObjectHost {
       instances.push(this.#activityHere(key))
     }
     for (const [key, record] of this.#hibernations) {
-      if (record.hibernated && !this.#instances.has(key)) {
+      if (record.hibernated && !record.dormant && !this.#instances.has(key)) {
         instances.push(this.#activityHere(key))
       }
     }
@@ -2149,7 +2163,7 @@ export class DurableObjectHost {
           internal: this.#internalClasses.has(record.className),
           id: record.id,
           name: record.name ?? null,
-          state: 'hibernated',
+          state: record.dormant ? 'dormant' : 'hibernated',
           storageBytes: null,
           webSockets: record.size,
           inflight: 0,
@@ -2164,8 +2178,9 @@ export class DurableObjectHost {
 
   // The objects of this member, over its running threads, for whoever shows where the objects are, i.e. ICC through
   // watt-extra: { status: 'ok', memberId, total, truncated, objects }, where each object has its class, its ID, its
-  // name when it is known, its state (active, or hibernated), the size of its database, its open WebSockets, its calls
-  // in flight and when it was last used. An object evicted with no WebSocket open is on no member, and is not listed.
+  // name when it is known, its state (active, hibernated, or dormant), the size of its database, its open WebSockets,
+  // its calls in flight and when it was last used. An object whose lease was released is on no member, and is not
+  // listed.
   // At most limit objects are returned, the most recently used first, and total counts them all.
   //
   // The list can be narrowed, for whoever shows a page of the objects of this member, or one object: objects keeps
@@ -2273,7 +2288,7 @@ export class DurableObjectHost {
     }
 
     if (!this.#cluster) {
-      return this.#listLocalIndex(record, { prefix, id, offset, limit })
+      return this.#listLocalIndex(record, { prefix, id, inMemory: inMemory === true, offset, limit })
     }
 
     if (!this.#registry.objectsIndex) {
@@ -2366,8 +2381,9 @@ export class DurableObjectHost {
       counts[instance.record.className] = (counts[instance.record.className] ?? 0) + 1
     }
 
+    // A dormant object holds a lease and nothing in memory
     for (const [objectKey, record] of this.#hibernations) {
-      if (record.hibernated && !this.#instances.has(objectKey)) {
+      if (record.hibernated && !record.dormant && !this.#instances.has(objectKey)) {
         counts[record.className] = (counts[record.className] ?? 0) + 1
       }
     }
@@ -2396,9 +2412,15 @@ export class DurableObjectHost {
   }
 
   // The same from the objects this member has in memory, by name: all there is to list without Valkey
-  async #listLocalIndex (record, { prefix, id, offset, limit }) {
+  //
+  // A dormant object is listed, and is not in memory: it is not counted as such, and inMemory leaves it out.
+  async #listLocalIndex (record, { prefix, id, inMemory: only = false, offset, limit }) {
     let objects = (await this.#memberObjects()).filter(object => object.className === record.className)
-    const inMemory = objects.length
+    const inMemory = objects.filter(object => object.state !== 'dormant').length
+
+    if (only) {
+      objects = objects.filter(object => object.state !== 'dormant')
+    }
 
     if (id !== null) {
       objects = objects.filter(object => object.id === id)
@@ -2639,6 +2661,9 @@ export class DurableObjectHost {
   async #drain ({ own, deadline, signal, cutoff, force }) {
     const memberId = this.#memberId
     await this.#registry.setMemberDraining(memberId, true)
+    this.#memberDraining = true
+    // Before the objects are looked at: one whose lease is still there would be moved as one in memory
+    await Promise.allSettled(this.#releaseDormant(true))
 
     // Active objects are known to this thread when it moves its own, and by their lease otherwise
     const isActive = async objectKey => own
@@ -3008,6 +3033,12 @@ export class DurableObjectHost {
       return this.#pinned(this.#activate(record, id, name, key))
     }
 
+    // An object which is dormant here, under a lease which is still valid, is activated as it is called in
+    // memory: the lease is what tells that it is of this member, see #startInstance()
+    if (this.#keeps(key)) {
+      return this.#pinned(this.#activate(record, id, name, key))
+    }
+
     // Active instances hold the lease, so the placement is only checked before activating
     let owner = await this.#resolveOwner(key)
 
@@ -3243,13 +3274,28 @@ export class DurableObjectHost {
   #activate (record, id, name, key, reservation = null) {
     this.#admit(record, key)
 
-    const hibernation = this.#hibernations.get(key)
+    let hibernation = this.#hibernations.get(key)
+
+    // A dormant object whose time is over, which the renewals did not release yet: its lease is released, and the
+    // activation waits for that and asks for a new one, see #startInstance()
+    if (hibernation?.hibernated === true && hibernation.dormant && Date.now() >= hibernation.dormantUntil) {
+      this.#dropHibernation(hibernation)
+      hibernation = undefined
+    }
 
     // The lease this host kept for the object while it hibernated
     const keptLease = hibernation?.hibernated === true ? hibernation.leaseId : null
+    // And that lease itself, for a dormant object, which goes on under it: see #startInstance(). An object which
+    // hibernated with its WebSockets asks the registry for it again, as before: a registry which lost the lease gives
+    // a new one, and the sockets are kept.
+    const kept = hibernation?.hibernated === true && hibernation.dormant && hibernation.token !== null
+      ? { token: hibernation.token, leaseId: hibernation.leaseId, leaseValidUntil: hibernation.leaseValidUntil }
+      : null
 
     if (hibernation) {
       hibernation.hibernated = false
+      hibernation.dormant = false
+      this.#dormant.delete(hibernation)
     }
 
     const instance = new Instance({
@@ -3278,6 +3324,7 @@ export class DurableObjectHost {
     })
 
     instance.keptLease = keptLease
+    instance.kept = kept
     this.#instances.set(key, instance)
     this.#saturation.kept(key)
     instance.ready = this.#startInstance(instance, id, reservation)
@@ -3302,8 +3349,20 @@ export class DurableObjectHost {
       since = now
     }
 
-    try {
-      // The data of the object lives on the volume of its member, so the placement is verified without the cache
+    // The object was dormant, under a lease this host kept and renewed since: while that lease is valid the object is
+    // as one in memory, whose calls ask neither the placement nor the registry, and whose replica is the one this
+    // owner wrote last. The instance has the lease from now, so its renewals go on through the instance. A lease
+    // which ran out is acquired again below, as before.
+    let held = instance.kept !== null && Date.now() < instance.kept.leaseValidUntil
+
+    if (held) {
+      instance.token = instance.kept.token
+      instance.leaseId = instance.kept.leaseId
+      instance.leaseValidUntil = instance.kept.leaseValidUntil
+    }
+
+    // The data of the object lives on the volume of its member, so the placement is verified without the cache
+    const place = async () => {
       if (this.#cluster) {
         const owner = await this.#resolveOwner(key, true)
 
@@ -3311,6 +3370,12 @@ export class DurableObjectHost {
           this.#cluster.invalidate(key)
           throw misrouted(key, owner.memberId)
         }
+      }
+    }
+
+    try {
+      if (!held) {
+        await place()
       }
 
       step('placement')
@@ -3323,7 +3388,13 @@ export class DurableObjectHost {
       await this.#releases.get(key)
       step('waiting')
 
-      let token = await this.#acquireLease(instance)
+      // The renewals did not reach the registry while the activation waited: the lease is asked for again
+      if (held && Date.now() >= instance.leaseValidUntil) {
+        held = false
+        await place()
+      }
+
+      let token = held ? instance.token : await this.#acquireLease(instance)
       step('lease')
       // A lease which was just acquired, and not the one kept for a hibernated object: its token is new, and the
       // database cannot have it as its fence yet, see ObjectStorage. Told by the ID of the lease, not by its token: a
@@ -3335,7 +3406,7 @@ export class DurableObjectHost {
       let synchronous = 'FULL'
 
       if (this.#replication) {
-        ;({ token, uri, synchronous, steps: replicaSteps = null } = await this.#activateReplica(instance, path, token, reservation))
+        ;({ token, uri, synchronous, steps: replicaSteps = null } = await this.#activateReplica(instance, path, token, reservation, held))
         step('replica')
       }
 
@@ -3366,12 +3437,15 @@ export class DurableObjectHost {
 
       step('storage')
 
-      // Rebuild the alarm index entry if it was lost, or left behind by an update which failed
-      const alarm = instance.peekAlarm()
-      const indexed = (await this.#registry.getAlarm(key)) ?? null
+      // Rebuild the alarm index entry if it was lost, or left behind by an update which failed. Under a lease which
+      // was kept, the entry is the one the instance of before left, as for an object which stayed in memory.
+      if (!held) {
+        const alarm = instance.peekAlarm()
+        const indexed = (await this.#registry.getAlarm(key)) ?? null
 
-      if (alarm === null ? indexed !== null : indexed?.time !== alarm) {
-        await this.#updateAlarmIndex(instance, alarm)
+        if (alarm === null ? indexed !== null : indexed?.time !== alarm) {
+          await this.#updateAlarmIndex(instance, alarm)
+        }
       }
 
       step('alarm')
@@ -3442,12 +3516,14 @@ export class DurableObjectHost {
   // Registers the lease token with the replica, and restores the database unless the local copy is current. Returns
   // the token, which is raised past the generation of the replica if the registry lost data, and the URI to open the
   // database with when it is restored page by page (or null).
-  async #activateReplica (instance, path, token, reservation = null) {
+  //
+  // kept: the token is the one of a lease this host kept since it released the database, see #startInstance()
+  async #activateReplica (instance, path, token, reservation = null, kept = false) {
     const { objectKey, record } = instance
 
     try {
       const followers = await this.#followersFor()
-      const { restored, paged = false, uri = null, supportsNormal, steps = null } = await this.#replication.activate({ objectKey, path, token, activation: instance.activation, resumes: instance.resumes ?? null, reservation, followers, application: this.#application })
+      const { restored, paged = false, uri = null, supportsNormal, steps = null } = await this.#replication.activate({ objectKey, path, token, activation: instance.activation, resumes: instance.resumes ?? null, kept, reservation, followers, application: this.#application })
 
       if (restored) {
         this.#metrics.restored(record.className, paged)
@@ -3654,17 +3730,35 @@ export class DurableObjectHost {
     // An idle object whose hibernatable WebSockets are open hibernates: the host keeps its record and its lease, so
     // the next event activates it again on this thread. So does one evicted to make room, which is idle too. Any
     // other eviction closes the sockets.
-    const hibernate = (reason === 'idle' || reason === 'pressure' || reason === 'capacity') && !this.#closing && record?.size > 0 && !instance.closing
+    const idle = (reason === 'idle' || reason === 'pressure' || reason === 'capacity') && !this.#closing && !instance.closing
+    const hibernate = idle && record?.size > 0
 
-    if (record && !hibernate) {
+    // An idle object without such sockets becomes dormant: the host keeps its lease as well, for dormantTimeout, with a record
+    // which holds nothing else. Until then its next call activates it on this thread without asking the registry
+    // or the replica anything, see #startInstance(). Not on a member which drains, whose objects are to leave.
+    const dormant = idle && !hibernate && this.#config.dormantTimeout > 0 && this.#config.maxDormantObjects > 0 && instance.started && !instance.failed && !instance.draining && this.#draining === null && !this.#memberDraining && this.#isOwner(instance.id.toString())
+    const kept = hibernate || dormant
+
+    if (record && !kept) {
       this.#dropHibernation(record)
     }
 
     return instance.close(() => {
+      // A lease whose renewal was refused while the instance was closing is not kept
+      const keep = kept && instance.leaseRefused !== true
+
+      if (kept && !keep) {
+        const left = this.#hibernations.get(instance.objectKey)
+
+        if (left) {
+          this.#dropHibernation(left)
+        }
+      }
+
       if (instance.token !== null) {
         // The next reset object is closed once the last writes of this one are replicated
         const replicated = queued ? this.#replicateLast(instance).finally(() => this.#resets.release()) : null
-        const releasing = queued ? replicated.then(() => this.#releaseLease(instance.objectKey, reason === 'lease_lost', instance.closedDatabaseSize ?? null, instance.token, instance.leaseId)) : hibernate ? this.#replicateLast(instance) : this.#release(instance)
+        const releasing = queued ? replicated.then(() => this.#releaseLease(instance.objectKey, reason === 'lease_lost', instance.closedDatabaseSize ?? null, instance.token, instance.leaseId)) : keep ? this.#replicateLast(instance) : this.#release(instance)
         this.#releasing.add(releasing)
         this.#releases.set(instance.objectKey, releasing)
         releasing.finally(() => {
@@ -3676,7 +3770,8 @@ export class DurableObjectHost {
         })
         instance.releasing = releasing
 
-        if (hibernate) {
+        if (keep) {
+          const record = this.#hibernations.get(instance.objectKey) ?? this.#createHibernation(instance)
           record.hibernated = true
           record.token = instance.token
           record.leaseId = instance.leaseId
@@ -3685,6 +3780,17 @@ export class DurableObjectHost {
           // For the index of the objects, see #indexUpdates(): the next renewal says that the object hibernated
           record.storageBytes = instance.closedDatabaseSize ?? null
           record.indexed = undefined
+
+          if (dormant) {
+            record.dormant = true
+            record.dormantUntil = Date.now() + this.#config.dormantTimeout
+            this.#dormant.add(record)
+
+            // Past the limit, the one which is dormant since longer is released
+            if (this.#dormant.size > this.#config.maxDormantObjects) {
+              this.#dropHibernation(this.#dormant.values().next().value)
+            }
+          }
         }
       }
 
@@ -3714,19 +3820,73 @@ export class DurableObjectHost {
         throw new Error('The Durable Object is being evicted.')
       }
 
-      record = new HibernationRecord({
-        objectKey,
-        className: instance.record.className,
-        id: instance.id.toString(),
-        name: instance.id.name,
-        onEvent: (record, ws, type, args) => this.#deliverWebSocketEvent(record, ws, type, args),
-        onLost: record => this.#dropHibernation(record)
-      })
-
-      this.#hibernations.set(objectKey, record)
+      record = this.#createHibernation(instance)
     }
 
     return record ?? null
+  }
+
+  #createHibernation (instance) {
+    const record = new HibernationRecord({
+      objectKey: instance.objectKey,
+      className: instance.record.className,
+      id: instance.id.toString(),
+      name: instance.id.name,
+      onEvent: (record, ws, type, args) => this.#deliverWebSocketEvent(record, ws, type, args),
+      onLost: record => this.#dropHibernation(record)
+    })
+
+    this.#hibernations.set(instance.objectKey, record)
+    return record
+  }
+
+  // Whether an object is dormant on this thread, under a lease which is still valid
+  #keeps (objectKey) {
+    const record = this.#hibernations.get(objectKey)
+
+    const now = Date.now()
+
+    return record?.hibernated === true && record.dormant && record.token !== null && now < record.dormantUntil && now < record.leaseValidUntil && this.#draining === null && !this.#memberDraining
+  }
+
+  // Releases the leases of the dormant objects: all of them, or those whose time is over. Returns the releases.
+  #releaseDormant (all = false) {
+    const now = Date.now()
+    const releases = []
+
+    // The one evicted first comes first, and they all stay dormant as long
+    for (const record of this.#dormant) {
+      if (!all && now < record.dormantUntil) {
+        break
+      }
+
+      const releasing = this.#dropHibernation(record)
+
+      if (releasing !== null) {
+        releases.push(releasing)
+      }
+    }
+
+    return releases
+  }
+
+  // Nothing stays dormant on a member which drains: its idle objects are moved by rebinding them, which a lease would make
+  // wait. The flag is read as the strategy knows it, while it matters.
+  async #refreshDraining () {
+    if (!this.#cluster || (this.#dormant.size === 0 && !this.#memberDraining)) {
+      return
+    }
+
+    try {
+      this.#memberDraining = await this.#registry.isMemberDraining(this.#memberId)
+    } catch (err) {
+      this.#logger.debug({ err: ensureLoggableError(err) }, 'Cannot read whether this member drains.')
+      return
+    }
+
+    if (this.#memberDraining) {
+      this.#releaseDormant(true)
+    }
   }
 
   // Closes the WebSockets of an object whose ownership the host gives up, with 1012 as on Cloudflare, and releases the
@@ -3736,6 +3896,9 @@ export class DurableObjectHost {
       this.#hibernations.delete(record.objectKey)
     }
 
+    record.dormant = false
+    this.#dormant.delete(record)
+
     if (record.dropped) {
       return null
     }
@@ -3744,11 +3907,20 @@ export class DurableObjectHost {
 
     if (record.hibernated && record.token !== null) {
       record.hibernated = false
-      const { token, leaseId } = record
+      const { objectKey, token, leaseId } = record
 
-      const releasing = Promise.resolve(record.releasing).then(() => this.#releaseLease(record.objectKey, false, record.storageBytes ?? null, token, leaseId))
+      const releasing = Promise.resolve(record.releasing).then(() => this.#releaseLease(objectKey, false, record.storageBytes ?? null, token, leaseId))
       this.#releasing.add(releasing)
-      releasing.finally(() => this.#releasing.delete(releasing))
+      // The next activation of the object waits for it, as for the release of an eviction: it would otherwise take
+      // the lease which is being released, and lose it
+      this.#releases.set(objectKey, releasing)
+      releasing.finally(() => {
+        this.#releasing.delete(releasing)
+
+        if (this.#releases.get(objectKey) === releasing) {
+          this.#releases.delete(objectKey)
+        }
+      })
       return releasing
     }
 
@@ -3858,6 +4030,9 @@ export class DurableObjectHost {
     const instances = []
     const expiring = []
 
+    this.#releaseDormant()
+    this.#refreshDraining()
+
     // Hibernated objects keep their lease, so that their next WebSocket event activates them on this thread
     for (const instance of [...this.#instances.values(), ...this.hibernated]) {
       if (instance.token === null || instance.closing) {
@@ -3886,8 +4061,7 @@ export class DurableObjectHost {
     const sent = []
 
     for (const instance of instances) {
-      // A hibernated object is renewed through its record, for as long as it hibernates
-      sent.push({ token: instance.token, leaseId: instance.leaseId ?? null, hibernated: this.#hibernations.get(instance.objectKey) === instance })
+      sent.push({ token: instance.token, leaseId: instance.leaseId ?? null })
     }
 
     let renewed
@@ -3915,32 +4089,54 @@ export class DurableObjectHost {
     }
 
     for (let i = 0; i < instances.length; i++) {
-      const instance = instances[i]
+      const { objectKey } = instances[i]
+      const { token, leaseId } = sent[i]
 
-      // The answer is about the lease which was sent: another one is renewed by the next renewal
-      if (instance.closing || instance.token !== sent[i].token || (instance.leaseId ?? null) !== sent[i].leaseId) {
+      // The answer is about the lease which was sent, and is for who holds that lease now, see #leaseHolder(): the
+      // object can have woken, or gone dormant, while the renewal was pending. Another lease is renewed by the next
+      // renewal.
+      const holder = this.#leaseHolder(objectKey, token, leaseId)
+
+      if (holder === null) {
+        // An instance which is being evicted, and whose lease the host is about to keep: a lease which was refused
+        // is not kept, see #evict()
+        const leaving = this.#instances.get(objectKey)
+
+        if (!renewed.has(objectKey) && leaving?.closing && leaving.token === token && (leaving.leaseId ?? null) === leaseId) {
+          leaving.leaseRefused = true
+        }
+
         continue
       }
 
-      // The object woke up, or is waking up, while the renewal was pending: its record still has the token and the
-      // ID of the lease it kept, but the lease is now the matter of the instance, and so are its WebSockets
-      if (sent[i].hibernated && !instance.hibernated) {
-        continue
-      }
-
-      if (renewed.has(instance.objectKey)) {
-        instance.leaseValidUntil = Math.max(instance.leaseValidUntil, renewedAt + leaseTtl - leaseTtl / 5)
-      } else if (moved.has(instance.objectKey)) {
+      if (renewed.has(objectKey)) {
+        holder.leaseValidUntil = Math.max(holder.leaseValidUntil, renewedAt + leaseTtl - leaseTtl / 5)
+      } else if (moved.has(objectKey)) {
         // The object moved to another member, and the move did not reach this thread (yet): the lease is still held, so
         // the activation holding it is stopped as the move would, rather than reset. The activation is resolved again,
-        // by the token of the lease: a hibernated object might have been activated again while the renewal was pending
-        this.evictObject(instance.objectKey, sent[i].token, sent[i].leaseId).catch(err => {
-          this.#logger.error({ err: ensureLoggableError(err), objectKey: instance.objectKey }, 'Cannot stop a moved Durable Object.')
+        // by the token of the lease
+        this.evictObject(objectKey, token, leaseId).catch(err => {
+          this.#logger.error({ err: ensureLoggableError(err), objectKey }, 'Cannot stop a moved Durable Object.')
         })
       } else {
-        instance.fail(ownershipLost(instance.objectKey), 'lease_lost')
+        holder.fail(ownershipLost(objectKey), 'lease_lost')
       }
     }
+  }
+
+  // Who holds a lease of this thread now, told by its token and its ID: the instance of the object, or the record
+  // which keeps the lease while the object hibernates or is dormant. Null when nobody does: the object has another
+  // lease, or none yet, as one which wakes from hibernation and asks for its lease again, whose WebSockets a refusal
+  // of the lease of before must not close.
+  #leaseHolder (objectKey, token, leaseId) {
+    const instance = this.#instances.get(objectKey)
+
+    if (instance) {
+      return !instance.closing && instance.token === token && (instance.leaseId ?? null) === leaseId ? instance : null
+    }
+
+    const record = this.#hibernations.get(objectKey)
+    return record?.hibernated === true && !record.dropped && record.token === token && (record.leaseId ?? null) === leaseId ? record : null
   }
 
   // What changed since the renewal before in the objects whose leases are renewed, for the index of the objects, see

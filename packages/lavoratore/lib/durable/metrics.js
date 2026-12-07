@@ -95,7 +95,24 @@ export function createMetrics (prometheus) {
       this.reset()
 
       for (const record of getHibernated()) {
-        this.inc({ namespace: record.className })
+        if (!record.dormant) {
+          this.inc({ namespace: record.className })
+        }
+      }
+    }
+  })
+
+  metric(client.Gauge, {
+    name: 'lavoratore_do_dormant_instances',
+    help: 'Number of Durable Objects evicted without such WebSockets whose lease their thread keeps, see dormantTimeout.',
+    labelNames: ['namespace'],
+    collect () {
+      this.reset()
+
+      for (const record of getHibernated()) {
+        if (record.dormant) {
+          this.inc({ namespace: record.className })
+        }
       }
     }
   })

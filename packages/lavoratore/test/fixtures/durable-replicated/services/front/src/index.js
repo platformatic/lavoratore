@@ -97,6 +97,10 @@ export default {
           return Response.json(await env.COUNTER.getByName(name).read())
         case 'counter/burn':
           return Response.json(await env.COUNTER.getByName(name).burn(Number(url.searchParams.get('ms') ?? 100)))
+        case 'counter/gated':
+          return Response.json(await env.COUNTER.getByName(name).gated())
+        case 'counter/open':
+          return Response.json(await env.COUNTER.getByName(name).open())
         case 'counter/slow':
           return Response.json(await env.COUNTER.getByName(name).slow(Number(url.searchParams.get('ms') ?? 3000)))
         case 'counter/closes':

@@ -70,7 +70,7 @@ The worker hosting each object is chosen by rendezvous hashing of the object ID 
 
 Before activating an object, its thread acquires a lease in a registry database (`registry.db` in the storage folder), shared by all the threads of the process:
 
-- The lease is renewed while the object is active and released when it is evicted.
+- The lease is renewed while the object is active, and for `dormantTimeout` after it is evicted, while it is dormant: it is released after that time, when the object is moved, and when the Watt instance drains or stops.
 - Every lease has a fencing token, stored in the object database. Every write transaction checks it, so a thread which lost the lease can never commit, even if it was paused.
 - When the workers change, objects whose owner changed are drained: new calls are rejected and retried by the callers on the new owner, which acquires the lease once the previous owner releases it.
 - If a worker crashes, its leases expire after `placement.leaseTtl` and its objects are activated on the new owner.
@@ -220,7 +220,7 @@ With the coordinator placement, the objects of each class are indexed in Valkey:
 - `limit` is 100 at most. `nextOffset` is the `offset` of the page after this one, and null after the last page: follow it until it is null, and not `offset + limit` or the number of the objects returned, since a page can come back short, or empty, and still have others after it, see below.
 - `total` counts the objects which match, and `inMemory` the objects of the class which are in memory.
 - With `inMemory` and a `prefix`, the first 1000 objects with the prefix are read, and the ones in memory are kept: `truncated` tells that more have the prefix.
-- The `state` of an object is `active`, `hibernated` (evicted while its hibernatable WebSockets stay open) or `idle`. `memberId` is the Watt instance it is placed on. `activatedAt` is when it was last activated, and `evictedAt` when it left memory: an idle object was last used between the two.
+- The `state` of an object is `active`, `hibernated` (evicted while its hibernatable WebSockets stay open), `dormant` (evicted while its thread keeps its lease, see `dormantTimeout`) or `idle`. A dormant object is not counted among the objects in memory. `memberId` is the Watt instance it is placed on. `activatedAt` is when it was last activated, and `evictedAt` when it left memory: an idle object was last used between the two.
 - `complete` is false while a live Watt instance does not write the index: the objects it activates are missing or late.
 - The `status` is `unknown_class` for a class the application does not have, `invalid_id` for an ID which is not one of the application, and `unsupported` when `placement.objectsIndex` is false.
 
@@ -502,7 +502,7 @@ All the `replication` options are optional.
 - With retention, the replica only keeps the files needed to restore the latest snapshot. Set `replication.retention` in the configuration of the replication application; it defaults to `true` with Postgres and `false` with S3:
   - Postgres checks the lease token in the transaction which deletes files, so a former owner never deletes anything.
   - S3 deletions are best effort: a former owner that pauses between its check of the generation and its `DeleteObjects` request, for longer than the lease, can delete files after the new owner took over, and a later restore could miss them. Without retention this cannot happen, but the replica grows with every change: snapshots are still taken, and restores read the latest one and the files after it, so only storage grows. Enable it if the storage costs matter more than that window.
-- When an object is evicted, its last changes are uploaded before its lease is released. If it changed since its last snapshot, a snapshot follows in the background, so idle objects need no further work. The snapshot is rejected if another owner took over meanwhile. During shutdown, the replication application stops after these snapshots are done.
+- When an object is evicted, its last changes are uploaded. Its thread keeps its lease for `dormantTimeout` (one minute by default): the object is dormant, and when its next call wakes it on that thread after a clean eviction, the wake skips the acquisition of the lease and the verification of the replica. With followers configured, the choice of the follower can still read the replica and Valkey. The lease is released after that time, when the object is moved, and when the Watt instance drains or stops. If it changed since its last snapshot, a snapshot follows in the background, so idle objects need no further work. The snapshot is rejected if another owner took over meanwhile. During shutdown, the replication application stops after these snapshots are done.
 
 ### Restoring large objects
 
@@ -957,6 +957,7 @@ The following metrics are added to the application metrics:
 | --- | --- |
 | `lavoratore_do_active_instances{namespace}` | gauge |
 | `lavoratore_do_hibernated_instances{namespace}` | gauge: objects evicted while their hibernatable WebSockets are open |
+| `lavoratore_do_dormant_instances{namespace}` | gauge: objects evicted without such WebSockets whose lease their thread keeps, see `dormantTimeout` |
 | `lavoratore_do_storage_bytes{namespace}` | gauge |
 | `lavoratore_do_cpu_load{namespace}` | gauge: CPU time of the events of the active objects per unit of time, in cores, averaged over a minute |
 | `lavoratore_do_activations_total{namespace}` | counter |
