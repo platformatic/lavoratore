@@ -1,3 +1,5 @@
+// The parseArgs wattpm gives the commands in their context, not the one of node:util: its signature is another one
+import { parseArgs } from '@platformatic/foundation'
 import { loadApplicationsCommands } from '@platformatic/runtime'
 import { fork } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -8,7 +10,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { ok, strictEqual } from 'node:assert'
-import { parseArgs } from 'node:util'
 import { request } from 'undici'
 import { fixturesDir, linkPackage } from './helper.js'
 
