@@ -512,10 +512,13 @@ export class PostgresTarget {
     })
   }
 
-  createClient (prefix) {
+  // generation fences the client from the start, for an owner which keeps the generation the replica has: see
+  // Replicator. The others register theirs.
+  createClient (prefix, { generation = null } = {}) {
     const client = new PgReplicaClient({
       sql: this.#sql,
       prefix,
+      generation,
       schema: this.#schema,
       tablePrefix: this.#tablePrefix,
       createTables: false
@@ -952,8 +955,8 @@ export class S3Target {
     }
   }
 
-  createClient (prefix) {
-    return new S3ReplicaClient({ bucket: this.#bucket, prefix: joinKey(this.#prefix, prefix), client: this.#client })
+  createClient (prefix, { generation = null } = {}) {
+    return new S3ReplicaClient({ bucket: this.#bucket, prefix: joinKey(this.#prefix, prefix), client: this.#client, generation })
   }
 
   // The deletion is recorded with a marker object, checked first and written with If-None-Match once the replicas are

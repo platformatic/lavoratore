@@ -55,8 +55,8 @@ class MemberGateway extends RpcTarget {
 
   // The steps of a move run by another member, see DurableObjectHost.moveObject(): this member stops the object it
   // owned, or activates the object it now owns
-  evict (objectKey, token) {
-    return this.#node.handle(this.#session, router => router.evict(this.#node.application, objectKey, token))
+  evict (objectKey, token, lease = null) {
+    return this.#node.handle(this.#session, router => router.evict(this.#node.application, objectKey, token, lease))
   }
 
   prepare (objectKey, reservation, load) {
@@ -290,8 +290,8 @@ export class ClusterNode {
   // Asks a member to stop an object it owned (the activation holding the lease with the token), after the object was
   // moved away from it, or to activate an object which was moved to it. Members running a version of Lavoratore without
   // moves cannot do either.
-  evict (member, objectKey, token) {
-    return this.#send(member, 'evict', gateway => gateway.evict(objectKey, token))
+  evict (member, objectKey, token, lease = null) {
+    return this.#send(member, 'evict', gateway => gateway.evict(objectKey, token, lease))
   }
 
   prepare (member, objectKey, reservation = null, load = null) {

@@ -62,6 +62,8 @@ function namespacePrefix (prefix) {
 // The longest wait between two rounds which settle the assignments closed databases left, see #settleLater()
 const maxSettleDelay = 60000
 
+const maxCleanReleases = 100000
+
 function inactive (path) {
   const error = new Error(`The database "${path}" is not being replicated.`)
   error.code = 'PLT_LAVORATORE_REPLICATION_INACTIVE'
@@ -135,6 +137,8 @@ export class Replicator {
   #maxReleaseSnapshots
   #releasing
   #awaitingSnapshot
+  // The databases this replication worker released cleanly, see #reuse(): path -> what the release left
+  #clean = new Map()
 
   // retention is a boolean, or undefined to enforce it only where deletions are fenced (Postgres, not S3)
   // createTarget is replaceable, for the tests which interleave operations
@@ -207,7 +211,12 @@ export class Replicator {
   //
   // steps asks for how long each step waited, in milliseconds, as the steps of the result: claim and register (the
   // generation), deleted (the check of the namespace), position, recover, snapshot and restore, those which ran.
-  activate ({ path, url, prefix, token, reservation = null, followers = false, application = null, steps: withSteps = false }) {
+  //
+  // token is the token of the lease of the owner, and the generation the activation claims, unless resumes lets it
+  // keep the one the replica has: see #reuse(). activation names the activation: sync() and release() which carry
+  // another name are those of another activation, and touch nothing. The owner gives one which is never used twice:
+  // a token can be, when the registry lost data. Without it, the token is the name.
+  activate ({ path, url, prefix, token, activation = null, resumes = null, reservation = null, followers = false, application = null, steps: withSteps = false }) {
     let restore
 
     try {
@@ -224,8 +233,11 @@ export class Replicator {
         this.#closeDatabase(path, previous)
       }
 
+      // What the release of this database left, if it was clean: it is used by this activation or by none
+      const clean = this.#clean.get(path) ?? null
+      this.#clean.delete(path)
+
       const target = await this.#getTarget(url)
-      const client = target.createClient(prefix)
 
       // How long each step of the activation waited, in milliseconds, for whoever wants to know where the time of a
       // first call goes: observed as a metric, and returned with the result when asked. Steps which run together
@@ -240,6 +252,23 @@ export class Replicator {
           steps[step] = (steps[step] ?? 0) + Number(process.hrtime.bigint() - start) / 1e6
         }
       }
+
+      const recovers = this.#followers !== null && target.supportsFollowers
+      const lease = BigInt(token)
+
+      if (clean !== null && resumes !== null && clean.lease === BigInt(resumes) && clean.url === url && clean.prefix === prefix && !followers) {
+        const reused = await this.#reuse({ path, url, prefix, lease, activation: activation ?? String(token), clean, target, timed })
+
+        if (reused !== null) {
+          for (const [step, milliseconds] of Object.entries(steps)) {
+            this.#metrics.activationStep(step, milliseconds)
+          }
+
+          return withSteps ? { ...reused, steps } : reused
+        }
+      }
+
+      const client = target.createClient(prefix)
 
       // Generations grow with every owner. The one of this activation is claimed above the registered one, atomically
       // with reading it, so that an owner registering in between is seen as another generation, whose uploads cannot
@@ -261,7 +290,6 @@ export class Replicator {
       // A member which has not learned about the deletion of the namespace yet cannot bring its objects back. The
       // check follows the registration: a deletion writes its marker before fencing the replicas, so either this
       // activation sees the marker, or the deletion raises the generation registered above.
-      const recovers = this.#followers !== null && target.supportsFollowers
       const checkDeleted = async () => {
         if (await timed('deleted', () => target.isNamespaceDeleted(namespacePrefix(prefix)))) {
           throw namespaceDeleted(namespacePrefix(prefix))
@@ -361,7 +389,10 @@ export class Replicator {
         released: false,
         awaitingSnapshot: false,
         filling: filled !== null,
-        following
+        following,
+        lease,
+        activation: activation ?? String(token),
+        generation
       })
 
       if (filled !== null) {
@@ -403,6 +434,70 @@ export class Replicator {
 
       throw err
     })
+  }
+
+  // The activation of a database which this replication worker released cleanly, for the owner which had it, under a
+  // new lease: it keeps the generation the replica has, and neither claims nor registers one. Returns the result of
+  // the activation, or null when the generation cannot be reused: the activation then goes on in full, under the
+  // token of the lease.
+  //
+  // What makes it safe, each of them needed (see docs/design/wake-reuse.md):
+  // - the release was clean: its last sync succeeded, the database was whole, and no follower held anything. It is
+  //   remembered in memory, so by this process only, and used once;
+  // - resumes: the registry told the owner that it is the one which released the lease, in the same process, and
+  //   that nobody acquired it since. The lease of the release is the one it names;
+  // - the replica still has the generation of the release, read now. The registry is not a proof: restored to a
+  //   state of before, it says the same after another owner wrote. That owner claimed a generation, so the read
+  //   tells, and a generation claimed after the read refuses the uploads of this one, as for any former owner;
+  // - the namespace is not deleted.
+  // When the generation or the deletions cannot be read, the activation fails, and nothing is opened: the local copy
+  // is not served on the word of the registry.
+  async #reuse ({ path, url, prefix, lease, activation, clean, target, timed }) {
+    const [registered, deleted] = await Promise.all([
+      timed('generation', () => target.readGeneration(prefix)),
+      timed('deleted', () => target.isNamespaceDeleted(namespacePrefix(prefix)))
+    ])
+
+    if (deleted) {
+      throw namespaceDeleted(namespacePrefix(prefix))
+    }
+
+    if (registered !== clean.generation || !existsSync(path)) {
+      return null
+    }
+
+    // The client is fenced by the generation it is made with, as registerGeneration() would leave it
+    const client = target.createClient(prefix, { generation: clean.generation })
+    const replica = new Replica(path, client, undefined, { position: clean.txid })
+
+    try {
+      if ((await replica.localPos()) !== clean.txid) {
+        replica.close()
+        return null
+      }
+    } catch (err) {
+      replica.close()
+      throw err
+    }
+
+    this.#databases.set(path, {
+      replica,
+      url,
+      prefix,
+      retention: this.#retention ?? target.defaultRetention,
+      snapshotTxid: clean.snapshotTxid,
+      snapshotAt: clean.snapshotAt,
+      maintaining: false,
+      released: false,
+      awaitingSnapshot: false,
+      filling: false,
+      following: null,
+      lease,
+      activation,
+      generation: clean.generation
+    })
+
+    return { restored: false, paged: false, uri: null, txid: clean.txid.toString(), reused: true, generation: clean.generation.toString() }
   }
 
   // What a follower asks the replica before it accepts an assignment, see FollowerStore: whether the token is the
@@ -617,24 +712,26 @@ export class Replicator {
   // uploading a snapshot. No sync of the database may run in between: the owner has at most one sync in flight, and
   // the maintenance it would make due is postponed to the next sync, so that its read transaction does not keep the
   // checkpoint from completing.
-  sync ({ path, checkpoint = false }) {
+  //
+  // activation, when given, is the one which asks: the sync of another activation uploads nothing.
+  sync ({ path, checkpoint = false, activation = null }) {
     const start = process.hrtime.bigint()
 
     return this.#run(path, async database => {
       this.#metrics.syncQueued(start)
 
-      if (!database || database.released) {
+      if (!database || database.released || (activation !== null && database.activation !== activation)) {
         throw inactive(path)
       }
 
-      const token = await whileReplicaChanges(async () => checkpoint ? database.replica.prepareCheckpoint() : (await database.replica.sync(), null))
+      const prepared = await whileReplicaChanges(async () => checkpoint ? database.replica.prepareCheckpoint() : (await database.replica.sync(), null))
       const txid = await whileReplicaChanges(() => database.replica.pos())
 
       if (!checkpoint && !database.filling && this.#snapshotDue(database, txid)) {
         this.#scheduleMaintenance(path, database)
       }
 
-      return token ? { txid: txid.toString(), checkpoint: token } : { txid: txid.toString() }
+      return prepared ? { txid: txid.toString(), checkpoint: prepared } : { txid: txid.toString() }
     })
   }
 
@@ -642,15 +739,21 @@ export class Replicator {
   // can release its lease. If the database changed since its last snapshot, a final snapshot is taken afterwards, in
   // the background, and the database is closed once it is done. The snapshot is fenced like any upload, so it is
   // rejected if a new owner took over in the meantime.
-  release ({ path }) {
+  //
+  // activation, when given, is the one which releases: the release of another activation, i.e. one which arrives
+  // after the database was activated again, closes nothing. Returns { clean } for the database it released, and
+  // null when there was none.
+  release ({ path, activation = null }) {
     return this.#run(path, async database => {
-      if (!database || database.released) {
+      if (!database || database.released || (activation !== null && database.activation !== activation)) {
         return null
       }
 
       database.released = true
       this.#releasing++
       let txid
+      // Before anything is closed: a restore page by page which did not end leaves a database which is not whole
+      const whole = !database.filling
 
       try {
         await whileReplicaChanges(() => database.replica.sync())
@@ -663,6 +766,14 @@ export class Replicator {
         throw err
       } finally {
         this.#releasing--
+      }
+
+      // The release is clean: the next activation of this database, by the owner which had it, may keep its
+      // generation, see #reuse(). Not with a follower: its record names the generation and the token as one.
+      const clean = whole && database.following === null && database.lease !== undefined
+
+      if (clean) {
+        this.#rememberClean(path, { lease: database.lease, generation: database.generation, txid, url: database.url, prefix: database.prefix, snapshotTxid: database.snapshotTxid, snapshotAt: database.snapshotAt })
       }
 
       // A snapshot is due: the database changed since the last one, or an earlier sync asked for one which did not
@@ -682,8 +793,19 @@ export class Replicator {
         this.#scheduleMaintenance(path, database)
       }
 
-      return null
+      return { clean }
     })
+  }
+
+  // The clean releases are kept for as many databases as this: past it the oldest is forgotten, and its object
+  // activates in full
+  #rememberClean (path, release) {
+    this.#clean.delete(path)
+    this.#clean.set(path, release)
+
+    if (this.#clean.size > maxCleanReleases) {
+      this.#clean.delete(this.#clean.keys().next().value)
+    }
   }
 
   // Deletes the replicas of all the databases under a prefix, i.e. those of a Durable Object namespace deleted by a

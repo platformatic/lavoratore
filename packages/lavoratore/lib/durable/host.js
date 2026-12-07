@@ -3,7 +3,7 @@ import { getITC, getMessaging, getSendHealthSignal, getWorkerId } from '@platfor
 import { newMessagePortRpcSession, RpcTarget } from 'capnweb'
 import { existsSync, rmSync } from 'node:fs'
 import { hostname } from 'node:os'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { threadId } from 'node:worker_threads'
@@ -248,8 +248,8 @@ class HostGateway extends RpcTarget {
   }
 
   // The steps of a move run in the thread owning the object, see moveObject()
-  evict (objectKey, token) {
-    return this.#host.evictObject(objectKey, token)
+  evict (objectKey, token, lease = null) {
+    return this.#host.evictObject(objectKey, token, lease)
   }
 
   prepare (objectKey, reservation, load) {
@@ -335,6 +335,8 @@ export class DurableObjectHost {
   #cluster
   #memberId
   #owner
+  // This host, among those which had the same owner name: a restart of the process, or of the thread, makes another
+  #incarnation = randomUUID()
   #key
   #instances
   #closing
@@ -1529,7 +1531,7 @@ export class DurableObjectHost {
       return null
     }
 
-    const { outcome, token } = await this.#registry.rebindDestination(objectKey, this.#memberId, target.memberId)
+    const { outcome, token, lease = null } = await this.#registry.rebindDestination(objectKey, this.#memberId, target.memberId)
 
     if (outcome !== 'rebound') {
       return null
@@ -1539,9 +1541,10 @@ export class DurableObjectHost {
     this.#metrics.moved(record.className, 'drain', 'moved')
     this.#logger.info({ objectKey, to: target.memberId }, 'A Durable Object placed on this draining member was moved before its activation.')
 
-    // Activated by a thread of this member meanwhile: that thread evicts it, as moved
+    // Activated by a thread of this member meanwhile: that thread evicts it, as moved. The eviction names the lease
+    // by its ID too, as the one of a move: see evictObject().
     if (token !== null) {
-      this.#router.evict(this.#application, objectKey, token).catch(() => {})
+      this.#router.evict(this.#application, objectKey, token, lease).catch(() => {})
     }
 
     return { memberId: target.memberId, address: target.address }
@@ -1651,12 +1654,12 @@ export class DurableObjectHost {
         // From now on the object belongs to the target: callers with a stale placement learn it on their next call
         rebound: () => this.#cluster.invalidate(objectKey),
         // The steps run in the thread owning the object on each member: through the router on this member
-        evict: (source, token) => {
+        evict: (source, token, lease) => {
           if (local) {
-            return this.evictObject(objectKey, token)
+            return this.evictObject(objectKey, token, lease)
           }
 
-          return this.#cluster.isSelf(source) ? this.#router.evict(this.#application, objectKey, token) : this.#cluster.evict(source, objectKey, token)
+          return this.#cluster.isSelf(source) ? this.#router.evict(this.#application, objectKey, token, lease) : this.#cluster.evict(source, objectKey, token, lease)
         },
         activate: (target, reservation) => reaching(target, () => this.#router.prepare(this.#application, objectKey, reservation, load), () => this.#cluster.prepare(target, objectKey, reservation, load)),
         bytes,
@@ -2796,15 +2799,18 @@ export class DurableObjectHost {
   // one of the lease held when the placement was rebound: an eviction delivered late, after the object moved back and
   // was activated here again with a new lease, changes nothing. Returns { evicted } once the lease is released; false
   // when the activation to stop was not found.
-  async evictObject (objectKey, token) {
+  async evictObject (objectKey, token, leaseId = null) {
     this.#cluster?.invalidate(objectKey)
 
+    // The ID of the lease, when the eviction names it: a registry which lost data gives a token twice, and the
+    // eviction of the activation which had it first must not stop the one which has it now
+    const another = held => leaseId !== null && (held.leaseId ?? null) !== leaseId
     const instance = this.#instances.get(objectKey)
 
     if (!instance) {
       const record = this.#hibernations.get(objectKey)
 
-      if (!record?.hibernated || record.token !== token) {
+      if (!record?.hibernated || record.token !== token || another(record)) {
         return { evicted: false }
       }
 
@@ -2812,7 +2818,7 @@ export class DurableObjectHost {
       return { evicted: true }
     }
 
-    if (instance.token !== token) {
+    if (instance.token !== token || another(instance)) {
       return { evicted: false }
     }
 
@@ -3239,6 +3245,9 @@ export class DurableObjectHost {
 
     const hibernation = this.#hibernations.get(key)
 
+    // The lease this host kept for the object while it hibernated
+    const keptLease = hibernation?.hibernated === true ? hibernation.leaseId : null
+
     if (hibernation) {
       hibernation.hibernated = false
     }
@@ -3268,6 +3277,7 @@ export class DurableObjectHost {
       replicate: this.#replication ? (instance, options) => this.#replicate(instance, options) : null
     })
 
+    instance.keptLease = keptLease
     this.#instances.set(key, instance)
     this.#saturation.kept(key)
     instance.ready = this.#startInstance(instance, id, reservation)
@@ -3315,6 +3325,10 @@ export class DurableObjectHost {
 
       let token = await this.#acquireLease(instance)
       step('lease')
+      // A lease which was just acquired, and not the one kept for a hibernated object: its token is new, and the
+      // database cannot have it as its fence yet, see ObjectStorage. Told by the ID of the lease, not by its token: a
+      // registry which lost data while the object hibernated gives the token it kept to a new lease.
+      const fresh = instance.keptLease === null || instance.leaseId !== instance.keptLease
       const path = this.#databasePath(record, id)
       // The URI to open the database with, when it is restored page by page
       let uri = null
@@ -3326,10 +3340,10 @@ export class DurableObjectHost {
       }
 
       try {
-        await instance.start(path, token, uri, synchronous)
+        await instance.start(path, token, uri, synchronous, fresh)
       } catch (err) {
-        // The database has a newer token than the registry, which can only happen if the registry lost data, since
-        // this thread holds the lease
+        // The database has the token of the lease or a newer one, which can only happen if the registry lost data,
+        // since this thread holds the lease
         const raised = err.fence === undefined ? null : await this.#registry.raiseFence(key, this.#owner, err.fence + 1)
 
         if (raised === null) {
@@ -3337,7 +3351,17 @@ export class DurableObjectHost {
         }
 
         this.#logger.warn({ objectKey: key }, 'The fencing token of a Durable Object was behind its database. The registry might have lost data.')
-        await instance.start(path, raised, uri, synchronous)
+        token = raised
+        instance.token = raised
+        instance.resumes = null
+
+        // The replica is activated again under the token which was raised, in full: what the replication application
+        // has for this object is the token of before. The reservation of a move was used by the first activation.
+        if (this.#replication) {
+          ;({ token, uri, synchronous } = await this.#activateReplica(instance, path, raised))
+        }
+
+        await instance.start(path, token, uri, synchronous, true)
       }
 
       step('storage')
@@ -3372,12 +3396,15 @@ export class DurableObjectHost {
     const deadline = started + leaseTtl + 1000
     let delay = 25
 
+    // The ID of the lease, if this call is the one which acquires it
+    const leaseId = randomUUID()
+
     while (true) {
       const acquiredAt = Date.now()
       let lease
 
       try {
-        lease = await this.#registry.acquireLease(instance.objectKey, this.#owner, leaseTtl, this.#memberId, { name: instance.id.name ?? null })
+        lease = await this.#registry.acquireLease(instance.objectKey, this.#owner, leaseTtl, this.#memberId, { name: instance.id.name ?? null, incarnation: this.#incarnation, lease: leaseId })
       } catch (err) {
         // The cause is not attached, since errors are serialized across Cap'n Web sessions
         throw unavailable(`Cannot acquire the lease of the Durable Object "${instance.objectKey}": ${err.message}`, true)
@@ -3391,6 +3418,9 @@ export class DurableObjectHost {
 
       if (lease.token !== undefined) {
         instance.token = lease.token
+        instance.leaseId = lease.lease ?? null
+        // The lease before, when this host released it and nobody had it since: see Replicator.activate()
+        instance.resumes = lease.resumes ?? null
         instance.leaseValidUntil = acquiredAt + leaseTtl - leaseTtl / 5
         this.#metrics.leaseWait(Date.now() - started)
         return lease.token
@@ -3417,7 +3447,7 @@ export class DurableObjectHost {
 
     try {
       const followers = await this.#followersFor()
-      const { restored, paged = false, uri = null, supportsNormal, steps = null } = await this.#replication.activate({ objectKey, path, token, reservation, followers, application: this.#application })
+      const { restored, paged = false, uri = null, supportsNormal, steps = null } = await this.#replication.activate({ objectKey, path, token, activation: instance.activation, resumes: instance.resumes ?? null, reservation, followers, application: this.#application })
 
       if (restored) {
         this.#metrics.restored(record.className, paged)
@@ -3435,6 +3465,7 @@ export class DurableObjectHost {
 
       this.#logger.warn({ objectKey }, 'The fencing token of a Durable Object was behind its replica. The registry might have lost data.')
       instance.token = raised
+      instance.resumes = null
       // The reservation of the restore, when the activation is the one of a move, was kept for this
       return this.#activateReplica(instance, path, raised, reservation)
     }
@@ -3552,7 +3583,7 @@ export class DurableObjectHost {
   async #replicate (instance, { checkpoint = false } = {}) {
     const start = process.hrtime.bigint()
     const path = this.#databasePath(instance.record, instance.id.toString())
-    const token = await this.#replication.sync({ objectKey: instance.objectKey, path, checkpoint })
+    const token = await this.#replication.sync({ objectKey: instance.objectKey, path, checkpoint, activation: instance.activation })
     this.#metrics.replicated(instance.record.className, start)
     return token
   }
@@ -3561,15 +3592,18 @@ export class DurableObjectHost {
   async #release (instance) {
     const { objectKey } = instance
 
+    // The lease is read now: the instance is the one of this release, whatever the object becomes meanwhile
+    const { token, leaseId } = instance
+
     await this.#replicateLast(instance)
-    await this.#releaseLease(objectKey, false, instance.closedDatabaseSize ?? null)
+    await this.#releaseLease(objectKey, false, instance.closedDatabaseSize ?? null, token, leaseId)
   }
 
   async #replicateLast (instance) {
     const { objectKey, record } = instance
 
     try {
-      await this.#replication?.release({ objectKey, path: this.#databasePath(record, instance.id.toString()) })
+      await this.#replication?.release({ objectKey, path: this.#databasePath(record, instance.id.toString()), activation: instance.activation })
     } catch (err) {
       // A former owner cannot replicate anymore, as expected
       const level = err.code === kOwnershipLost ? 'debug' : 'error'
@@ -3580,9 +3614,13 @@ export class DurableObjectHost {
   // With lost, the lease was lost already, i.e. the registry could not be reached: it expires on its own, and a
   // release which fails too is not an error of each object. storageBytes is the size the database of the object had
   // when it left memory, for the index of the objects.
-  async #releaseLease (objectKey, lost = false, storageBytes = null) {
+  //
+  // token is the one of the lease which is released: a release which arrives after this host acquired the lease
+  // again, under the next token, leaves that one alone.
+  // leaseId tells it from another lease with the same token, which a registry which lost data gives.
+  async #releaseLease (objectKey, lost = false, storageBytes = null, token = null, leaseId = null) {
     try {
-      await this.#registry.releaseLease(objectKey, this.#owner, { storageBytes })
+      await this.#registry.releaseLease(objectKey, this.#owner, { storageBytes, token, incarnation: this.#incarnation, lease: leaseId })
     } catch (err) {
       if (lost) {
         this.#logger.debug({ err: ensureLoggableError(err), objectKey }, 'Cannot release the lease of a Durable Object.')
@@ -3626,7 +3664,7 @@ export class DurableObjectHost {
       if (instance.token !== null) {
         // The next reset object is closed once the last writes of this one are replicated
         const replicated = queued ? this.#replicateLast(instance).finally(() => this.#resets.release()) : null
-        const releasing = queued ? replicated.then(() => this.#releaseLease(instance.objectKey, reason === 'lease_lost', instance.closedDatabaseSize ?? null)) : hibernate ? this.#replicateLast(instance) : this.#release(instance)
+        const releasing = queued ? replicated.then(() => this.#releaseLease(instance.objectKey, reason === 'lease_lost', instance.closedDatabaseSize ?? null, instance.token, instance.leaseId)) : hibernate ? this.#replicateLast(instance) : this.#release(instance)
         this.#releasing.add(releasing)
         this.#releases.set(instance.objectKey, releasing)
         releasing.finally(() => {
@@ -3641,6 +3679,7 @@ export class DurableObjectHost {
         if (hibernate) {
           record.hibernated = true
           record.token = instance.token
+          record.leaseId = instance.leaseId
           record.leaseValidUntil = instance.leaseValidUntil
           record.releasing = releasing
           // For the index of the objects, see #indexUpdates(): the next renewal says that the object hibernated
@@ -3705,8 +3744,9 @@ export class DurableObjectHost {
 
     if (record.hibernated && record.token !== null) {
       record.hibernated = false
+      const { token, leaseId } = record
 
-      const releasing = Promise.resolve(record.releasing).then(() => this.#releaseLease(record.objectKey, false, record.storageBytes ?? null))
+      const releasing = Promise.resolve(record.releasing).then(() => this.#releaseLease(record.objectKey, false, record.storageBytes ?? null, token, leaseId))
       this.#releasing.add(releasing)
       releasing.finally(() => this.#releasing.delete(releasing))
       return releasing
@@ -3841,6 +3881,15 @@ export class DurableObjectHost {
 
     const renewedAt = Date.now()
     const updates = this.#registry.objectsIndex ? this.#indexUpdates(instances) : []
+    // The lease each one has now: the answer is about that lease, and is dropped for one which has another when it
+    // comes, e.g. after its token was raised
+    const sent = []
+
+    for (const instance of instances) {
+      // A hibernated object is renewed through its record, for as long as it hibernates
+      sent.push({ token: instance.token, leaseId: instance.leaseId ?? null, hibernated: this.#hibernations.get(instance.objectKey) === instance })
+    }
+
     let renewed
     let moved
 
@@ -3848,7 +3897,8 @@ export class DurableObjectHost {
     this.#lastRenewal = renewedAt
 
     try {
-      ;({ renewed, moved } = await this.#registry.renewLeases(this.#owner, leaseTtl, instances.map(instance => instance.objectKey), this.#memberId, updates.map(({ update }) => update)))
+      // With the token of each lease: the renewal of an instance does not extend the lease of the next one
+      ;({ renewed, moved } = await this.#registry.renewLeases(this.#owner, leaseTtl, instances.map(instance => instance.objectKey), this.#memberId, updates.map(({ update }) => update), sent.map(({ token }) => token), sent.map(({ leaseId }) => leaseId)))
     } catch (err) {
       // The instances stop writing on their own once the lease could have expired
       this.#logger.error({ err: ensureLoggableError(err) }, 'Cannot renew the leases of the Durable Objects.')
@@ -3864,8 +3914,17 @@ export class DurableObjectHost {
       }
     }
 
-    for (const instance of instances) {
-      if (instance.closing) {
+    for (let i = 0; i < instances.length; i++) {
+      const instance = instances[i]
+
+      // The answer is about the lease which was sent: another one is renewed by the next renewal
+      if (instance.closing || instance.token !== sent[i].token || (instance.leaseId ?? null) !== sent[i].leaseId) {
+        continue
+      }
+
+      // The object woke up, or is waking up, while the renewal was pending: its record still has the token and the
+      // ID of the lease it kept, but the lease is now the matter of the instance, and so are its WebSockets
+      if (sent[i].hibernated && !instance.hibernated) {
         continue
       }
 
@@ -3875,7 +3934,7 @@ export class DurableObjectHost {
         // The object moved to another member, and the move did not reach this thread (yet): the lease is still held, so
         // the activation holding it is stopped as the move would, rather than reset. The activation is resolved again,
         // by the token of the lease: a hibernated object might have been activated again while the renewal was pending
-        this.evictObject(instance.objectKey, instance.token).catch(err => {
+        this.evictObject(instance.objectKey, sent[i].token, sent[i].leaseId).catch(err => {
           this.#logger.error({ err: ensureLoggableError(err), objectKey: instance.objectKey }, 'Cannot stop a moved Durable Object.')
         })
       } else {
@@ -3916,8 +3975,9 @@ export class DurableObjectHost {
 
     try {
       if (this.#registry.synchronous) {
+        // By its token: the renewal of an instance does not extend the lease this owner has for the next one
         for (const instance of instances) {
-          if (this.#registry.acquireLease(instance.objectKey, this.#owner, leaseTtl).token === instance.token) {
+          if (this.#registry.renewLease(instance.objectKey, this.#owner, leaseTtl, instance.token, instance.leaseId ?? null)) {
             owned.add(instance.objectKey)
           }
         }

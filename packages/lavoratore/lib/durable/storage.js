@@ -77,6 +77,7 @@ export class ObjectStorage {
   #db
   #path
   #token
+  #fresh
   #objectKey
   #sqlEnabled
   #limits
@@ -104,11 +105,15 @@ export class ObjectStorage {
   // for a database the replication application restores page by page. A query then waits for the pages it reads which
   // are not restored yet, blocking the thread for a round trip to the replica; one that cannot get them fails, which
   // resets the instance.
-  constructor ({ path, uri = null, token, objectKey, sql = true, replicated = false, synchronous = 'FULL', limits = defaultLimits, hooks = {} }) {
+  // fresh tells that the token is the one of a lease which was just acquired, and not one the owner kept: no owner
+  // can have written under it yet, so a database whose fence is that token already was written by another
+  // activation with the same token, which a registry which lost data gives twice. It is refused as a higher fence.
+  constructor ({ path, uri = null, token, fresh = false, objectKey, sql = true, replicated = false, synchronous = 'FULL', limits = defaultLimits, hooks = {} }) {
     mkdirSync(dirname(path), { recursive: true })
 
     this.#path = path
     this.#token = token
+    this.#fresh = fresh
     this.#objectKey = objectKey
     this.#sqlEnabled = sql
     this.#limits = limits
@@ -512,7 +517,7 @@ export class ObjectStorage {
 
       // A newer owner wrote to the database. The token is reported, so that the host can tell a stale lease from a
       // registry which lost its fencing counters.
-      if (fence !== null && fence > this.#token) {
+      if (fence !== null && (fence > this.#token || (this.#fresh && fence === this.#token))) {
         const error = ownershipLost(this.#objectKey)
         error.fence = fence
         throw error
