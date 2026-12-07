@@ -1,5 +1,8 @@
 import { deepStrictEqual, match, ok, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Redis } from 'iovalkey'
@@ -564,7 +567,13 @@ test('a dormant object is listed, and is not counted among the objects in memory
 })
 
 test('without Valkey, a dormant object is listed with the objects of its class, and is not counted as in memory', async t => {
+  // Out of the folder of the application, which Watt watches
+  const storage = await mkdtemp(join(tmpdir(), 'lavoratore-index-'))
+  process.env.PLT_TESTS_DO_STORAGE = storage
+
   const { runtime, url } = await createRuntime(t, 'durable')
+  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
+
   const name = `dormant-${randomUUID()}`
   strictEqual((await (await fetch(`${url}/counter/${name}/increment`)).json()).value, 1)
 
