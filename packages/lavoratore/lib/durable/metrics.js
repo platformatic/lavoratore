@@ -6,6 +6,7 @@ export const noopMetrics = {
   called: noop,
   routed: noop,
   leaseWait: noop,
+  activationStep: noop,
   alarmLag: noop,
   replicated: noop,
   restored: noop,
@@ -160,6 +161,13 @@ export function createMetrics (prometheus) {
     help: 'Time spent waiting to acquire the lease of a Durable Object.'
   })
 
+  const activationSteps = metric(client.Histogram, {
+    name: 'lavoratore_do_activation_step_seconds',
+    help: 'Time each step of the activation of a Durable Object took: placement (the owner is verified), waiting (for the last instance of the object), lease, replica, storage (the database is opened), alarm (its index is checked).',
+    labelNames: ['step'],
+    buckets: [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5]
+  })
+
   const alarmLag = metric(client.Histogram, {
     name: 'lavoratore_do_alarm_lag_seconds',
     help: 'Delay between the scheduled time of Durable Object alarms and their execution.'
@@ -219,6 +227,9 @@ export function createMetrics (prometheus) {
     },
     leaseWait (milliseconds) {
       leaseWait.observe(milliseconds / 1000)
+    },
+    activationStep (step, milliseconds) {
+      activationSteps.observe({ step }, milliseconds / 1000)
     },
     alarmLag (milliseconds) {
       alarmLag.observe(Math.max(milliseconds, 0) / 1000)

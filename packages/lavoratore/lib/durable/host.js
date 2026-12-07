@@ -3280,6 +3280,18 @@ export class DurableObjectHost {
   async #startInstance (instance, id, reservation = null) {
     const { record, objectKey: key } = instance
 
+    // How long each step of the activation took, in milliseconds: placement (the owner is verified), waiting (for
+    // what the last instance of the object still had to do), lease, replica (its steps are in replica), storage (the
+    // database is opened) and alarm (its index is checked). Observed as a metric, and logged at the debug level.
+    const steps = {}
+    let replicaSteps = null
+    let since = process.hrtime.bigint()
+    const step = name => {
+      const now = process.hrtime.bigint()
+      steps[name] = (steps[name] ?? 0) + Number(now - since) / 1e6
+      since = now
+    }
+
     try {
       // The data of the object lives on the volume of its member, so the placement is verified without the cache
       if (this.#cluster) {
@@ -3291,21 +3303,26 @@ export class DurableObjectHost {
         }
       }
 
+      step('placement')
+
       // The last writes of the hibernated instance are replicated before the object is activated again
       await this.#hibernations.get(key)?.releasing
 
       // And so is the lease of an instance of the object which was just evicted released: it is the lease of this
       // thread, which the activation takes again, and a release which came after would take it away
       await this.#releases.get(key)
+      step('waiting')
 
       let token = await this.#acquireLease(instance)
+      step('lease')
       const path = this.#databasePath(record, id)
       // The URI to open the database with, when it is restored page by page
       let uri = null
       let synchronous = 'FULL'
 
       if (this.#replication) {
-        ;({ token, uri, synchronous } = await this.#activateReplica(instance, path, token, reservation))
+        ;({ token, uri, synchronous, steps: replicaSteps = null } = await this.#activateReplica(instance, path, token, reservation))
+        step('replica')
       }
 
       try {
@@ -3323,6 +3340,8 @@ export class DurableObjectHost {
         await instance.start(path, raised, uri, synchronous)
       }
 
+      step('storage')
+
       // Rebuild the alarm index entry if it was lost, or left behind by an update which failed
       const alarm = instance.peekAlarm()
       const indexed = (await this.#registry.getAlarm(key)) ?? null
@@ -3331,8 +3350,15 @@ export class DurableObjectHost {
         await this.#updateAlarmIndex(instance, alarm)
       }
 
+      step('alarm')
       instance.markStarted()
       this.#metrics.activated(record.className)
+
+      for (const name of Object.keys(steps)) {
+        this.#metrics.activationStep(name, steps[name])
+      }
+
+      this.#logger.debug({ objectKey: key, steps, replica: replicaSteps }, 'Activated a Durable Object.')
     } catch (err) {
       instance.fail(err, 'error')
       throw err
@@ -3391,7 +3417,7 @@ export class DurableObjectHost {
 
     try {
       const followers = await this.#followersFor()
-      const { restored, paged = false, uri = null, supportsNormal } = await this.#replication.activate({ objectKey, path, token, reservation, followers, application: this.#application })
+      const { restored, paged = false, uri = null, supportsNormal, steps = null } = await this.#replication.activate({ objectKey, path, token, reservation, followers, application: this.#application })
 
       if (restored) {
         this.#metrics.restored(record.className, paged)
@@ -3399,7 +3425,7 @@ export class DurableObjectHost {
 
       // An older replication application can reuse a local copy after a restart without checking its WAL.
       const synchronous = supportsNormal === true ? this.#config.storageSynchronous : 'FULL'
-      return { token, uri, synchronous }
+      return { token, uri, synchronous, steps }
     } catch (err) {
       const raised = err.generation === undefined ? null : await this.#registry.raiseFence(objectKey, this.#owner, err.generation + 1)
 

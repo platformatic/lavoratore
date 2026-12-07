@@ -7,6 +7,8 @@ const maxRetryDelay = 5000
 // After a follower failed, or refused, the owner waits this long before it asks one again
 const assignmentBackoff = 5000
 
+function noop () {}
+
 // The owner side of the confirmation of the writes on a follower, for one database: see
 // docs/design/follower-writes.md.
 //
@@ -44,6 +46,9 @@ export class Following {
   // No file is sent to the follower until the upload has passed this transaction
   #unsettled
   #cancelLockTimeout
+  #onConfirmed
+  #onAppended
+  #onPending
   #gap
   #uploads
   #appends
@@ -53,7 +58,7 @@ export class Following {
   #fenced
   #closed
 
-  constructor ({ client, target, prefix, generation, followers, application = null, member, switchNumber, owner, maxFileSize = 16 * 1024 * 1024, maxPending = 64 * 1024 * 1024, cancelLockTimeout = 5000, logger = null, now = () => Date.now() }) {
+  constructor ({ client, target, prefix, generation, followers, application = null, member, switchNumber, owner, maxFileSize = 16 * 1024 * 1024, maxPending = 64 * 1024 * 1024, cancelLockTimeout = 5000, onConfirmed = noop, onAppended = noop, onPending = noop, logger = null, now = () => Date.now() }) {
     this.#real = client
     this.#target = target
     this.#prefix = prefix
@@ -66,6 +71,9 @@ export class Following {
     this.#maxFileSize = maxFileSize
     this.#maxPending = maxPending
     this.#cancelLockTimeout = cancelLockTimeout
+    this.#onConfirmed = onConfirmed
+    this.#onAppended = onAppended
+    this.#onPending = onPending
     this.#logger = logger
     this.#now = now
 
@@ -233,6 +241,8 @@ export class Following {
         }
       }, () => {})
       this.#start()
+      // The file never goes to the follower: the replica confirms it
+      uploaded.then(() => this.#onConfirmed('replica'), noop)
       return uploaded
     }
 
@@ -256,14 +266,24 @@ export class Following {
     // The first write of an activation is confirmed by the replica, as today: its follower is asked meanwhile
     this.#start()
 
+    // What confirmed the write, the first of the two: onConfirmed is told, for whoever counts how often a follower is
+    // the one which answers, see the metric of the replication application
+    let by = null
+
     await new Promise((resolve, reject) => {
       appended.then(saved => {
         if (saved) {
+          by ??= 'follower'
           resolve()
         }
       })
-      uploaded.then(resolve, reject)
+      uploaded.then(() => {
+        by ??= 'replica'
+        resolve()
+      }, reject)
     })
+
+    this.#onConfirmed(by)
 
     return { level: 0, minTXID: options.minTXID, maxTXID: options.maxTXID, size: file.byteLength, createdAt: Date.now() }
   }
@@ -282,6 +302,14 @@ export class Following {
       return Promise.resolve(false)
     }
 
+    // How long the follower took to acknowledge the file, from when the write asked: its wait behind the files before
+    // it is part of what a write would wait. Told for every file the follower saved, also when the replica had
+    // confirmed the write by then, which is what tells a follower of 10 ms from one of 100.
+    // onPending counts the files a follower was asked for and did not answer yet, so that whoever reads the times
+    // knows when none is still to come.
+    const asked = performance.now()
+    this.#onPending(1)
+
     const appended = this.#appends.then(async () => {
       try {
         const answer = await this.#followers.append({
@@ -299,6 +327,7 @@ export class Following {
         }
 
         entry.staged = true
+        this.#onAppended(performance.now() - asked)
         return true
       } catch (err) {
         this.#logger?.debug({ err, prefix: this.#prefix, member: this.#member }, 'The follower of a Durable Object did not save a file: its writes wait for the replica.')
@@ -307,7 +336,9 @@ export class Following {
       }
     })
 
-    this.#appends = appended.then(() => {})
+    this.#appends = appended.then(() => {
+      this.#onPending(-1)
+    })
     return appended
   }
 

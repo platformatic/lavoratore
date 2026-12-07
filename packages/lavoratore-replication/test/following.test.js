@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Replicator } from '../index.js'
 import { FollowerStore } from '../lib/follower-store.js'
+import { noopMetrics } from '../lib/metrics.js'
 import postgres from 'postgres'
 import { createTarget, parseReplicaUrl } from '../lib/targets.js'
 import { backends } from './backends.js'
@@ -230,6 +231,78 @@ for (const backend of backends) {
     deepStrictEqual(values(next.path), ['one', 'two'])
     strictEqual(next.result.txid, txid)
     strictEqual((await target.readFollowers(prefix)).assignment, null)
+  })
+
+  test(`what confirmed each write is counted: the replica for the first one, then whichever had the file first (${name})`, { skip }, async t => {
+    const confirmed = []
+    const { ownerWithFollower, held } = await setup(t, backend, { metrics: { ...noopMetrics, confirmed: by => confirmed.push(by) } })
+    const { replicator, path, db } = await ownerWithFollower()
+
+    // The first write of an activation waits for the replica
+    ok(confirmed.length > 0)
+    ok(confirmed.every(by => by === 'replica'))
+    const first = confirmed.length
+
+    // The replica does not take the file: the follower confirms it
+    held.uploads = gate()
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path })
+    deepStrictEqual(confirmed.slice(first), ['follower'])
+    held.uploads.open()
+    held.uploads = null
+
+    // The follower does not answer: the replica confirms it
+    held.failAppends = true
+    db.exec("INSERT INTO t (v) VALUES ('three')")
+    await replicator.sync({ path })
+    deepStrictEqual(confirmed.slice(first), ['follower', 'replica'])
+  })
+
+  test(`the time a follower takes is told for each file it saved, also when the replica confirmed first (${name})`, { skip }, async t => {
+    const appended = []
+    const confirmed = []
+    const late = Promise.withResolvers()
+    let pending = 0
+    const metrics = {
+      ...noopMetrics,
+      appendsPending: change => { pending += change },
+      confirmed: by => confirmed.push(by),
+      appended: milliseconds => {
+        appended.push(milliseconds)
+        late.resolve()
+      }
+    }
+    const { ownerWithFollower, held } = await setup(t, backend, { metrics })
+    const { replicator, path, db } = await ownerWithFollower()
+    // The first write of an activation never goes to the follower
+    strictEqual(appended.length, 0)
+    const before = appended.length
+    const first = confirmed.length
+
+    // The follower does not answer yet: the replica confirms, and the caller does not wait for the follower
+    held.appends = gate()
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path })
+    deepStrictEqual(confirmed.slice(first), ['replica'])
+    strictEqual(appended.length, before)
+    // and it is counted as still to come
+    strictEqual(pending, 1)
+
+    // Its late answer is still timed
+    held.appends.open()
+    held.appends = null
+    await late.promise
+    strictEqual(appended.length, before + 1)
+    ok(Number.isFinite(appended.at(-1)) && appended.at(-1) >= 0)
+    await replicator.sync({ path })
+    strictEqual(pending, 0)
+
+    // A file the follower did not save is not
+    held.failAppends = true
+    db.exec("INSERT INTO t (v) VALUES ('three')")
+    await replicator.sync({ path })
+    strictEqual(appended.length, before + 1)
+    strictEqual(pending, 0)
   })
 
   test(`the owner which was replaced confirms nothing more (${name})`, { skip }, async t => {

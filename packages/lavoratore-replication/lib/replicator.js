@@ -204,7 +204,10 @@ export class Replicator {
   // maxFileSize, maxPending }: the member to ask, null when there is none, the number of the switch which allows it,
   // and the process of the owner. The record it publishes its follower in is created with the generation. Whatever
   // it says, a record which names followers is recovered from first: see #recover().
-  activate ({ path, url, prefix, token, reservation = null, followers = false, application = null }) {
+  //
+  // steps asks for how long each step waited, in milliseconds, as the steps of the result: claim and register (the
+  // generation), deleted (the check of the namespace), position, recover, snapshot and restore, those which ran.
+  activate ({ path, url, prefix, token, reservation = null, followers = false, application = null, steps: withSteps = false }) {
     let restore
 
     try {
@@ -224,6 +227,20 @@ export class Replicator {
       const target = await this.#getTarget(url)
       const client = target.createClient(prefix)
 
+      // How long each step of the activation waited, in milliseconds, for whoever wants to know where the time of a
+      // first call goes: observed as a metric, and returned with the result when asked. Steps which run together
+      // overlap.
+      const steps = {}
+      const timed = async (step, fn) => {
+        const start = process.hrtime.bigint()
+
+        try {
+          return await fn()
+        } finally {
+          steps[step] = (steps[step] ?? 0) + Number(process.hrtime.bigint() - start) / 1e6
+        }
+      }
+
       // Generations grow with every owner. The one of this activation is claimed above the registered one, atomically
       // with reading it, so that an owner registering in between is seen as another generation, whose uploads cannot
       // be mistaken for those of the local copy, and so that two owners given the same token, after the registry lost
@@ -232,41 +249,68 @@ export class Replicator {
       // wakes from hibernation.
       const activated = await readActivation(path)
       const generation = BigInt(token)
-      const registered = activated.generation === generation
-        ? await target.readGeneration(prefix)
-        : await target.claimGeneration(prefix, generation, { followers: Boolean(followers) && this.#followers !== null && target.supportsFollowers })
+      const registered = await timed('claim', () => activated.generation === generation
+        ? target.readGeneration(prefix)
+        : target.claimGeneration(prefix, generation, { followers: Boolean(followers) && this.#followers !== null && target.supportsFollowers }))
 
       // Registering first means that no former owner can upload anything the restore below would miss. With S3, it
-      // also records the fence which hides the later uploads of former owners, before resolving.
-      await client.registerGeneration(generation)
+      // also records the fence which hides the later uploads of former owners, before resolving, and it gives the
+      // position of the replica when it could establish it: 0n for a replica with nothing in it.
+      const established = await timed('register', () => client.registerGeneration(generation))
 
       // A member which has not learned about the deletion of the namespace yet cannot bring its objects back. The
       // check follows the registration: a deletion writes its marker before fencing the replicas, so either this
       // activation sees the marker, or the deletion raises the generation registered above.
-      if (await target.isNamespaceDeleted(namespacePrefix(prefix))) {
-        throw namespaceDeleted(namespacePrefix(prefix))
+      const recovers = this.#followers !== null && target.supportsFollowers
+      const checkDeleted = async () => {
+        if (await timed('deleted', () => target.isNamespaceDeleted(namespacePrefix(prefix)))) {
+          throw namespaceDeleted(namespacePrefix(prefix))
+        }
+      }
+
+      // The recovery below uploads the files a follower holds: it does not start for a namespace which is deleted, so
+      // the check comes first there. Without it, nothing is written until the check, the position and the snapshot
+      // are all known, and the three are asked at once: see below.
+      if (recovers) {
+        await checkDeleted()
       }
 
       // With a follower, the files of the syncs go to it while they are uploaded: see Following
       const following = followers && this.#followers !== null && target.supportsFollowers
         // The owner of its assignments is this replication worker, in the process the host named: see session
-        ? new Following({ client, target, prefix, generation, followers: this.#followers, application, logger: this.#logger, cancelLockTimeout: this.#cancelLockTimeout, ...followers, owner: { ...followers.owner, session: this.#session } })
+        ? new Following({ client, target, prefix, generation, followers: this.#followers, application, logger: this.#logger, cancelLockTimeout: this.#cancelLockTimeout, onConfirmed: by => this.#metrics.confirmed(by), onAppended: milliseconds => this.#metrics.appended(milliseconds), onPending: change => this.#metrics.appendsPending(change), ...followers, owner: { ...followers.owner, session: this.#session } })
         : null
-      const replica = new Replica(path, following?.client ?? client)
       // The position of the replica is kept by the Replica, for its first sync, which would otherwise read it again
-      // from the replica: nobody else can move it, since the generation was registered above. It is not kept when
-      // the recovery below can upload files past it.
-      const recovers = this.#followers !== null && target.supportsFollowers
-      let remote = await whileReplicaChanges(() => recovers ? replica.calcPos() : replica.pos())
-
-      // The previous owner may have confirmed writes which only its follower has: they are uploaded before anything
-      // is restored
-      if (recovers) {
-        remote = await this.#recover({ target, client, prefix, generation, remote, application })
-      }
+      // from the replica: nobody else can move it, since the generation was registered above. When the registration
+      // established it, the Replica is given it and does not read it at all. It is neither given nor kept when the
+      // recovery below can upload files past it.
+      const replica = !recovers && typeof established === 'bigint'
+        ? new Replica(path, following?.client ?? client, undefined, { position: established })
+        : new Replica(path, following?.client ?? client)
+      const position = () => timed('position', () => whileReplicaChanges(() => recovers ? replica.calcPos() : replica.pos()))
       // Before the restore, so that activating a database restored page by page does not wait for one more request
       // while its pages are restored
-      const snapshot = await replica.maxLTXFileInfo(9)
+      const latestSnapshot = () => timed('snapshot', () => replica.maxLTXFileInfo(9))
+      let remote
+      let snapshot
+
+      if (recovers) {
+        // The previous owner may have confirmed writes which only its follower has: they are uploaded before anything
+        // is restored
+        remote = await position()
+        remote = await timed('recover', () => this.#recover({ target, client, prefix, generation, remote, application }))
+        snapshot = await latestSnapshot()
+      } else {
+        // The three depend on the registration only, and on nothing of each other: asked together, they wait for the
+        // slowest of them, and not for their sum
+        try {
+          ;[, remote, snapshot] = await Promise.all([checkDeleted(), position(), latestSnapshot()])
+        } catch (err) {
+          replica.close()
+          throw err
+        }
+      }
+
       let restored = false
       let filled = null
 
@@ -281,7 +325,7 @@ export class Replicator {
         // A database a paged restore did not complete has no local position, so it is restored again
         replica.close()
         let size
-        ;({ filled, size } = await this.#restore(replica, path))
+        ;({ filled, size } = await timed('restore', () => this.#restore(replica, path)))
         restored = true
 
         // The restore goes on in the background from here: it is counted until it ends, whatever becomes of the
@@ -336,7 +380,12 @@ export class Replicator {
         })
       }
 
-      return { restored, paged: filled !== null, uri: filled !== null ? databaseUri(path) : null, txid: remote.toString() }
+      for (const [step, milliseconds] of Object.entries(steps)) {
+        this.#metrics.activationStep(step, milliseconds)
+      }
+
+      const result = { restored, paged: filled !== null, uri: filled !== null ? databaseUri(path) : null, txid: remote.toString() }
+      return withSteps ? { ...result, steps } : result
     }).then(result => {
       if (!filling) {
         restore.end()

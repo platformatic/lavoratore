@@ -15,6 +15,7 @@ import { Worker } from 'node:worker_threads'
 import postgres from 'postgres'
 import { createMetrics, parseReplicaUrl, Replicator } from '../index.js'
 import { kReservationExpired, RestoreBudget } from '../lib/budget.js'
+import { noopMetrics } from '../lib/metrics.js'
 import { createTarget } from '../lib/targets.js'
 import { backends } from './backends.js'
 
@@ -220,6 +221,36 @@ for (const backend of backends) {
     const third = { path: join(first.path, '..', 'third.sqlite') }
     deepStrictEqual(await replicator.activate({ path: third.path, url, prefix, token: 3 }), { restored: true, paged: false, uri: null, txid: '3' })
     strictEqual(count(open('third').db), 3)
+  })
+
+  test(`an activation tells how long each of its steps waited, when it is asked (${name})`, { skip }, async t => {
+    const observed = []
+    const metrics = { ...noopMetrics, activationStep: (step, milliseconds) => observed.push([step, typeof milliseconds]) }
+    const { replicator, replicatorFor, open, url, prefix } = await setup(t, backend, { metrics })
+    const { path, db } = open('a')
+
+    const { steps, ...result } = await replicator.activate({ path, url, prefix, token: 1, steps: true })
+    deepStrictEqual(result, { restored: false, paged: false, uri: null, txid: '0' })
+    deepStrictEqual(Object.keys(steps).sort(), ['claim', 'deleted', 'position', 'register', 'snapshot'])
+
+    for (const milliseconds of Object.values(steps)) {
+      ok(Number.isFinite(milliseconds) && milliseconds >= 0)
+    }
+
+    // The same steps are observed as a metric, asked or not
+    deepStrictEqual(observed.sort(), [['claim', 'number'], ['deleted', 'number'], ['position', 'number'], ['register', 'number'], ['snapshot', 'number']])
+
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    db.exec("INSERT INTO t (v) VALUES ('one')")
+    await replicator.sync({ path })
+
+    // Another owner, without the database: its restore is a step too
+    const next = open('b')
+    next.db.close()
+    await rm(next.path)
+    const restored = await replicatorFor().activate({ path: next.path, url, prefix, token: 2, steps: true })
+    strictEqual(restored.restored, true)
+    deepStrictEqual(Object.keys(restored.steps).sort(), ['claim', 'deleted', 'position', 'register', 'restore', 'snapshot'])
   })
 
   test(`uploads of a former owner are rejected (${name})`, { skip }, async t => {
