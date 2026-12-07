@@ -6,7 +6,7 @@ It runs as its own Watt application, with no HTTP server, and serves all the Lav
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.14.0.json",
+  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.15.0.json",
   "replication": { "snapshotTxids": 1000, "snapshotInterval": 86400000, "retention": true }
 }
 ```
