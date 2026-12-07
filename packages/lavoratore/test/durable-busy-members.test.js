@@ -64,8 +64,11 @@ test('the members publish the event loop utilization of their busiest thread, an
 
   // Once its threads have a history, each member publishes a figure: a is busy, c is not
   ok(await waitFor(async () => (await registry.getMember(a.memberId)).utilization > 0.8, 90000), 'The busy member did not publish a high utilization')
+
+  // Each member publishes on its own clock: c may not have a figure yet when a does
+  ok(await waitFor(async () => typeof (await registry.getMember(c.memberId)).utilization === 'number', 90000), 'The idle member did not publish its utilization')
   const idle = (await registry.getMember(c.memberId)).utilization
-  ok(typeof idle === 'number' && idle < 0.5, `The idle member publishes ${idle}`)
+  ok(idle < 0.5, `The idle member publishes ${idle}`)
 
   // The strategy reads the records at most once a second
   await sleep(1500)
