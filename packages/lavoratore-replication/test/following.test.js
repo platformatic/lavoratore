@@ -12,7 +12,7 @@ import { noopMetrics } from '../lib/metrics.js'
 import { kFollowersUnavailable, kGenerationSuperseded } from '../lib/replicator.js'
 import postgres from 'postgres'
 import { createTarget, parseReplicaUrl } from '../lib/targets.js'
-import { backends } from './backends.js'
+import { backends, ensureBucket } from './backends.js'
 
 const owner = { member: 'member-1', pid: 1, started: 1 }
 
@@ -29,6 +29,12 @@ async function setup (t, backend, options = {}) {
   const folder = await mkdtemp(join(tmpdir(), 'lavoratore-following-'))
   const url = backend.url
   const prefix = `test/${randomUUID()}`
+
+  // No other test of this file needs the bucket to be there
+  if (backend.name === 's3') {
+    await ensureBucket(url)
+  }
+
   const target = createTarget(url)
   await target.init()
   const connections = []
