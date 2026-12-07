@@ -266,7 +266,7 @@ importers:
         version: 7.0.2
       undici:
         specifier: ^8.0.0
-        version: 8.14.0
+        version: 8.14.1
 
   packages/lavoratore-caposquadra:
     dependencies:
@@ -297,7 +297,7 @@ importers:
         version: 0.4.0
       undici:
         specifier: ^8.0.0
-        version: 8.14.0
+        version: 8.14.1
 
   packages/lavoratore-replication:
     dependencies:
@@ -1999,8 +1999,8 @@ packages:
     resolution: {integrity: sha512-03KrMbjIFDWQR5RNPrSw3bd1r12JpyFQl9/yxjUbJtqkjmllqC5lFjZh6ujeuJCKr8EOQvRW872Oy/az+nLYxg==}
     engines: {node: '>=20.18.1'}
 
-  undici@8.14.0:
-    resolution: {integrity: sha512-MqM6wqORYo0jb1WFUwFKZTFWFz6VeBMPj9op5Hq+RvlrQjISQCyLEfx5+/iqOLWC/LL1HliJ5t0NP1BgYpXeVQ==}
+  undici@8.14.1:
+    resolution: {integrity: sha512-mZ8eZekRw1Cv94xAigmXNwZJqvLz8VSt4w61TYkf61twqjTMog818vNzOIbnnuUeyWE5VrKQHG3607WVwRHEGQ==}
     engines: {node: '>=22.19.0'}
 
   unicorn-magic@0.3.0:
@@ -2643,7 +2643,7 @@ snapshots:
       fastify: 5.12.7
       fastify-plugin: 6.0.1
       iovalkey: 0.4.0
-      undici: 8.14.0
+      undici: 8.14.1
     transitivePeerDependencies:
       - supports-color
 
@@ -3993,7 +3993,7 @@ snapshots:
 
   undici@7.30.1: {}
 
-  undici@8.14.0: {}
+  undici@8.14.1: {}
 
   unicorn-magic@0.3.0: {}
 
