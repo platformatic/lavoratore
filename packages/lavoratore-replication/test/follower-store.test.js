@@ -169,6 +169,33 @@ test('a sealed entry stays, with its files, for the owner which comes after one 
   await rejects(append(reopened, 'a', 42), refusedWith(kFollowerSealed))
 })
 
+test('a seal which names an entry seals it and those of the owners before, and leaves the others of its generation alone', async t => {
+  const { store } = await createStore(t)
+  await assign(store, 'old', 4)
+  await append(store, 'old', 40)
+  await assign(store, 'named', 5)
+  await append(store, 'named', 41)
+  await assign(store, 'current', 5)
+
+  // It arrives after its owner released the object and woke it under the same generation, with another assignment
+  const sealed = await store.seal({ objectKey, token: 5, assignment: 'named', record: 'record-1' })
+  deepStrictEqual(sealed.entries.map(entry => [entry.assignment, entry.files.map(file => file.txid)]).sort(), [['named', ['41']], ['old', ['40']]])
+
+  await rejects(append(store, 'old', 41), refusedWith(kFollowerSealed))
+  await rejects(append(store, 'named', 42), refusedWith(kFollowerSealed))
+  await append(store, 'current', 42)
+
+  // The same assignment under another record is of another object
+  deepStrictEqual((await store.seal({ objectKey, token: 9, assignment: 'current', record: 'record-2' })).entries, [])
+  await append(store, 'current', 43)
+  deepStrictEqual(await assign(store, 'again', 5), { store: store.id })
+  await store.forget({ objectKey, assignment: 'again' })
+
+  // An owner of a version before names nothing: every entry is sealed
+  await store.seal({ objectKey, token: 5 })
+  await rejects(append(store, 'current', 44), refusedWith(kFollowerSealed))
+})
+
 test('an owner with a token below the one of a seal starts no assignment', async t => {
   const { store } = await createStore(t)
   await assign(store, 'a', 5)
@@ -263,11 +290,23 @@ test('a class deleted and created again: the entry of the old object goes, and t
 
   // The migration deleted the class, and an object with the same key starts again from a low token
   replica.deletions.push('v2')
+  replica.record = 'record-2'
   deepStrictEqual(await assign(store, 'b', 1, { recordId: 'record-2' }), { store: store.id })
   await append(store, 'b', 1)
 
+  // An assignment of the old object arrives now, with a token which is the one registered for the new one: it is
+  // of another record, and is refused
+  await rejects(assign(store, 'late', 1), refusedWith(kFollowerNotRegistered))
+
+  // And so does the seal of a recovery of the old object, with its token: it changes nothing of the new one,
+  // neither its entry nor the tokens it starts from
+  deepStrictEqual(await store.seal({ objectKey, token: 8, assignment: 'a', record: 'record-1' }), { store: store.id, entries: [] })
+  await append(store, 'b', 2)
+  deepStrictEqual(await assign(store, 'c', 1, { recordId: 'record-2' }), { store: store.id })
+  await store.forget({ objectKey, assignment: 'c' })
+
   const sealed = await store.seal({ objectKey, token: 2 })
-  deepStrictEqual(sealed.entries.map(entry => [entry.assignment, entry.recordId, entry.files.map(file => file.txid)]), [['b', 'record-2', ['1']]])
+  deepStrictEqual(sealed.entries.map(entry => [entry.assignment, entry.recordId, entry.files.map(file => file.txid)]), [['b', 'record-2', ['1', '2']]])
 
   // An entry accepted after the deletion knows it
   strictEqual(await store.deleteOlderThan({ objectKey, deletions: ['v2'] }), 0)

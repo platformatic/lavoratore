@@ -102,17 +102,17 @@ for (const backend of backends) {
 
   test(`the generation of a replica and the assignment of its record are read together (${name})`, { skip }, async t => {
     const target = await isolatedTarget(t, backend, 'followers-inspect')
-    deepStrictEqual(await target.inspectFollowers('app/ns/a'), { generation: null, assignment: null })
+    deepStrictEqual(await target.inspectFollowers('app/ns/a'), { generation: null, assignment: null, record: null })
 
     // Without a record, with one, and with an assignment kept across the next generation
     await target.claimGeneration('app/ns/a', 1n)
-    deepStrictEqual(await target.inspectFollowers('app/ns/a'), { generation: 1n, assignment: null })
+    deepStrictEqual(await target.inspectFollowers('app/ns/a'), { generation: 1n, assignment: null, record: null })
     await target.claimGeneration('app/ns/b', 1n, { followers: true })
-    deepStrictEqual(await target.inspectFollowers('app/ns/b'), { generation: 1n, assignment: null })
     const { id } = await target.readFollowers('app/ns/b')
+    deepStrictEqual(await target.inspectFollowers('app/ns/b'), { generation: 1n, assignment: null, record: id })
     await target.publishFollowers('app/ns/b', { id, revision: 0, generation: 1n, assignment: 'a', followers })
     await target.claimGeneration('app/ns/b', 2n, { followers: true })
-    deepStrictEqual(await target.inspectFollowers('app/ns/b'), { generation: 2n, assignment: 'a' })
+    deepStrictEqual(await target.inspectFollowers('app/ns/b'), { generation: 2n, assignment: 'a', record: id })
   })
 
   test(`a publication which is canceled is cleared if it was written, and refused if it comes later (${name})`, { skip }, async t => {
@@ -155,6 +155,35 @@ for (const backend of backends) {
     const late = await target.publishFollowers('app/ns/a', publication)
     strictEqual(late.published, false)
     strictEqual((await target.readFollowers('app/ns/a')).assignment, null)
+  })
+
+  test(`a follower reads the record of a replica and the deletions of its namespace as they are together (${name})`, { skip }, async t => {
+    const target = await isolatedTarget(t, backend, 'followers-inspected')
+    deepStrictEqual(await target.inspectFollowed('app/ns/a', 'app/ns/'), { generation: null, assignment: null, record: null, tags: [] })
+
+    await target.claimGeneration('app/ns/a', 7n, { followers: true })
+    const old = await target.readFollowers('app/ns/a')
+    deepStrictEqual(await target.inspectFollowed('app/ns/a', 'app/ns/'), { generation: 7n, assignment: null, record: old.id, tags: [] })
+
+    // While a migration deletes the class, no reader sees the record of before with the tag of the deletion
+    const reads = []
+
+    for (let i = 0; i < 40; i++) {
+      reads.push(target.inspectFollowed('app/ns/a', 'app/ns/'))
+    }
+
+    const [, ...seen] = await Promise.all([target.deleteNamespace('app/ns/', 'v2'), ...reads])
+
+    for (const { record, tags } of seen) {
+      ok(record === null || tags.length === 0, `The record ${record} was read with the deletions ${tags}`)
+    }
+
+    deepStrictEqual(await target.inspectFollowed('app/ns/a', 'app/ns/'), { generation: null, assignment: null, record: null, tags: ['v2'] })
+
+    // The object created again, with the same key
+    await target.claimGeneration('app/ns/a', 1n, { followers: true })
+    const recreated = await target.readFollowers('app/ns/a')
+    deepStrictEqual(await target.inspectFollowed('app/ns/a', 'app/ns/'), { generation: 1n, assignment: null, record: recreated.id, tags: ['v2'] })
   })
 
   test(`a publication held across the deletion of its class does not reach the class created again (${name})`, { skip }, async t => {

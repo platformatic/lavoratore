@@ -127,8 +127,9 @@ for (const backend of backends) {
     deepStrictEqual(await replicatorFor(followers).activate({ path, url, prefix, token: 2 }), { restored: true, paged: false, uri: null, txid })
     deepStrictEqual(values(path), ['one', 'two', 'three'])
 
-    // The follower was sealed with the token of the new owner, the record names nobody, and the follower is told
-    deepStrictEqual(followers.sealed, [{ application: null, member: 'member-2', objectKey: prefix, token: '2' }])
+    // The follower was sealed with the token of the new owner, for the entry the record named, the record names
+    // nobody, and the follower is told
+    deepStrictEqual(followers.sealed, [{ application: null, member: 'member-2', objectKey: prefix, token: '2', assignment: 'a', record: record.id }])
     const cleared = await target.readFollowers(prefix)
     strictEqual(cleared.assignment, null)
     strictEqual(cleared.revision, record.revision + 1)

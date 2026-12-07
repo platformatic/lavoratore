@@ -4,8 +4,9 @@ Status: implemented on the branch `perf/wake-reuse`, on top of #137. Measured on
 seconds: the p50 of a wake goes from 11.6 to 3.6 ms with Postgres and from 276 to 31 ms on S3 with one wake in
 flight, the p99 from 17 to 8 ms and from 337 to 61 ms. With 16 in flight: p50 16 to 7.6 ms and 272 to 30 ms, p99
 36 to 30 ms and 392 to 79 ms. Every one of those wakes kept its generation: the figures are what a reuse saves. What
-a deployment gains also depends on how often an object comes back to the thread which had it, with followers off,
-which was not measured. The p99 are over 200 wakes each, i.e. two or three requests.
+a deployment gains also depends on how often an object comes back to the thread which had it,
+which was not measured. With followers on and Postgres, measured the same evening: p50 12.2 to 5.1 ms with one wake
+in flight and 15.6 to 8.2 ms with 16, which is the wake of an object without followers in the same runs. The p99 are over 200 wakes each, i.e. two or three requests.
 
 ## Why
 
@@ -29,17 +30,51 @@ the replication application. The token cannot be that name: a registry which los
 
 ## Followers
 
-An object which is activated with followers on activates in full, as before this change, and so does the next
-wake of an object which was released with a follower. The record of the followers of an object names the
-generation and the token as one number, and a follower checks a token against the generation of the replica: with
-the two apart, both would have to change. Out of scope here.
+An object with followers on keeps its generation too. Nothing of the follower protocol carries the token of the
+lease: what an owner tells its follower as its token, and what fences the record of the followers, is the
+generation of the replica, and a follower asks the replica whether that number is the registered generation. An
+activation which reuses makes its `Following` with the generation it keeps, and is to a follower the same owner
+going on. Nothing changes on the wire.
+
+What changes is what an activation which reuses does not do: it does not recover from a follower. So:
+
+- A release with a follower is clean only when nothing of the owner is left in the record: its assignment was
+  cleared, and no publication is left which is neither known to be written nor canceled. `Following.release()`
+  tells.
+- Where a follower can hold files, the generation is read together with the assignment the record names
+  (`inspectFollowers()`, one statement, in place of the read of the generation). A record which names an
+  assignment sends the activation the full way, which recovers: the local copy is not served on the word of the
+  release.
+- A replica without a record of followers, i.e. claimed before the mode was on, activates in full when the wake
+  has a follower to get: the claim creates the record, and without it the owner would never get a follower.
+
+Where the replica cannot keep the record (S3), there is nothing of a follower to recover, and the mode changes
+nothing of the reuse.
+
+A recovery asks the follower to seal the entry the record named, by its assignment and the ID of the record. The
+follower seals it with the entries of the owners before, those with a lower token, and leaves the others alone:
+the seal of a recovery which arrives late, after its owner released the object and woke it under the same
+generation, does not stop the assignment the owner has now. Only the entries of the record the seal names count,
+and only they make the follower raise the token it keeps for the object: a seal of an object which was deleted and
+created again since, with another record and its tokens from 1, changes nothing of the new one. For the same
+reason a follower accepts an assignment only for the record the replica has now, whose ID it reads with the
+generation: an assignment of the old object, whose generation can be the one registered for the new one, would
+leave an entry a later seal takes for one of the new object. The record, the generation and the deletions of the
+namespace are read in one statement: a deletion commits its tag with the deletion of the records, and read apart,
+the record of before could come with the tag of after, and the entry of the old object be kept as one which knows
+the deletion. A follower of a version before seals every entry, and
+an owner of a version before names nothing, which seals every entry too.
+
+The entries of the assignment of before are forgotten by the release, and otherwise by the cleanup of the
+follower, as for an object which hibernated.
 
 ## What is verified, before anything is served
 
 All of these, or the activation goes on in full, under the token of the lease:
 
 1. **The release was clean.** `Replicator.release()` remembers it when the last sync succeeded, the database was
-   whole (no restore page by page still going on) and no follower held anything. In memory: by this process only.
+   whole (no restore page by page still going on) and nothing of the owner was left in the record of the
+   followers, see above. In memory: by this process only.
    It is used by the next activation of the database or by none.
 2. **The same owner, in the same process, and nobody in between.** `acquireLease()` returns `resumes`, the token of
    the lease before, when who released it is this owner (member, worker, PID, thread) with the same incarnation,
@@ -131,6 +166,12 @@ the next snapshot come sooner).
 - through a host with the local registry: a write after the thread was blocked past the validity of the lease
   renews it by its token; when the lease became another one of the same owner meanwhile, the write is refused and
   the lease is not extended;
+- `packages/lavoratore-replication/test/following.test.js`: with a follower, the lease goes from 41 to 42 and the
+  generation stays 41, what the activation of before sends late does nothing, a follower is assigned again and
+  confirms a write the replica does not take, also after a seal of the assignment of before arrived late, and
+  another member recovers it, after which the upload of the owner which died is refused as superseded; a release which leaves a publication
+  which might still be written is not clean, and the wake recovers; a record which names an assignment at the wake
+  is recovered from; a replica without a record activates in full; on S3 the mode changes nothing;
 - through a member: evicted and called again twice, then restored by another process; the registry in Valkey
   rolled back so that the token is the fence of the database, and so that it is three leases behind it: the write
   after the repair is acknowledged and restored by another process.
@@ -139,7 +180,8 @@ the next snapshot come sooner).
 
 - The eviction of a draining member carries the ID of the lease, but no test goes through that caller: it runs
   only when a thread activated the object between the resolution and the rebind.
-- Followers, see above.
+- After a wake which reused, the wake of the same object from hibernation claims its token in full: the generation
+  on disk is not the token of the lease it kept.
 - The registry remembers who released a lease for one hour in Valkey, one key for each idle object.
 - The clean releases are kept in memory, 100,000 at most.
 - A wake by another thread of the same member activates in full: the owner is the thread.

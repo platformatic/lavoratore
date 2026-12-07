@@ -189,12 +189,16 @@ export class Following {
 
   // For the owner which releases its object: once its files are uploaded, the record is cleared, and nothing depends
   // on the follower anymore. The follower is told in the background.
+  //
+  // Resolves to whether nothing is left of this owner in the record: no assignment, and no publication which is
+  // neither known to be written nor canceled. Only then can the next activation of the object go without recovering.
   async release () {
     await this.drain()
     await this.#starting
     await this.#dropping
     await this.#clear()
-    await this.#settle()
+    const settled = await this.#settle()
+    return settled && this.#fenced === null && this.#assignment === null && this.#startingId === null && this.#unsettled.size === 0
   }
 
   close () {

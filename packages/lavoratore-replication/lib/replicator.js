@@ -256,8 +256,8 @@ export class Replicator {
       const recovers = this.#followers !== null && target.supportsFollowers
       const lease = BigInt(token)
 
-      if (clean !== null && resumes !== null && clean.lease === BigInt(resumes) && clean.url === url && clean.prefix === prefix && !followers) {
-        const reused = await this.#reuse({ path, url, prefix, lease, activation: activation ?? String(token), clean, target, timed })
+      if (clean !== null && resumes !== null && clean.lease === BigInt(resumes) && clean.url === url && clean.prefix === prefix) {
+        const reused = await this.#reuse({ path, url, prefix, lease, activation: activation ?? String(token), clean, target, timed, recovers, followers, application })
 
         if (reused !== null) {
           for (const [step, milliseconds] of Object.entries(steps)) {
@@ -304,10 +304,7 @@ export class Replicator {
       }
 
       // With a follower, the files of the syncs go to it while they are uploaded: see Following
-      const following = followers && this.#followers !== null && target.supportsFollowers
-        // The owner of its assignments is this replication worker, in the process the host named: see session
-        ? new Following({ client, target, prefix, generation, followers: this.#followers, application, logger: this.#logger, cancelLockTimeout: this.#cancelLockTimeout, onConfirmed: by => this.#metrics.confirmed(by), onAppended: milliseconds => this.#metrics.appended(milliseconds), onPending: change => this.#metrics.appendsPending(change), ...followers, owner: { ...followers.owner, session: this.#session } })
-        : null
+      const following = this.#follow({ client, target, prefix, generation, followers, application })
       // The position of the replica is kept by the Replica, for its first sync, which would otherwise read it again
       // from the replica: nobody else can move it, since the generation was registered above. When the registration
       // established it, the Replica is given it and does not read it at all. It is neither given nor kept when the
@@ -452,9 +449,23 @@ export class Replicator {
   // - the namespace is not deleted.
   // When the generation or the deletions cannot be read, the activation fails, and nothing is opened: the local copy
   // is not served on the word of the registry.
-  async #reuse ({ path, url, prefix, lease, activation, clean, target, timed }) {
-    const [registered, deleted] = await Promise.all([
-      timed('generation', () => target.readGeneration(prefix)),
+  // What sends the files of the syncs of an object to its follower while they are uploaded, see Following, when the
+  // host asked for it and the replica can keep the record of the followers: null otherwise. The generation is the
+  // one of the replica, which is what a follower is told as the token of its owner and what fences the record.
+  #follow ({ client, target, prefix, generation, followers, application }) {
+    if (!followers || this.#followers === null || !target.supportsFollowers) {
+      return null
+    }
+
+    // The owner of its assignments is this replication worker, in the process the host named: see session
+    return new Following({ client, target, prefix, generation, followers: this.#followers, application, logger: this.#logger, cancelLockTimeout: this.#cancelLockTimeout, onConfirmed: by => this.#metrics.confirmed(by), onAppended: milliseconds => this.#metrics.appended(milliseconds), onPending: change => this.#metrics.appendsPending(change), ...followers, owner: { ...followers.owner, session: this.#session } })
+  }
+
+  async #reuse ({ path, url, prefix, lease, activation, clean, target, timed, recovers = false, followers = false, application = null }) {
+    // Where a follower can hold files, the generation is read with what the record of the followers names: a full
+    // activation recovers from a follower, and this one does not
+    const [state, deleted] = await Promise.all([
+      timed('generation', async () => recovers ? target.inspectFollowers(prefix) : { generation: await target.readGeneration(prefix), assignment: null, record: null }),
       timed('deleted', () => target.isNamespaceDeleted(namespacePrefix(prefix)))
     ])
 
@@ -462,13 +473,27 @@ export class Replicator {
       throw namespaceDeleted(namespacePrefix(prefix))
     }
 
-    if (registered !== clean.generation || !existsSync(path)) {
+    if (state.generation !== clean.generation || !existsSync(path)) {
+      return null
+    }
+
+    // The record names an assignment: the release cleared its own, so this is one whose publication was not known
+    // to be written. Its follower may hold files: they are recovered by a full activation.
+    if (state.assignment !== null) {
       return null
     }
 
     // The client is fenced by the generation it is made with, as registerGeneration() would leave it
     const client = target.createClient(prefix, { generation: clean.generation })
-    const replica = new Replica(path, client, undefined, { position: clean.txid })
+    const following = this.#follow({ client, target, prefix, generation: clean.generation, followers, application })
+
+    // The record of the followers is created when a generation is claimed with the mode on: without it, this owner
+    // would never get a follower. The full activation claims one.
+    if (following !== null && state.record === null) {
+      return null
+    }
+
+    const replica = new Replica(path, following?.client ?? client, undefined, { position: clean.txid })
 
     try {
       if ((await replica.localPos()) !== clean.txid) {
@@ -491,7 +516,7 @@ export class Replicator {
       released: false,
       awaitingSnapshot: false,
       filling: false,
-      following: null,
+      following,
       lease,
       activation,
       generation: clean.generation
@@ -509,17 +534,21 @@ export class Replicator {
       return { registered: false, deleting: false, tombstone: false, deletions: [] }
     }
 
-    // The generation and the assignment come from one statement: the cleanup decides from the two together
-    const [{ generation, assignment }, { tags, deleting }] = await Promise.all([target.inspectFollowers(objectKey), target.deletions(namespacePrefix(objectKey))])
+    // The generation, the assignment, the record and the deletions come from one statement: the cleanup decides from
+    // the first two together, and an assignment is accepted for a record and the deletions it knows together
+    const { generation, assignment, record, tags } = await target.inspectFollowed(objectKey, namespacePrefix(objectKey))
 
     return {
       registered: generation !== null && generation === BigInt(token),
-      deleting,
+      // A deletion which is going on is told by the targets which cannot delete at once: none of them has followers
+      deleting: false,
       tombstone: generation === tombstoneGeneration,
       deletions: tags,
       // For the cleanup of the entries: the generation of the replica, and the assignment its record names
       generation: generation === null ? null : generation.toString(),
-      assignment
+      assignment,
+      // The record the replica has now: an assignment is of that one, see FollowerStore.assign()
+      record
     }
   }
 
@@ -644,7 +673,8 @@ export class Replicator {
       let sealed
 
       try {
-        sealed = await this.#followers.seal({ application, member: follower.member, objectKey: prefix, token: generation.toString() })
+        // The entry the record names, by its assignment and the ID of the record: see FollowerStore.seal()
+        sealed = await this.#followers.seal({ application, member: follower.member, objectKey: prefix, token: generation.toString(), assignment: record.assignment, record: record.id })
       } catch (err) {
         this.#logger?.debug({ err, prefix, member: follower.member }, 'A follower of a Durable Object did not answer.')
         continue
@@ -752,6 +782,7 @@ export class Replicator {
       database.released = true
       this.#releasing++
       let txid
+      let settled = false
       // Before anything is closed: a restore page by page which did not end leaves a database which is not whole
       const whole = !database.filling
 
@@ -759,7 +790,7 @@ export class Replicator {
         await whileReplicaChanges(() => database.replica.sync())
         // The files a follower holds are uploaded, and its record cleared, before the owner releases its lease: the
         // next owner has nothing to recover
-        await database.following?.release()
+        settled = database.following ? await database.following.release() : true
         txid = await whileReplicaChanges(() => database.replica.pos())
       } catch (err) {
         this.#closeDatabase(path, database)
@@ -769,8 +800,9 @@ export class Replicator {
       }
 
       // The release is clean: the next activation of this database, by the owner which had it, may keep its
-      // generation, see #reuse(). Not with a follower: its record names the generation and the token as one.
-      const clean = whole && database.following === null && database.lease !== undefined
+      // generation, see #reuse(). With a follower, only when the record names no assignment anymore and no
+      // publication is left which might still be written: nothing is recovered by an activation which reuses.
+      const clean = whole && settled && database.lease !== undefined
 
       if (clean) {
         this.#rememberClean(path, { lease: database.lease, generation: database.generation, txid, url: database.url, prefix: database.prefix, snapshotTxid: database.snapshotTxid, snapshotAt: database.snapshotAt })

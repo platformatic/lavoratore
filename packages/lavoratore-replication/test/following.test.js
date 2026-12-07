@@ -1,4 +1,4 @@
-import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert'
+import { deepStrictEqual, notStrictEqual, ok, rejects, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { Replicator } from '../index.js'
 import { FollowerStore } from '../lib/follower-store.js'
 import { noopMetrics } from '../lib/metrics.js'
+import { kFollowersUnavailable, kGenerationSuperseded } from '../lib/replicator.js'
 import postgres from 'postgres'
 import { createTarget, parseReplicaUrl } from '../lib/targets.js'
 import { backends } from './backends.js'
@@ -35,7 +36,7 @@ async function setup (t, backend, options = {}) {
   // What the tests hold back: the uploads of the files of the syncs, and the answers of the follower
   // And what they make of them: uploads which are done and whose answer is lost, and the requests the follower got
   // Also a publication which is written late, after its request failed, and cancellations which fail
-  const held = { uploads: null, appends: null, failAppends: false, lostAnswers: 0, appendCalls: 0, publication: null, published: null, slowPublication: null, slowPrefix: null, failUploads: false, failCancel: false, cancelCalls: 0, assignments: [], owners: [] }
+  const held = { uploadErrors: [], uploads: null, appends: null, failAppends: false, lostAnswers: 0, appendCalls: 0, publication: null, published: null, slowPublication: null, slowPrefix: null, failUploads: false, failCancel: false, cancelCalls: 0, assignments: [], owners: [] }
 
   t.after(async () => {
     held.uploads?.open()
@@ -55,12 +56,10 @@ async function setup (t, backend, options = {}) {
   // The store of the member which follows, on its own disk, which asks the replica as a follower does
   const store = new FollowerStore({
     path: join(folder, 'follower'),
-    inspect: async ({ objectKey, token }) => ({
-      registered: (await target.readGeneration(objectKey)) === BigInt(token),
-      deleting: false,
-      tombstone: false,
-      deletions: []
-    })
+    inspect: async ({ objectKey, token }) => {
+      const { generation, record } = await target.inspectFollowers(objectKey)
+      return { registered: generation === BigInt(token), deleting: false, tombstone: false, deletions: [], record }
+    }
   })
   await store.open()
 
@@ -130,8 +129,8 @@ async function setup (t, backend, options = {}) {
           return cancelFollowers(prefix, publication, options)
         }
 
-        target.createClient = prefix => {
-          const client = createClient(prefix)
+        target.createClient = (prefix, options) => {
+          const client = createClient(prefix, options)
           const writeLtxFile = client.writeLtxFile.bind(client)
 
           client.writeLtxFile = async (options, body) => {
@@ -143,7 +142,14 @@ async function setup (t, backend, options = {}) {
               throw new Error('the replica does not answer')
             }
 
-            const info = await writeLtxFile(options, body)
+            let info
+
+            try {
+              info = await writeLtxFile(options, body)
+            } catch (err) {
+              held.uploadErrors.push(err)
+              throw err
+            }
 
             if (options.level === 0 && held.lostAnswers > 0) {
               held.lostAnswers--
@@ -685,6 +691,160 @@ for (const backend of backends) {
     const [entry] = await store.entries()
     strictEqual(entry.files, 0)
     strictEqual(entry.sealed, false)
+  })
+
+  test(`an object which wakes on the owner which released it keeps its generation, and gets a follower again (${name})`, { skip }, async t => {
+    const { replicatorFor, open, following, held, store, target, prefix, url, published, takeover, values } = await setup(t, backend, { maxReleaseSnapshots: 0 })
+    const replicator = replicatorFor(true)
+    const { path, db } = open('owner')
+    await replicator.activate({ path, url, prefix, token: 41, activation: 'first', followers: following })
+
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    db.exec("INSERT INTO t (v) VALUES ('one')")
+    await replicator.sync({ path, activation: 'first' })
+    const before = await published()
+
+    // Nothing is left of the owner in the record: the release is clean
+    strictEqual((await replicator.release({ path, activation: 'first' })).clean, true)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+
+    // The lease is another one, the generation is the one of before
+    const woken = await replicator.activate({ path, url, prefix, token: 42, activation: 'second', resumes: 41, followers: following })
+    deepStrictEqual({ reused: woken.reused, generation: woken.generation }, { reused: true, generation: '41' })
+    strictEqual(await target.readGeneration(prefix), 41n)
+
+    // What the activation of before sends late does nothing
+    strictEqual(await replicator.release({ path, activation: 'first' }), null)
+    await rejects(replicator.sync({ path, activation: 'first' }))
+
+    // A follower is assigned again, under the generation, which is what it knows its owner by
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path, activation: 'second' })
+    const record = await published()
+    notStrictEqual(record.assignment, before.assignment)
+    strictEqual(record.generation, 41n)
+
+    // The seal of a recovery of the assignment of before, under this generation, arrives now: the assignment the
+    // owner has is left alone
+    await store.seal({ objectKey: prefix, token: '41', assignment: before.assignment, record: before.id })
+    strictEqual((await store.entries()).find(entry => entry.assignment === record.assignment).sealed, false)
+
+    // The replica does not take the next file: the follower confirms it
+    held.uploads = gate()
+    db.exec("INSERT INTO t (v) VALUES ('three')")
+    const { txid } = await replicator.sync({ path, activation: 'second' })
+    strictEqual((await store.entries()).find(entry => entry.assignment === record.assignment).files, 1)
+
+    // The owner dies with its upload held: another member recovers the write from the follower
+    const next = await takeover(43)
+    deepStrictEqual(values(next.path), ['one', 'two', 'three'])
+    strictEqual(next.result.txid, txid)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+
+    // The upload of the owner which died goes on at last: its client is fenced by the generation it kept, and the
+    // replica refuses it
+    held.uploads.open()
+    held.uploads = null
+
+    for (let i = 0; i < 200 && held.uploadErrors.length === 0; i++) {
+      await sleep(10)
+    }
+
+    strictEqual(held.uploadErrors[0]?.code, kGenerationSuperseded)
+    deepStrictEqual(values((await takeover(44)).path), ['one', 'two', 'three'])
+  })
+
+  test(`a release which leaves a publication which might still be written is not clean, and the wake recovers from the follower (${name})`, { skip }, async t => {
+    const { replicatorFor, open, following, held, target, prefix, url, values } = await setup(t, backend, { maxReleaseSnapshots: 0, settleDelay: 20 })
+    const replicator = replicatorFor()
+    const { path, db } = open('owner')
+    await replicator.activate({ path, url, prefix, token: 1, activation: 'first', followers: following })
+
+    // The request of the publication fails, the publication is written later, and its cancellation fails
+    held.publication = gate()
+    held.failCancel = true
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    db.exec("INSERT INTO t (v) VALUES ('one')")
+    await replicator.sync({ path, activation: 'first' })
+
+    for (let i = 0; i < 200 && held.cancelCalls === 0; i++) {
+      await sleep(10)
+    }
+
+    held.publication.open()
+    held.publication = null
+    strictEqual((await held.published).published, true)
+
+    strictEqual((await replicator.release({ path, activation: 'first' })).clean, false)
+    const [assignment] = held.assignments
+    strictEqual((await target.readFollowers(prefix)).assignment, assignment)
+
+    // The wake activates in full: it claims its token, and clears the record after it asked the follower
+    held.failCancel = false
+    const woken = await replicator.activate({ path, url, prefix, token: 2, activation: 'second', resumes: 1, followers: following })
+    strictEqual(woken.reused, undefined)
+    strictEqual(await target.readGeneration(prefix), 2n)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+    deepStrictEqual(values(path), ['one'])
+  })
+
+  test(`a record which names an assignment when the object wakes is recovered from, whatever the release was (${name})`, { skip }, async t => {
+    const { replicatorFor, open, following, target, prefix, url } = await setup(t, backend, { maxReleaseSnapshots: 0 })
+    const replicator = replicatorFor()
+    const { path, db } = open('owner')
+    await replicator.activate({ path, url, prefix, token: 1, activation: 'first', followers: following })
+
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    await replicator.sync({ path, activation: 'first' })
+    strictEqual((await replicator.release({ path, activation: 'first' })).clean, true)
+
+    // An assignment is published under the generation after the release, to a follower which does not have it
+    const { id, revision } = await target.readFollowers(prefix)
+    await target.publishFollowers(prefix, { id, revision, generation: 1n, assignment: 'late', followers: [{ member: 'member-2', store: 'another' }] })
+
+    // The local copy is not served on the word of the release: the activation asks the follower, which has nothing
+    await rejects(replicator.activate({ path, url, prefix, token: 2, activation: 'second', resumes: 1, followers: following }), { code: kFollowersUnavailable })
+    strictEqual(await target.readGeneration(prefix), 2n)
+  })
+
+  test(`an object whose replica has no record of followers activates in full when it wakes with a follower to get (${name})`, { skip }, async t => {
+    const { replicatorFor, open, following, target, prefix, url } = await setup(t, backend, { maxReleaseSnapshots: 0 })
+    const replicator = replicatorFor()
+    const { path, db } = open('owner')
+
+    // Claimed before the mode was on
+    await replicator.activate({ path, url, prefix, token: 1, activation: 'first' })
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    await replicator.sync({ path, activation: 'first' })
+    strictEqual((await replicator.release({ path, activation: 'first' })).clean, true)
+    strictEqual(await target.readFollowers(prefix), null)
+
+    const woken = await replicator.activate({ path, url, prefix, token: 2, activation: 'second', resumes: 1, followers: following })
+    strictEqual(woken.reused, undefined)
+    strictEqual(await target.readGeneration(prefix), 2n)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+  })
+}
+
+// Where the replica keeps no record of followers, there is nothing of a follower to recover: the mode changes nothing
+for (const backend of backends) {
+  const skip = backend.skip || (createTarget(backend.url).supportsFollowers ? 'the record of the followers is supported by this backend' : false)
+
+  test(`an object which wakes on its owner keeps its generation, with the followers asked for and not supported (${backend.name})`, { skip }, async t => {
+    const { open, following, target, prefix, url } = await setup(t, backend)
+    // A replicator which can reach followers, as the one of a Watt instance with the mode on
+    const replicator = new Replicator({ followers: {}, maxReleaseSnapshots: 0 })
+    const { path, db } = open('owner')
+    await replicator.activate({ path, url, prefix, token: 1, activation: 'first', followers: following })
+
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    await replicator.sync({ path, activation: 'first' })
+    strictEqual((await replicator.release({ path, activation: 'first' })).clean, true)
+
+    const woken = await replicator.activate({ path, url, prefix, token: 2, activation: 'second', resumes: 1, followers: following })
+    deepStrictEqual({ reused: woken.reused, generation: woken.generation }, { reused: true, generation: '1' })
+    strictEqual(await target.readGeneration(prefix), 1n)
+    await replicator.close()
   })
 }
 

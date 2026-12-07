@@ -181,6 +181,13 @@ export class FollowerStore {
         throw refused(kFollowerNotRegistered, `The token of the owner is not the generation of the replica of the Durable Object "${objectKey}".`)
       }
 
+      // The record of the object as it is now. A request which names another one is of an object which was deleted
+      // since, and created again with the same key: its generation can be the one registered now, and its entry
+      // would be taken for one of the new object by a seal. Not checked when whoever inspects does not tell.
+      if (state.record !== undefined && state.record !== recordId) {
+        throw refused(kFollowerNotRegistered, `The record of the followers of the Durable Object "${objectKey}" is not the one its owner read.`)
+      }
+
       const entry = join(directory, 'entries', assignment)
 
       // The same assignment again: the answer to the first request was lost
@@ -268,7 +275,15 @@ export class FollowerStore {
   // For the owner which takes over an object: no assignment of an owner with a lower token is served from now on, and
   // the entries of the object are returned, each with its files. They stay until they are forgotten: an owner which
   // dies while it uploads them leaves them to the next.
-  seal ({ objectKey, token }) {
+  //
+  // assignment and record, when given, are the assignment the record of the replica named and the ID of that record:
+  // the owner recovers from that entry. It is sealed with the entries of the owners before, those with a lower
+  // token, and the others are left alone: a seal which arrives late, after the owner which sent it released the
+  // object and woke it under the same generation, must not stop the assignment that owner has now. The record is
+  // the one of an object for as long as it lives: a seal which names another record is of an object which was
+  // deleted since, and neither its token nor its seal touch what the object created again with the same key has.
+  // Without them, as an owner of a version before sends it, every entry is sealed.
+  seal ({ objectKey, token, assignment: named = null, record = null }) {
     return this.#run(objectKey, async directory => {
       const entries = []
 
@@ -278,14 +293,29 @@ export class FollowerStore {
         return { store: this.#id, entries }
       }
 
-      await this.#writeObject(directory, { objectKey, token: String(token) })
+      const descriptions = new Map()
 
       for (const assignment of await list(join(directory, 'entries'))) {
-        const entry = join(directory, 'entries', assignment)
-        const description = await readJson(join(entry, 'entry.json'))
-
         // A directory without its description is an assignment which was never accepted
-        if (description === null) {
+        const description = await readJson(join(directory, 'entries', assignment, 'entry.json'))
+
+        if (description !== null && (named === null || description.recordId === record)) {
+          descriptions.set(assignment, description)
+        }
+      }
+
+      // No entry of the record the seal names: its object is gone
+      if (descriptions.size === 0) {
+        return { store: this.#id, entries }
+      }
+
+      await this.#writeObject(directory, { objectKey, token: String(token) })
+
+      for (const [assignment, description] of descriptions) {
+        const entry = join(directory, 'entries', assignment)
+
+        // An entry of the generation of the seal which is not the one it names: it is of the owner as it is now
+        if (named !== null && !description.sealed && assignment !== named && BigInt(description.token) >= BigInt(token)) {
           continue
         }
 
