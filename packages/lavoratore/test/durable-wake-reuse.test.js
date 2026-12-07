@@ -469,7 +469,6 @@ test('a write which finds its lease old renews it by its token, and extends noth
 
   // The local registry, whose leases the host renews synchronously: leaseTtl is 2000 milliseconds
   const { url } = await createRuntime(t, 'durable')
-  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
 
   const registry = new DatabaseSync(join(storage, 'registry.db'))
   t.after(() => registry.close())
@@ -485,6 +484,10 @@ test('a write which finds its lease old renews it by its token, and extends noth
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => server.close())
+
+  // The hooks run in the order they were added, and one which fails skips the ones after it: the folder goes last,
+  // as Windows does not remove the registry while this test has it open
+  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
 
   const stall = `${url}/objects/counter/stalled/stall?ms=2300&ready=${encodeURIComponent(`http://127.0.0.1:${server.address().port}/`)}`
   const held = () => registry.prepare('SELECT object_key, owner, token, expires_at, lease_id FROM leases WHERE owner IS NOT NULL').get()
