@@ -2888,6 +2888,12 @@ export class DurableObjectHost {
       return { prepared: false, reason: 'unhosted' }
     }
 
+    // Every object in memory has an ID which was validated, here and in #getInstance: the calls to an object which is
+    // in memory do not validate it again
+    if (!isValidId(this.#key, id)) {
+      return { prepared: false, reason: 'invalid' }
+    }
+
     if (!this.#isOwner(id)) {
       return { prepared: false, reason: 'thread' }
     }
@@ -2960,11 +2966,13 @@ export class DurableObjectHost {
       throw new TypeError(`The application "${this.#application}" has no Durable Object class named "${className}".`)
     }
 
-    if (!isValidId(this.#key, id)) {
+    const key = objectKeyOf(this.#application, record.keyId, id)
+
+    // The ID of an object which is in memory was validated before the object was activated, here or in
+    // prepareObject(), the two ways into #activate(): the validation is an HMAC, not paid again by each call
+    if (!this.#instances.has(key) && !isValidId(this.#key, id)) {
       throw new TypeError('Invalid Durable Object ID.')
     }
-
-    const key = objectKeyOf(this.#application, record.keyId, id)
 
     if (!this.#isOwner(id)) {
       throw notOwner(key)
