@@ -99,6 +99,27 @@ an activation which took the lease while its release was on its way would lose i
   counts them; `lavoratore_do_hibernated_instances`, the counts of the classes and the load of the member do not.
 - `dormantTimeout: 0` gives the behavior of before.
 
+## A constructor which writes nothing
+
+A wake under the lease which was kept asks nothing, but the object may. The storage counted every transaction as a
+commit, and a commit is replicated before anything leaves the object. The constructor of most objects runs
+`CREATE TABLE IF NOT EXISTS`: once the table is there the statement writes nothing, and each wake still waited for a
+sync which uploaded nothing. Two changes:
+
+- **A transaction which only creates what is there is not a commit.** When every statement which opened or joined a
+  transaction is `CREATE TABLE IF NOT EXISTS` or `CREATE [UNIQUE] INDEX IF NOT EXISTS`, and the version of the schema
+  (`PRAGMA schema_version`) is at the commit the one the transaction started from, nothing was created: SQLite changes
+  that version with every change of the schema, and those statements write nothing else. The transaction is
+  committed, not counted, and nothing waits for it.
+- Everything else is a commit, whatever it changed: another statement in the transaction, a write of the key-value
+  API, `transactionSync()`, a view, a temporary table, a pragma, a `DELETE` which matches no row. The rule never
+  judges what a statement did, so it can only take a transaction which wrote nothing for one which wrote.
+- It holds for every call, not only for a wake: a call which only runs such a statement does not wait for the
+  replica anymore.
+- **A client of a target does not check its replica again.** A replica client asked its replica once before its
+  first sync, a `SELECT 1` with Postgres and a `HeadBucket` with S3, and a client is made for each activation. The
+  target did that as it started.
+
 ## Measured
 
 EKS, 2026-12-08: 3 pods, 200 Counter objects idle for 30 seconds and then woken by a read, the metrics of Watt off.
@@ -115,12 +136,36 @@ target which do not check the replica again. Two passes of 200 wakes for each ta
 With #138 alone the same wake, one at a time, was 4.0 ms at the median with Postgres and 31 ms with S3. A pass is
 200 wakes, so its p99 is set by two or three of them: with 16 in flight it goes from 29 to 71 ms between passes.
 
+The same day, 2,000 sessions: each has a table of 100 KB, a constructor which runs `CREATE TABLE IF NOT EXISTS` and
+a read which counts its rows. The head of the branch before and after the transaction which only creates what is
+there stopped being a commit; both have the clients which do not check the replica again. Two passes of 2,000 wakes
+for each target, p50 / p90 / p99 in ms.
+
+| Wake, 16 in flight                    | Before                       | After                        |
+| ------------------------------------- | ---------------------------- | ---------------------------- |
+| Postgres, acknowledged by the replica | 8.9 / 28 / 42, 7.4 / 23 / 43 | 6.7 / 14 / 39, 5.5 / 13 / 36 |
+| Postgres, acknowledged by followers   | 7.5 / 22 / 57, 8.0 / 21 / 52 | 5.5 / 11 / 35, 5.6 / 11 / 38 |
+| S3                                    | 7.0 / 21 / 41, 7.0 / 19 / 38 | 4.9 / 11 / 43, 4.9 / 9.5 / 29 |
+| workerd, same session                 | 1.8 / 28 / 42, 1.9 / 29 / 44 | 1.9 / 29 / 43, 1.8 / 29 / 47 |
+
+| Wake, 64 in flight                    | Before                           | After                            |
+| ------------------------------------- | -------------------------------- | -------------------------------- |
+| Postgres, acknowledged by the replica | 25 / 100 / 184, 29 / 89 / 192    | 17 / 63 / 134, 18 / 59 / 211     |
+| Postgres, acknowledged by followers   | 20 / 108 / 156, 25 / 109 / 184   | 18 / 60 / 163, 18 / 63 / 142     |
+| S3                                    | 23 / 93 / 143, 25 / 92 / 161     | 11 / 51 / 152, 13 / 45 / 184     |
+| workerd, same session                 | 11 / 40 / 144, 6.0 / 35 / 112    | 8.0 / 36 / 152, 8.1 / 38 / 186   |
+
+The median of a session goes from 7 to 9 ms to about 5.5 ms with 16 in flight, and its p90 halves. Before the
+clients stopped checking the replica, S3 was at 11 ms where Postgres was at 7 to 8. workerd keeps the lower median,
+1.8 ms with 16 in flight; its p90 is 29 ms there, and the p99 are of the same order.
+
 ## Open
 
 - The first write after a wake was not measured on EKS.
-- The measurement uses counters: objects with real data were not measured.
-- The two later commits, the fence which is not written again and the clients of a target which do not check the
-  replica again, were not measured on EKS.
+- The fence which is not written again was not measured by itself on EKS.
+- What is left between a session and workerd at the median, 5.5 against 1.8 ms with 16 in flight, is not explained:
+  the wake still makes a new replica and reads its local position, and the constructor and the read of the session
+  are in it. Whether workerd wakes every session it answers is not known either.
 - workerd keeps the object for as long as the instance lives. Here the default is one minute: how long a lease
   should be kept, against the cost of its renewals, was not measured.
 - The fairer comparison with workerd is past its 70 seconds, where it reads its record from the bucket: the
