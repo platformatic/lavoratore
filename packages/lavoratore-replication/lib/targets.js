@@ -205,7 +205,13 @@ export function createTarget (url) {
 }
 
 // Replicas stored in Postgres, in tables shared by all the objects
-export class PostgresTarget {
+export // The init() of the clients of a target: a client checks that its replica can be reached, with a request, before its
+// first sync. A target did that as it was initialized, and a client is made for each activation of a database, the
+// ones under a lease which was kept included: its check is one request to the replica for each of them, to learn
+// nothing. What cannot be reached fails the request which needs it.
+async function initialized () {}
+
+class PostgresTarget {
   type = 'postgres'
   // The record of the followers of a replica is kept, see readFollowers()
   supportsFollowers = true
@@ -561,6 +567,8 @@ export class PostgresTarget {
       tablePrefix: this.#tablePrefix,
       createTables: false
     })
+
+    client.init = initialized
 
     if (this.#batching !== null) {
       const write = client.writeLtxFile.bind(client)
@@ -994,7 +1002,9 @@ export class S3Target {
   }
 
   createClient (prefix, { generation = null } = {}) {
-    return new S3ReplicaClient({ bucket: this.#bucket, prefix: joinKey(this.#prefix, prefix), client: this.#client, generation })
+    const client = new S3ReplicaClient({ bucket: this.#bucket, prefix: joinKey(this.#prefix, prefix), client: this.#client, generation })
+    client.init = initialized
+    return client
   }
 
   // The deletion is recorded with a marker object, checked first and written with If-None-Match once the replicas are

@@ -164,6 +164,19 @@ for (const [header, multipart] of [
   })
 }
 
+test('a client of a store which was initialized asks nothing to be initialized itself', async t => {
+  const store = await startStore(t)
+  const target = createTarget(store.url)
+  t.after(() => target.close())
+
+  await target.init()
+  const asked = store.requests.length
+
+  await target.createClient('app/ns/id').init()
+  await target.createClient('app/ns/id', { generation: 1 }).init()
+  strictEqual(store.requests.length, asked)
+})
+
 test('a reader writes nothing, and the store is probed by its first write', async t => {
   const store = await startStore(t, { ifNoneMatch: false, ifMatch: false })
   const target = createTarget(store.url)
