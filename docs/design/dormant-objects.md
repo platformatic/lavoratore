@@ -1,6 +1,7 @@
 # Dormant objects: the lease is kept after the eviction
 
-Status: implemented on the branch `perf/dormant-objects`, on top of #138. Not measured on EKS yet.
+Status: implemented on the branch `perf/dormant-objects`, on top of #138. The wake was measured on EKS on 2026-12-08,
+see [Measured](#measured).
 
 ## Why
 
@@ -98,10 +99,28 @@ an activation which took the lease while its release was on its way would lose i
   counts them; `lavoratore_do_hibernated_instances`, the counts of the classes and the load of the member do not.
 - `dormantTimeout: 0` gives the behavior of before.
 
+## Measured
+
+EKS, 2026-12-08: 3 pods, 200 Counter objects idle for 30 seconds and then woken by a read, the metrics of Watt off.
+The build keeps the lease and nothing more: it has neither the fence which is not written again nor the clients of a
+target which do not check the replica again. Two passes of 200 wakes for each target, p50 / p99 in ms.
+
+| Wake                                  | One at a time            | 16 in flight               |
+| ------------------------------------- | ------------------------ | -------------------------- |
+| Postgres, acknowledged by the replica | 2.62 / 5.69, 2.60 / 4.20 | 5.17 / 64.95, 5.68 / 29.39 |
+| Postgres, acknowledged by followers   | 3.18 / 7.84, 2.95 / 7.39 | 5.59 / 30.53, 5.29 / 30.70 |
+| S3                                    | 2.66 / 4.36, 2.60 / 5.89 | 4.85 / 59.30, 5.93 / 30.77 |
+| workerd, same session                 | 1.13 / 2.51, 1.20 / 2.56 | 3.77 / 34.38, 3.78 / 71.38 |
+
+With #138 alone the same wake, one at a time, was 4.0 ms at the median with Postgres and 31 ms with S3. A pass is
+200 wakes, so its p99 is set by two or three of them: with 16 in flight it goes from 29 to 71 ms between passes.
+
 ## Open
 
-- Not measured on EKS. The steps which are gone are 2.2 ms of the 4.0 ms of a wake with Postgres, and all but the
-  local ones on S3.
+- The first write after a wake was not measured on EKS.
+- The measurement uses counters: objects with real data were not measured.
+- The two later commits, the fence which is not written again and the clients of a target which do not check the
+  replica again, were not measured on EKS.
 - workerd keeps the object for as long as the instance lives. Here the default is one minute: how long a lease
   should be kept, against the cost of its renewals, was not measured.
 - The fairer comparison with workerd is past its 70 seconds, where it reads its record from the bucket: the
