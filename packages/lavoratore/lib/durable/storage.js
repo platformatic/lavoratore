@@ -523,7 +523,12 @@ export class ObjectStorage {
         throw error
       }
 
-      this.#prepare("INSERT INTO _plt_meta (key, value) VALUES ('fence', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(this.#token)
+      // The lease is the one this owner kept, and the database has its token as its fence already: nothing is
+      // written, so the wake of an object which only reads leaves its database, and its replica, as they are
+      if (fence !== this.#token) {
+        this.#prepare("INSERT INTO _plt_meta (key, value) VALUES ('fence', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(this.#token)
+      }
+
       this.#exec('COMMIT')
     } catch (err) {
       this.#exec('ROLLBACK')

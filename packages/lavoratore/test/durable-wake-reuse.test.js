@@ -440,6 +440,61 @@ test('a database refuses the token it has as its fence when the lease is a new o
   new ObjectStorage({ path, token: 8, fresh: true, objectKey: 'app/ns/id' }).close()
 })
 
+test('a database which has the token of a lease which was kept as its fence is opened without a write, and one with a lower fence is written', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'lavoratore-wake-reuse-'))
+  const path = join(folder, 'object.sqlite')
+
+  new ObjectStorage({ path, token: 7, fresh: true, objectKey: 'app/ns/id' }).close()
+
+  // Another connection sees the commits of the others as a change of the version of the data
+  const observer = new DatabaseSync(path)
+  t.after(async () => {
+    observer.close()
+    await rm(folder, { recursive: true, force: true, maxRetries: 10 })
+  })
+
+  // An update which sets the fence to the value it has fails: the write this test is about, whatever else changes
+  observer.exec(`
+    CREATE TRIGGER fence_rewritten BEFORE UPDATE ON _plt_meta
+    WHEN NEW.key = 'fence' AND NEW.value = OLD.value
+    BEGIN
+      SELECT RAISE(ABORT, 'The fence was written again with the value it had');
+    END
+  `)
+
+  const version = () => observer.prepare('PRAGMA data_version').get().data_version
+  const fence = () => observer.prepare("SELECT value FROM _plt_meta WHERE key = 'fence'").get().value
+  const before = version()
+
+  // The lease which was kept: the fence is the token already
+  const kept = new ObjectStorage({ path, token: 7, objectKey: 'app/ns/id' })
+  strictEqual(kept.kv.get('value'), undefined)
+  kept.close()
+  strictEqual(version(), before)
+  strictEqual(fence(), 7)
+
+  // A new lease with that token is refused as before, and writes nothing either
+  throws(() => new ObjectStorage({ path, token: 7, fresh: true, objectKey: 'app/ns/id' }), err => err.code === 'PLT_LAVORATORE_DO_OWNERSHIP_LOST' && err.fence === 7)
+  strictEqual(version(), before)
+
+  // A higher token is recorded, kept or new: the writes of the lease of before are refused from then
+  new ObjectStorage({ path, token: 8, objectKey: 'app/ns/id' }).close()
+  notStrictEqual(version(), before)
+  strictEqual(fence(), 8)
+
+  const raised = version()
+  new ObjectStorage({ path, token: 9, fresh: true, objectKey: 'app/ns/id' }).close()
+  notStrictEqual(version(), raised)
+  strictEqual(fence(), 9)
+
+  // And the database under the kept lease still writes
+  const writer = new ObjectStorage({ path, token: 9, objectKey: 'app/ns/id' })
+  writer.kv.put('value', 'written')
+  writer.flush()
+  writer.close()
+  strictEqual(observer.prepare('SELECT count(*) AS count FROM _cf_KV').get().count, 1)
+})
+
 test('the renewal of one lease of the local registry extends it under its token only', async t => {
   const folder = await mkdtemp(join(tmpdir(), 'lavoratore-wake-reuse-'))
   const registry = new LocalRegistry(join(folder, 'registry.sqlite'))
