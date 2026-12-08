@@ -190,7 +190,7 @@ importers:
         version: 10.16.0
       neostandard:
         specifier: ^0.14.0
-        version: 0.14.1(eslint@10.16.0)(typescript@6.0.3)
+        version: 0.14.2(eslint@10.16.0)(typescript@6.0.3)
       semver:
         specifier: ^7.8.5
         version: 7.8.6
@@ -804,6 +804,13 @@ packages:
     cpu: [x64]
     os: [linux]
     libc: [glibc]
+
+  '@platformatic/sqlite-js-stream-paged-vfs-linux-x64-musl@0.9.0':
+    resolution: {integrity: sha512-QIfJOiS+Qkn689zB4M2UAJxBgTGDRk/9w0bCWdsyMji0v44ZIaFpWPfO0J9AH8H3k5EIjlxULuZ7jlqzLmGnLg==}
+    engines: {node: '>=24'}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
 
   '@platformatic/sqlite-js-stream-paged-vfs@0.9.0':
     resolution: {integrity: sha512-aC28w6FiXdYpyuI273enevPan0zPlPtb4N1+/eWyNzhS8Xv5XM0owk6CmJAMV/wWoGQu+uGAdjUapdAhfEeuGA==}
@@ -1467,8 +1474,8 @@ packages:
     resolution: {integrity: sha512-7ACyT3wmyp3I61S4fG682L0VA2RGD9otkqGJIwNUMF1SWUombIIk+af1unuDYgMm082aHYwD+mzJvv9Iu8dsgg==}
     engines: {node: '>=18'}
 
-  globals@17.13.0:
-    resolution: {integrity: sha512-RwMTC61u7hrG3ZJMkZQOK4JLJrKS8QtoTii63EmWvFXHqycY9FObBJQCbsLxSO8kjKhWE5kV1GC+Vb1g3RI0Zg==}
+  globals@17.15.0:
+    resolution: {integrity: sha512-OyBOdPnzu9B2lFpums9/4wcyNHx4haAxY2X5PgO9LqCvXJgKYMMr/1y4TU7om/vTy4eYqRsVes1ZTJEJYKap8Q==}
     engines: {node: '>=18'}
 
   globrex@0.1.2:
@@ -1675,8 +1682,8 @@ packages:
     resolution: {integrity: sha512-+EUsqGPLsM+j/zdChZjsnX51g4XrHFOIXwfnCVPGlQk/k5giakcKsuxCObBRu6DSm9opw/O6slWbJdghQM4bBg==}
     engines: {node: '>= 0.6'}
 
-  neostandard@0.14.1:
-    resolution: {integrity: sha512-cEGi7ADMWJRTcdsZeDXCyA1ZeJLQPBq6HP9z9CE1ysu+CJOKYt59ADG0BT6ETonuF6xNXZbMiNc8S8prYys4aQ==}
+  neostandard@0.14.2:
+    resolution: {integrity: sha512-IU9ZOlUefcig4kG+42o5lisaqpIsjVvGgsWGUq3wBTvCi98rpBAo9jjcnOHqDFb6ZmbZsx9da15Ti4T7PfjmPw==}
     engines: {node: ^22.13.0 || >=24}
     hasBin: true
     peerDependencies:
@@ -2792,6 +2799,9 @@ snapshots:
   '@platformatic/sqlite-js-stream-paged-vfs-linux-x64-gnu@0.9.0':
     optional: true
 
+  '@platformatic/sqlite-js-stream-paged-vfs-linux-x64-musl@0.9.0':
+    optional: true
+
   '@platformatic/sqlite-js-stream-paged-vfs@0.9.0':
     optionalDependencies:
       '@platformatic/sqlite-js-stream-paged-vfs-darwin-arm64': 0.9.0
@@ -2799,6 +2809,7 @@ snapshots:
       '@platformatic/sqlite-js-stream-paged-vfs-linux-arm64-gnu': 0.9.0
       '@platformatic/sqlite-js-stream-paged-vfs-linux-arm64-musl': 0.9.0
       '@platformatic/sqlite-js-stream-paged-vfs-linux-x64-gnu': 0.9.0
+      '@platformatic/sqlite-js-stream-paged-vfs-linux-x64-musl': 0.9.0
 
   '@platformatic/sqlite-js-stream-pg@0.9.0(@platformatic/sqlite-js-stream-paged-vfs@0.9.0)':
     dependencies:
@@ -3474,7 +3485,7 @@ snapshots:
 
   globals@15.15.0: {}
 
-  globals@17.13.0: {}
+  globals@17.15.0: {}
 
   globrex@0.1.2: {}
 
@@ -3656,7 +3667,7 @@ snapshots:
 
   negotiator@0.6.3: {}
 
-  neostandard@0.14.1(eslint@10.16.0)(typescript@6.0.3):
+  neostandard@0.14.2(eslint@10.16.0)(typescript@6.0.3):
     dependencies:
       '@humanwhocodes/gitignore-to-minimatch': 1.0.2
       '@stylistic/eslint-plugin': 5.10.0(eslint@10.16.0)
@@ -3664,7 +3675,7 @@ snapshots:
       eslint-plugin-n: 18.5.0(eslint@10.16.0)(typescript@6.0.3)
       eslint-plugin-promise: 7.3.0(eslint@10.16.0)
       find-up: 8.0.0
-      globals: 17.13.0
+      globals: 17.15.0
       peowly: 2.0.1
       typescript-eslint: 8.72.1(eslint@10.16.0)(typescript@6.0.3)
     transitivePeerDependencies:
