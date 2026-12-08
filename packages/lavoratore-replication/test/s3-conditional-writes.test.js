@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
+import * as targets from '../lib/targets.js'
 import { createTarget, kConditionalWritesUnsupported } from '../lib/targets.js'
 
 // Single PUTs and multipart completions can enforce different preconditions.
@@ -92,6 +93,24 @@ async function startStore (t, enforce = { ifNoneMatch: true, ifMatch: true }, mu
 function keysOf (store) {
   return [...store.objects.keys()].map(key => key.replace(/^bucket\//, ''))
 }
+
+test('the module of the targets exports its targets, and no helper of theirs', () => {
+  deepStrictEqual(Object.keys(targets).sort(), [
+    'PostgresTarget',
+    'S3Target',
+    'createTarget',
+    'defaultTablePrefix',
+    'findStored',
+    'kConditionalWritesUnsupported',
+    'kGenerationSuperseded',
+    'parseReplicaUrl',
+    'readUpTo',
+    'superseded',
+    'tombstoneGeneration'
+  ])
+  strictEqual(typeof targets.PostgresTarget, 'function')
+  strictEqual(targets.initialized, undefined)
+})
 
 test('an S3 store which enforces conditional writes is accepted, and probed once', async t => {
   const store = await startStore(t)

@@ -204,14 +204,14 @@ export function createTarget (url) {
   return options.type === 's3' ? new S3Target(options) : new PostgresTarget(options)
 }
 
-// Replicas stored in Postgres, in tables shared by all the objects
-export // The init() of the clients of a target: a client checks that its replica can be reached, with a request, before its
+// The init() of the clients of a target: a client checks that its replica can be reached, with a request, before its
 // first sync. A target did that as it was initialized, and a client is made for each activation of a database, the
 // ones under a lease which was kept included: its check is one request to the replica for each of them, to learn
 // nothing. What cannot be reached fails the request which needs it.
 async function initialized () {}
 
-class PostgresTarget {
+// Replicas stored in Postgres, in tables shared by all the objects
+export class PostgresTarget {
   type = 'postgres'
   // The record of the followers of a replica is kept, see readFollowers()
   supportsFollowers = true
