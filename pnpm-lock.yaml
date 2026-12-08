@@ -234,8 +234,8 @@ importers:
         specifier: ^2.2.3
         version: 2.2.3
       light-my-request:
-        specifier: ^6.0.0
-        version: 6.8.1
+        specifier: ^7.0.0
+        version: 7.0.0
       mnemonist:
         specifier: ^0.40.8
         version: 0.40.8
@@ -464,6 +464,9 @@ packages:
 
   '@fastify/deepmerge@3.2.4':
     resolution: {integrity: sha512-kc8GQq5gX9RRhw0rov3DMrN8wS8yRlxJRdDzsYwwdBV/wazuVgc/1K7CKL90tlvu3RlHan6Y0R0aE3nJtBz2eQ==}
+
+  '@fastify/deepmerge@4.0.0':
+    resolution: {integrity: sha512-lf0PHCEbBvnPO25Rc11y/Gq4kWiYit8m4giZWeUjcEJqTB8UN4o0MsXv6BfPjx5+3VfE8hKpJjmTynyl4V8xAg==}
 
   '@fastify/error@4.2.1':
     resolution: {integrity: sha512-MYBumuIwP+5MIpXSyKm6/o1Eigcoij186lWUssX3LH5U8KWqU0ktZhzC4CErIX9EJeQeRGI+zJZQWakBlFbUcg==}
@@ -1617,6 +1620,9 @@ packages:
   light-my-request@6.8.1:
     resolution: {integrity: sha512-20biUK0HAIPG9BZOK3/4s8uVAkAoi1+qW55lciHZCR0puTWipBgyMPEUjqXDWLjsZeqfO6DGsuwW5eyfsTGtyg==}
 
+  light-my-request@7.0.0:
+    resolution: {integrity: sha512-GRhX+JeUpNQthy0rkNZotq2XSz/JCgYWZvAXOPE6tu/e+15eaed6d2z+C8oIBk5Uoz4JNCvcFhOC+d/B0BpAjw==}
+
   locate-path@6.0.0:
     resolution: {integrity: sha512-iPZK6eYjbxRu3uB4/WZ3EsEIMJFMqAoopl3R+zuq0UjcAm/MO6KCweDgPfP3elTztoKP3KtnVHxTn2NHBSDVUw==}
     engines: {node: '>=10'}
@@ -1792,6 +1798,9 @@ packages:
   process-warning@5.1.1:
     resolution: {integrity: sha512-oCkNVj4OKnKEcocVBcDfiIugN1/cE6rgfT3nCtzeqZPA8+rIxMaQ0xXzIkGP8Gj2qUaP1UR7uhJ1VD8lUCpzCg==}
 
+  process-warning@6.0.0:
+    resolution: {integrity: sha512-tyNk6jHeLvTGc6Qk8vbdrIqXl4jEMcWsURIFxOBj6sIXEahHAb/GXRrbLF3aCIFzhTduQm1MoEfjbRDI79VSOw==}
+
   protobufjs@7.6.6:
     resolution: {integrity: sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg==}
     engines: {node: '>=12.0.0'}
@@ -1879,6 +1888,9 @@ packages:
 
   set-cookie-parser@3.2.1:
     resolution: {integrity: sha512-Npd1Pt+4zb3BrSZDPd2qFwRpS6b1EUEasRrO8xS0zMJi0fApXXK5YuzP0minyJnxwnFHoVoJwA55q0A0cu63gQ==}
+
+  set-cookie-parser@4.0.0:
+    resolution: {integrity: sha512-B7qK2v4dYyZCwpvJceZHlx6b40AFv6LvNq8btHNERdMrBArAOiwnD5s9gGrKctQiSNpp/D8v8OJpaEBtoSjLMA==}
 
   shebang-command@2.0.0:
     resolution: {integrity: sha512-kHxr2zZpYtdmrN1qDjrrX/Z1rR1kG8Dx+gkpK1G4eXmvXswmcE1hTWBWYUzlraYw1/yZp6YuDY77YtvbN0dmDA==}
@@ -2316,6 +2328,8 @@ snapshots:
       fastify-plugin: 6.0.1
 
   '@fastify/deepmerge@3.2.4': {}
+
+  '@fastify/deepmerge@4.0.0': {}
 
   '@fastify/error@4.2.1': {}
 
@@ -3616,6 +3630,13 @@ snapshots:
       process-warning: 5.1.1
       set-cookie-parser: 3.2.1
 
+  light-my-request@7.0.0:
+    dependencies:
+      '@fastify/deepmerge': 4.0.0
+      cookie: 2.0.1
+      process-warning: 6.0.0
+      set-cookie-parser: 4.0.0
+
   locate-path@6.0.0:
     dependencies:
       p-locate: 5.0.0
@@ -3800,6 +3821,8 @@ snapshots:
 
   process-warning@5.1.1: {}
 
+  process-warning@6.0.0: {}
+
   protobufjs@7.6.6:
     dependencies:
       '@protobufjs/aspromise': 1.1.2
@@ -3883,6 +3906,8 @@ snapshots:
   semver@7.8.6: {}
 
   set-cookie-parser@3.2.1: {}
+
+  set-cookie-parser@4.0.0: {}
 
   shebang-command@2.0.0:
     dependencies:
