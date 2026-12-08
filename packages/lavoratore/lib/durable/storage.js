@@ -7,6 +7,7 @@ import { defaultLimits } from './config.js'
 import { ownershipLost } from './errors.js'
 import {
   containsTrigger,
+  createsIfMissing,
   isReadOnly,
   splitStatements,
   SqlStorageCursor,
@@ -87,6 +88,10 @@ export class ObjectStorage {
   #explicitDepth
   #savepoints
   #alarmDirty
+  // Whether the open transaction wrote, and the version of the schema it started from when it did not so far: see
+  // #ensureTransaction()
+  #wrote
+  #schemaVersion
   #pendingName
   #failure
   #commits
@@ -541,20 +546,35 @@ export class ObjectStorage {
     return row ? row.value : null
   }
 
+  #readSchemaVersion () {
+    return this.#guard(() => this.#prepare('PRAGMA schema_version').get()).schema_version
+  }
+
   #readAlarm () {
     const row = this.#guard(() => this.#prepare("SELECT value FROM _plt_meta WHERE key = 'alarm'").get())
     return row ? row.value : null
   }
 
-  #ensureTransaction () {
+  // A transaction is one which wrote, and its commit one to replicate, unless every statement which opened or joined
+  // it only creates what is missing, see createsIfMissing(), and the version of the schema is the one it started
+  // from when it commits: SQLite changes that version with every change of the schema, so nothing was created, and
+  // those statements write nothing else. The constructor of most objects is such a transaction each time but the
+  // first. Everything else is a write, whatever it changed.
+  #ensureTransaction (onlyIfMissing = false) {
     this.#checkFailure()
 
     if (this.#open) {
+      if (!onlyIfMissing) {
+        this.#wrote = true
+      }
+
       return
     }
 
     this.#hooks.checkWritable()
     this.#exec('BEGIN IMMEDIATE')
+    this.#wrote = !onlyIfMissing
+    this.#schemaVersion = onlyIfMissing ? this.#readSchemaVersion() : undefined
 
     const fence = this.#readFence()
 
@@ -570,6 +590,7 @@ export class ObjectStorage {
     if (this.#pendingName !== undefined) {
       const name = this.#pendingName
       this.#pendingName = undefined
+      this.#wrote = true
       this.#guard(() => this.#prepare("INSERT INTO _plt_meta (key, value) VALUES ('name', ?) ON CONFLICT (key) DO NOTHING").run(name))
     }
 
@@ -595,8 +616,10 @@ export class ObjectStorage {
     }
 
     this.#open = false
+    let wrote = true
 
     try {
+      wrote = this.#wrote || this.#readSchemaVersion() !== this.#schemaVersion
       this.#exec('COMMIT')
     } catch (err) {
       try {
@@ -610,7 +633,8 @@ export class ObjectStorage {
       this.#hooks.unlock()
     }
 
-    if (!this.#failure) {
+    // A transaction which wrote nothing left nothing to replicate
+    if (!this.#failure && wrote) {
       this.#commits = (this.#commits ?? 0) + 1
       this.#hooks.onCommit()
     }
@@ -757,7 +781,7 @@ export class ObjectStorage {
     bindings = bindings.map(toBinding)
 
     if (statements.some(statement => !isReadOnly(statement))) {
-      this.#ensureTransaction()
+      this.#ensureTransaction(statements.every(statement => isReadOnly(statement) || createsIfMissing(statement)))
     }
 
     return this.#guard(() => this.#runSql(query, statements, bindings))

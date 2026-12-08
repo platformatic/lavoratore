@@ -495,6 +495,91 @@ test('a database which has the token of a lease which was kept as its fence is o
   strictEqual(observer.prepare('SELECT count(*) AS count FROM _cf_KV').get().count, 1)
 })
 
+test('a transaction which only creates what is there already is not a commit to replicate, and every other one is', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'lavoratore-wake-reuse-'))
+  const path = join(folder, 'object.sqlite')
+  let commits = 0
+  const storage = new ObjectStorage({ path, token: 7, fresh: true, objectKey: 'app/ns/id', hooks: { onCommit: () => commits++ } })
+
+  // Another connection sees a change of the database as a change of the version of its data: what is true, whatever
+  // the storage tells
+  const observer = new DatabaseSync(path)
+  t.after(async () => {
+    storage.close()
+    observer.close()
+    await rm(folder, { recursive: true, force: true, maxRetries: 10 })
+  })
+
+  const version = () => observer.prepare('PRAGMA data_version').get().data_version
+
+  // Runs the statements as one transaction, and tells whether it was counted and whether the database changed
+  const run = (...statements) => {
+    const before = { commits, version: version() }
+
+    for (const statement of statements) {
+      if (typeof statement === 'function') {
+        statement()
+      } else {
+        storage.sql.exec(statement)
+      }
+    }
+
+    storage.flush()
+    return { counted: commits - before.commits, changed: version() !== before.version }
+  }
+
+  const table = 'CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY, data TEXT NOT NULL)'
+  const index = 'CREATE INDEX IF NOT EXISTS entries_data ON entries (data)'
+
+  // Created: a commit
+  deepStrictEqual(run(table), { counted: 1, changed: true })
+  deepStrictEqual(run(index), { counted: 1, changed: true })
+
+  // There already: nothing is written, and nothing is counted
+  const nothing = [
+    [table],
+    [index],
+    [table, index],
+    [`${table}; ${index}`],
+    ['create table if not exists entries (id INTEGER PRIMARY KEY)'],
+    ['/* as an application writes it */ CREATE  TABLE\n IF NOT EXISTS entries (id INTEGER PRIMARY KEY) -- there'],
+    ['CREATE UNIQUE INDEX IF NOT EXISTS entries_data ON entries (data)'],
+    [table, 'SELECT count(*) FROM entries'],
+    ['CREATE TABLE IF NOT EXISTS entries AS SELECT 1 AS id']
+  ]
+
+  for (const statements of nothing) {
+    deepStrictEqual(run(...statements), { counted: 0, changed: false }, statements.join(' | '))
+  }
+
+  // Everything else is counted, whether it changes the database or not
+  const counted = [
+    [table, "INSERT INTO entries (data) VALUES ('a')"],
+    ["INSERT INTO entries (data) VALUES ('b')", table],
+    [`${table}; INSERT INTO entries (data) VALUES ('c')`],
+    [table, () => storage.kv.put('key', 'value')],
+    [() => storage.kv.put('key', 'other'), table],
+    [table, 'CREATE TABLE IF NOT EXISTS others (id INTEGER PRIMARY KEY)'],
+    [index, 'CREATE INDEX IF NOT EXISTS entries_id ON entries (id)'],
+    [table, 'PRAGMA user_version = 3'],
+    [table, 'DROP TABLE IF EXISTS others'],
+    [table, 'DELETE FROM entries WHERE 0'],
+    ['CREATE VIEW IF NOT EXISTS all_entries AS SELECT * FROM entries'],
+    ['CREATE VIEW IF NOT EXISTS all_entries AS SELECT * FROM entries'],
+    ['CREATE TEMP TABLE IF NOT EXISTS scratch (id INTEGER)'],
+    [() => storage.transactionSync(() => storage.sql.exec(table))],
+    ["WITH added (data) AS (VALUES ('d')) INSERT INTO entries (data) SELECT data FROM added"]
+  ]
+
+  for (const statements of counted) {
+    const result = run(...statements)
+    strictEqual(result.counted, 1, statements.join(' | '))
+  }
+
+  // And never the other way: no transaction changed the database without being counted
+  strictEqual(storage.sql.exec('SELECT count(*) AS count FROM entries').one().count, 4)
+})
+
 test('the renewal of one lease of the local registry extends it under its token only', async t => {
   const folder = await mkdtemp(join(tmpdir(), 'lavoratore-wake-reuse-'))
   const registry = new LocalRegistry(join(folder, 'registry.sqlite'))

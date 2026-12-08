@@ -96,6 +96,13 @@ export function isReadOnly ({ stripped }) {
   return readKeywords.has(firstKeyword(stripped))
 }
 
+// A statement which creates a table or an index if it is not there: when it is, it writes nothing. The schema of the
+// database tells which of the two happened, see ObjectStorage. Nothing else is taken for it: a temporary table, a
+// view, a trigger and a virtual table are writes as any other statement.
+export function createsIfMissing ({ stripped }) {
+  return /^CREATE\s+(?:TABLE|(?:UNIQUE\s+)?INDEX)\s+IF\s+NOT\s+EXISTS\b/i.test(stripped)
+}
+
 // SQLite returns blobs as Uint8Array, Durable Objects return ArrayBuffer
 export function toResultValue (value) {
   if (value instanceof Uint8Array) {
