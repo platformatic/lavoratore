@@ -256,8 +256,8 @@ importers:
         specifier: ^3.75.0
         version: 3.80.2
       cleaner-spec-reporter:
-        specifier: ^2.0.0
-        version: 2.0.1
+        specifier: ^3.0.0
+        version: 3.0.1
       json-schema-to-typescript:
         specifier: ^16.0.0
         version: 16.0.0
@@ -293,8 +293,8 @@ importers:
         specifier: ^3.75.0
         version: 3.80.2
       cleaner-spec-reporter:
-        specifier: ^2.0.0
-        version: 2.0.1
+        specifier: ^3.0.0
+        version: 3.0.1
       iovalkey:
         specifier: ^0.4.0
         version: 0.4.0
@@ -336,8 +336,8 @@ importers:
         specifier: ^2.0.0
         version: 2.0.0
       cleaner-spec-reporter:
-        specifier: ^2.0.0
-        version: 2.0.1
+        specifier: ^3.0.0
+        version: 3.0.1
 
 packages:
 
@@ -1192,9 +1192,9 @@ packages:
   cjs-module-lexer@2.3.0:
     resolution: {integrity: sha512-lmNyBzi6iYiqyrExTctfmjd8tInx+dHu9PBomTfH5RXS53c27JMFJgzNv5TyAnm3PgGf+MLy0+Ws41/HlVxdKQ==}
 
-  cleaner-spec-reporter@2.0.1:
-    resolution: {integrity: sha512-ayqqK85LkMwAZIRnL0WiLG8HU5gjmq9XNKpUK4F8xE1ydnJM/E6qbaYflOyhSUmxleC0wFJnzCHE8VNh5npnIA==}
-    engines: {node: '>= 22.21.0'}
+  cleaner-spec-reporter@3.0.1:
+    resolution: {integrity: sha512-rufikKjPug56jOgr17HMv2HyAudEKCSs6USzmq/s218uDjGdWlDCDUi2WxMg4xDS9vf1MO7gPbVyx+o/JRZ39A==}
+    engines: {node: '>= 24.0.0'}
 
   cliui@8.0.1:
     resolution: {integrity: sha512-BSeNnyus75C4//NQ9gQt1/csTXyo/8Sb+afLAkzAptFuMsod9HFokGNudZpi/oQV73hnVK+sR+5PVRMd+Dr7YQ==}
@@ -3179,7 +3179,7 @@ snapshots:
 
   cjs-module-lexer@2.3.0: {}
 
-  cleaner-spec-reporter@2.0.1: {}
+  cleaner-spec-reporter@3.0.1: {}
 
   cliui@8.0.1:
     dependencies:
