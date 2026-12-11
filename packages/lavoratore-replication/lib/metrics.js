@@ -8,7 +8,11 @@ export const noopMetrics = {
   budget: noop,
   snapshotDeferred: noop,
   releases: noop,
-  uploaded: noop
+  uploaded: noop,
+  activationStep: noop,
+  confirmed: noop,
+  appended: noop,
+  appendsPending: noop
 }
 
 const seconds = start => Number(process.hrtime.bigint() - start) / 1e9
@@ -59,8 +63,44 @@ export function createMetrics (prometheus) {
     buckets: [1, 2, 4, 8, 16, 32, 64]
   })
 
+  const steps = metric(client.Histogram, {
+    name: 'lavoratore_do_replica_activation_step_seconds',
+    help: 'Time each step of the activation of the replica of a Durable Object waited: claim and register (its generation), deleted (the check of its namespace), position, recover (what a follower held), snapshot, restore. Steps which run together overlap.',
+    labelNames: ['step'],
+    buckets: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5]
+  })
+
+  const confirmations = metric(client.Counter, {
+    name: 'lavoratore_do_writes_confirmed_total',
+    help: 'Syncs of Durable Objects whose owner may use a follower, by what confirmed them: follower (it saved the file first), replica (the upload ended first, or the file did not go to the follower).',
+    labelNames: ['by']
+  })
+
+  const pendingAppends = metric(client.Gauge, {
+    name: 'lavoratore_do_follower_appends_pending',
+    help: 'Files of Durable Objects which a follower was asked to save and did not answer for yet. At zero, lavoratore_do_follower_append_seconds has every file asked so far.'
+  })
+
+  const appends = metric(client.Histogram, {
+    name: 'lavoratore_do_follower_append_seconds',
+    help: 'Time a follower took to acknowledge a file of a Durable Object, from when its write asked, for every file it saved: also when the replica had confirmed the write first.',
+    buckets: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5]
+  })
+
   // start is a process.hrtime.bigint() value
   return {
+    activationStep (step, milliseconds) {
+      steps.observe({ step }, milliseconds / 1000)
+    },
+    confirmed (by) {
+      confirmations.inc({ by })
+    },
+    appended (milliseconds) {
+      appends.observe(milliseconds / 1000)
+    },
+    appendsPending (change) {
+      pendingAppends.inc(change)
+    },
     uploaded (files) {
       batches.observe(files)
     },

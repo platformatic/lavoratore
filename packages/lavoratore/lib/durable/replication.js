@@ -31,7 +31,7 @@ export class Replication {
   // the Lavoratore application the replication application reaches the members through.
   async activate ({ objectKey, path, token, reservation = null, followers = null, application = null }) {
     try {
-      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token), ...(reservation === null ? {} : { reservation }), ...(followers === null ? {} : { followers }), ...(application === null ? {} : { application }) })
+      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token), steps: true, ...(reservation === null ? {} : { reservation }), ...(followers === null ? {} : { followers }), ...(application === null ? {} : { application }) })
     } catch (err) {
       if (err.code === kReservationExpired) {
         const error = new Error(err.message)
