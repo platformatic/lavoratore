@@ -74,7 +74,7 @@
     "@platformatic/lavoratore-replication": "workspace:*",
     "@platformatic/node": "^3.75.0",
     "@platformatic/runtime": "^3.75.0",
-    "cleaner-spec-reporter": "^2.0.0",
+    "cleaner-spec-reporter": "^3.0.0",
     "json-schema-to-typescript": "^16.0.0",
     "tstyche": "^7.0.0",
     "typescript": "~7.0.0",

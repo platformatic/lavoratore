@@ -43,7 +43,7 @@
   },
   "devDependencies": {
     "@platformatic/prom-client": "^2.0.0",
-    "cleaner-spec-reporter": "^2.0.0"
+    "cleaner-spec-reporter": "^3.0.0"
   },
   "engines": {
     "node": ">=24.15.0"
