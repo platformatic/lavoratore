@@ -241,7 +241,7 @@ importers:
         version: 0.40.8
       postgres:
         specifier: ^4.0.0
-        version: 4.2.0
+        version: 4.3.0
       ws:
         specifier: ^8.22.0
         version: 8.23.2
@@ -330,7 +330,7 @@ importers:
         version: 0.10.0(@platformatic/sqlite-js-stream-paged-vfs@0.10.0)
       postgres:
         specifier: ^4.0.0
-        version: 4.2.0
+        version: 4.3.0
     devDependencies:
       '@platformatic/prom-client':
         specifier: ^2.0.0
@@ -1778,8 +1778,8 @@ packages:
     resolution: {integrity: sha512-bk1ZMTwG/Vymx+zPoa28MhNzucFvXJWp3csrSuxuHPSMeUettaCoQ5Jvg07mtC4JGNpcfTwz41oVCnNgBK9+vA==}
     hasBin: true
 
-  postgres@4.2.0:
-    resolution: {integrity: sha512-9/HKJPaDuY7bhg97y8aYcTaF9hNAXGu85Fo/TNGnPkVoTGZWLsJNcLmhjv291K4mxC4glRdsfsbV42986JbntQ==}
+  postgres@4.3.0:
+    resolution: {integrity: sha512-szNqTXEd4J7oYteLv420B2uDz1dVciUuS15aLjiJUdLma3vRpgxXJgX6cbYiAK8BfLmSwhhdnqe8xgC5Dsuy2w==}
     engines: {node: '>=18'}
 
   prelude-ls@1.2.1:
@@ -2828,7 +2828,7 @@ snapshots:
   '@platformatic/sqlite-js-stream-pg@0.10.0(@platformatic/sqlite-js-stream-paged-vfs@0.10.0)':
     dependencies:
       '@platformatic/sqlite-js-stream': 0.10.0(@platformatic/sqlite-js-stream-paged-vfs@0.10.0)
-      postgres: 4.2.0
+      postgres: 4.3.0
     transitivePeerDependencies:
       - '@platformatic/sqlite-js-stream-paged-vfs'
 
@@ -3809,7 +3809,7 @@ snapshots:
       sonic-boom: 4.2.1
       thread-stream: 4.2.0
 
-  postgres@4.2.0: {}
+  postgres@4.3.0: {}
 
   prelude-ls@1.2.1: {}
 
