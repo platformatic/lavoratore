@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { ensureLoggableError } from '@platformatic/foundation'
 import { defaultLimits } from './config.js'
 import { aborted, kOwnershipLost, overloaded } from './errors.js'
@@ -214,6 +215,15 @@ export class Instance {
   // Set by the host
   ready = null
   token = null
+  // The token of the lease before, when the registry told that this host released it and nobody had it since
+  resumes = null
+  // The ID of the lease of the instance, which the registry gives when it is acquired, and the one of the lease this
+  // host kept for the object while it hibernated, if it did: the lease is then the same one, and so is its token
+  leaseId = null
+  keptLease = null
+  // The name of this activation for the replication application: its syncs and its release carry it, and those of
+  // another activation of the object, which can have the same token after the registry lost data, touch nothing
+  activation = randomUUID()
   leaseValidUntil = 0
   // When the last event started, for the rebalancer, which moves the least recently used objects first
   lastUsed = Date.now()
@@ -369,12 +379,14 @@ export class Instance {
   // Opens the storage and runs the constructor. The input gate is closed until the constructor and any
   // blockConcurrencyWhile callback it started have completed. uri, when set, is the one to open the database with: that
   // of the paged VFS, for a database restored page by page.
-  async start (path, token, uri = null, synchronous = 'FULL') {
+  // fresh: the token is the one of a lease which was just acquired, see ObjectStorage
+  async start (path, token, uri = null, synchronous = 'FULL', fresh = false) {
     this.token = token
     this.#storage = new ObjectStorage({
       path,
       uri,
       token,
+      fresh,
       objectKey: this.#objectKey,
       sql: this.#record.sql,
       replicated: this.#replicate !== null,

@@ -18,6 +18,8 @@ export class HibernationRecord {
   // Set by the host while the object is hibernated: the instance was evicted, and the host keeps its lease
   hibernated = false
   token = null
+  // The ID of the lease the host keeps for the object, see LocalRegistry.acquireLease()
+  leaseId = null
   leaseValidUntil = 0
   releasing = null
   dropped = false

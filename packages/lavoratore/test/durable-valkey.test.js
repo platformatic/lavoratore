@@ -243,7 +243,7 @@ test('Valkey moves the placement of an object to an eligible member only, and on
   await redis.hset(`${keyPrefix}:app:member:e`, 'draining', '1')
 
   strictEqual(await registry.getDestination('app/ns1/1'), null)
-  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'a', 'b'), { outcome: 'moved', token: null })
+  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'a', 'b'), { outcome: 'moved', token: null, lease: null })
 
   await redis.sadd(`${keyPrefix}:app:destination:app/ns1/1`, 'a')
   deepStrictEqual(await registry.getDestination('app/ns1/1'), { memberId: 'a', address: 'ws://a' })
@@ -282,10 +282,10 @@ test('Valkey moves the placement of an object to an eligible member only, and on
   deepStrictEqual(await registry.getDestination('app/ns1/1'), { memberId: 'a', address: 'ws://a' })
 
   // The token of the lease held when the placement is rebound identifies the activation to stop
-  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'a', 'b'), { outcome: 'rebound', token: null })
+  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'a', 'b'), { outcome: 'rebound', token: null, lease: null })
   deepStrictEqual(await registry.getDestination('app/ns1/1'), { memberId: 'b', address: 'ws://b' })
   deepStrictEqual(await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000), { token: 1 })
-  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'b', 'c'), { outcome: 'rebound', token: 1 })
+  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'b', 'c'), { outcome: 'rebound', token: 1, lease: null })
   strictEqual((await registry.resolve('app/ns1/1', false)).memberId, 'c')
   await registry.releaseLease('app/ns1/1', 'b#0#1#1')
 
@@ -372,7 +372,7 @@ test('Valkey leases follow the placement of the objects', { skip }, async t => {
 
   // Once the object moves, the lease is not extended, but reported as moved and kept until its owner releases it: the
   // new member waits for the release, or for the expiry
-  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'a', 'b'), { outcome: 'rebound', token: 1 })
+  deepStrictEqual(await registry.rebindDestination('app/ns1/1', 'a', 'b'), { outcome: 'rebound', token: 1, lease: null })
   deepStrictEqual(await registry.renewLeases('a#0#1#1', 1000, ['app/ns1/1', 'app/ns1/free']), { renewed: new Set(['app/ns1/free']), moved: new Set(['app/ns1/1']) })
   deepStrictEqual(await registry.acquireLease('app/ns1/1', 'a#0#1#1', 1000), { misrouted: true })
   strictEqual((await registry.acquireLease('app/ns1/1', 'b#0#1#1', 1000)).owner, 'a#0#1#1')

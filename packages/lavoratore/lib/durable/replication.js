@@ -29,9 +29,14 @@ export class Replication {
   //
   // followers tells that the owner may confirm its writes on a follower, see Replicator.activate(), and application is
   // the Lavoratore application the replication application reaches the members through.
-  async activate ({ objectKey, path, token, reservation = null, followers = null, application = null }) {
+  //
+  // resumes is the token of the lease before, when the registry told that this owner released it and nobody acquired
+  // it since: the activation may then keep the generation of the replica, see Replicator.activate().
+  //
+  // activation names the activation, see Instance: sync() and release() carry it.
+  async activate ({ objectKey, path, token, activation = null, resumes = null, reservation = null, followers = null, application = null }) {
     try {
-      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token), steps: true, ...(reservation === null ? {} : { reservation }), ...(followers === null ? {} : { followers }), ...(application === null ? {} : { application }) })
+      return await this.#send('activate', { path, url: this.#url, prefix: objectKey, token: String(token), steps: true, ...(activation === null ? {} : { activation }), ...(resumes === null ? {} : { resumes: String(resumes) }), ...(reservation === null ? {} : { reservation }), ...(followers === null ? {} : { followers }), ...(application === null ? {} : { application }) })
     } catch (err) {
       if (err.code === kReservationExpired) {
         const error = new Error(err.message)
@@ -85,9 +90,12 @@ export class Replication {
   }
 
   // Resolves to a checkpoint token, with checkpoint, or null
-  async sync ({ objectKey, path, checkpoint = false }) {
+  //
+  // activation is the one which asks, here and in release(): what another activation of the object asked, and
+  // arrives late, does nothing.
+  async sync ({ objectKey, path, checkpoint = false, activation = null }) {
     try {
-      const result = await this.#send('sync', { path, checkpoint })
+      const result = await this.#send('sync', { path, checkpoint, ...(activation === null ? {} : { activation }) })
       return result?.checkpoint ?? null
     } catch (err) {
       if (err.code === kGenerationSuperseded) {
@@ -98,9 +106,9 @@ export class Replication {
     }
   }
 
-  async release ({ objectKey, path }) {
+  async release ({ objectKey, path, activation = null }) {
     try {
-      await this.#send('release', { path })
+      await this.#send('release', { path, ...(activation === null ? {} : { activation }) })
     } catch (err) {
       if (err.code === kGenerationSuperseded) {
         throw ownershipLost(objectKey)

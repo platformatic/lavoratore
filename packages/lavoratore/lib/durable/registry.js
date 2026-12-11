@@ -35,6 +35,10 @@ const schema = `
   );
 `
 
+function releasedBy (owner, incarnation) {
+  return `${owner}\n${incarnation}`
+}
+
 // The node local registry, shared by all the threads of the process (and by other processes using the same folder).
 // It holds object leases, the alarm index, the applied migrations and, with the local placement and no replica, the catalog
 // of the namespaces. Every operation runs in its own transaction.
@@ -66,7 +70,19 @@ export class LocalRegistry {
     }
 
     this.#db.exec('PRAGMA synchronous = FULL;')
-    this.#transaction(() => this.#db.exec(schema))
+    this.#transaction(() => {
+      this.#db.exec(schema)
+
+      // Who released the lease last, see releaseLease(): added to the registries made before it
+      if (!this.#db.prepare("SELECT 1 FROM pragma_table_info('leases') WHERE name = 'released_by'").get()) {
+        this.#db.exec('ALTER TABLE leases ADD COLUMN released_by TEXT')
+      }
+
+      // The ID of the lease, see acquireLease()
+      if (!this.#db.prepare("SELECT 1 FROM pragma_table_info('leases') WHERE name = 'lease_id'").get()) {
+        this.#db.exec('ALTER TABLE leases ADD COLUMN lease_id TEXT')
+      }
+    })
     this.#statements = new Map()
   }
 
@@ -75,26 +91,39 @@ export class LocalRegistry {
     return true
   }
 
-  // Returns { token } when the lease is acquired (or already held by the owner), { owner, expiresAt } otherwise
-  acquireLease (objectKey, owner, ttl) {
+  // Returns { token } when the lease is acquired (or already held by the owner), { owner, expiresAt } otherwise.
+  //
+  // Every acquisition of a lease which was not held gives a new token. With resumes, it also tells the token of the
+  // lease before, when the one which released it is this owner in this process (incarnation), and nobody acquired
+  // the lease since: what a wake needs to know before it reuses the generation of its replica, and no more than
+  // that. It is not a proof: a registry which lost data says the same. See docs/design/wake-reuse.md.
+  //
+  // With lease, an ID the owner makes for the lease it would acquire, the result has the ID of the lease it holds
+  // now: the one given when the lease was acquired by this call, and the one it was acquired with, or null, when the
+  // owner held it already and it was extended. A token does not tell the two apart: a registry which lost data gives
+  // one twice. The release and the renewals which carry an ID do nothing to a lease with another one.
+  acquireLease (objectKey, owner, ttl, _memberId, { incarnation = null, lease: id = null } = {}) {
     return this.#transaction(() => {
       const now = Date.now()
-      const lease = this.#get('SELECT owner, token, expires_at FROM leases WHERE object_key = ?', objectKey)
+      const lease = this.#get('SELECT owner, token, expires_at, released_by, lease_id FROM leases WHERE object_key = ?', objectKey)
+      const withId = result => id === null ? result : { ...result, lease: result.lease ?? id }
 
       if (!lease) {
-        this.#run('INSERT INTO leases (object_key, owner, token, expires_at) VALUES (?, ?, 1, ?)', objectKey, owner, now + ttl)
-        return { token: 1 }
+        this.#run('INSERT INTO leases (object_key, owner, token, expires_at, lease_id) VALUES (?, ?, 1, ?, ?)', objectKey, owner, now + ttl, id)
+        return withId({ token: 1 })
       }
 
       if (lease.owner === owner) {
         this.#run('UPDATE leases SET expires_at = ? WHERE object_key = ?', now + ttl, objectKey)
-        return { token: lease.token }
+        return id === null ? { token: lease.token } : { token: lease.token, lease: lease.lease_id }
       }
 
       if (lease.owner === null || lease.expires_at <= now) {
         const token = lease.token + 1
-        this.#run('UPDATE leases SET owner = ?, token = ?, expires_at = ? WHERE object_key = ?', owner, token, now + ttl, objectKey)
-        return { token }
+        // A lease which expired was not released: nothing is resumed
+        const resumes = lease.owner === null && incarnation !== null && lease.released_by === releasedBy(owner, incarnation)
+        this.#run('UPDATE leases SET owner = ?, token = ?, expires_at = ?, released_by = NULL, lease_id = ? WHERE object_key = ?', owner, token, now + ttl, id, objectKey)
+        return withId(resumes ? { token, resumes: lease.token } : { token })
       }
 
       return { owner: lease.owner, expiresAt: lease.expires_at }
@@ -103,17 +132,63 @@ export class LocalRegistry {
 
   // Extends all the leases of the owner and returns { renewed, moved }: the keys of the objects it still owns, and
   // those of the objects which moved to another member, always empty with the local placement
-  renewLeases (owner, ttl) {
+  //
+  // With tokens, one for each of objectKeys, only those leases are extended, and each only while its token is the one
+  // given: the renewal of an activation which arrives after the owner released the lease and acquired it again does
+  // not extend the new one.
+  // And with leases, the ID of each, null for one without, only while its ID is the one given.
+  renewLeases (owner, ttl, objectKeys = [], _memberId, _updates, tokens = null, leases = null) {
     return this.#transaction(() => {
+      if (tokens !== null) {
+        const renewed = new Set()
+        const expiresAt = Date.now() + ttl
+
+        for (let i = 0; i < objectKeys.length; i++) {
+          const id = leases?.[i] ?? null
+          const { changes } = this.#run('UPDATE leases SET expires_at = ? WHERE object_key = ? AND owner = ? AND token = ? AND (? IS NULL OR lease_id = ?)', expiresAt, objectKeys[i], owner, tokens[i], id, id)
+
+          if (changes > 0) {
+            renewed.add(objectKeys[i])
+          }
+        }
+
+        return { renewed, moved: new Set() }
+      }
+
       this.#run('UPDATE leases SET expires_at = ? WHERE owner = ?', Date.now() + ttl, owner)
       return { renewed: new Set(this.#all('SELECT object_key FROM leases WHERE owner = ?', owner).map(row => row.object_key)), moved: new Set() }
     })
   }
 
-  releaseLease (objectKey, owner) {
+  // With token, the lease is released only while it is the one of that token: the release of an activation which
+  // arrives after the owner acquired the lease again leaves the new one alone. With incarnation, the registry
+  // remembers who released, for acquireLease().
+  // Extends one lease, while the owner holds it with the token: returns whether it did. Unlike acquireLease(), it
+  // changes nothing of a lease the owner holds under another token.
+  renewLease (objectKey, owner, ttl, token, id = null) {
+    return this.#transaction(() => this.#run('UPDATE leases SET expires_at = ? WHERE object_key = ? AND owner = ? AND token = ? AND (? IS NULL OR lease_id = ?)', Date.now() + ttl, objectKey, owner, token, id, id).changes > 0)
+  }
+
+  // With lease, its ID, only while it is that lease: see acquireLease().
+  releaseLease (objectKey, owner, { token = null, incarnation = null, lease: id = null } = {}) {
     this.#transaction(() => {
-      this.#run('UPDATE leases SET owner = NULL, expires_at = 0 WHERE object_key = ? AND owner = ?', objectKey, owner)
+      this.#run(
+        'UPDATE leases SET owner = NULL, expires_at = 0, released_by = ?, lease_id = NULL WHERE object_key = ? AND owner = ? AND (? IS NULL OR token = ?) AND (? IS NULL OR lease_id = ?)',
+        incarnation === null ? null : releasedBy(owner, incarnation),
+        objectKey,
+        owner,
+        token,
+        token,
+        id,
+        id
+      )
     })
+  }
+
+  // The lease of an object, as { owner, token, expiresAt }, or null when nobody holds it, as ValkeyRegistry.getLease()
+  getLease (objectKey) {
+    const lease = this.#get('SELECT owner, token, expires_at FROM leases WHERE object_key = ?', objectKey)
+    return lease && lease.owner !== null ? { owner: lease.owner, token: lease.token, expiresAt: lease.expires_at } : null
   }
 
   // Moves the fencing token past the one stored in an object database, i.e. after the registry was lost. Returns the

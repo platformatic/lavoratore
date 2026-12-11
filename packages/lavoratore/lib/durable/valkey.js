@@ -15,16 +15,33 @@ import { isRestricted } from './utilization.js'
 // docs/design/objects-index.md. ARGV[5] is the index of the namespace by name, ARGV[6] the one of its objects in
 // memory, ARGV[7] the hash of the object, ARGV[8] its ID, ARGV[9] its name, empty when it is not known, and ARGV[10]
 // the time. The entry by name is written once, and again by the first lease which knows the name.
+//
+// KEYS[4] is where a release leaves who released the lease, and under which token: see releaseLeaseScript. When it
+// is this owner in this process (ARGV[11]) and the token is the one before the new one, i.e. nobody acquired the
+// lease since, the new token is returned with that one after it. Whatever it says, it is deleted: it is the word of
+// one acquisition.
+//
+// ARGV[12] is the ID the owner gives the lease it would acquire. The lease which is acquired keeps it, and the result
+// has the ID of the lease which is held now, after the token and what it resumes (-1 for nothing): the one given, or
+// the one of the lease the owner held already.
 const acquireLeaseScript = `
   if redis.call('SCARD', KEYS[3]) > 0 and redis.call('SISMEMBER', KEYS[3], ARGV[3]) == 0 then
     return { -1 }
   end
 
-  local current = redis.call('HMGET', KEYS[1], 'owner', 'token')
+  local current = redis.call('HMGET', KEYS[1], 'owner', 'token', 'id')
 
   if current[1] == false then
     local token = redis.call('INCR', KEYS[2])
+    local released = redis.call('GET', KEYS[4])
+    redis.call('DEL', KEYS[4])
+    local resumed = ARGV[11] ~= '' and released == ARGV[11] .. '\\n' .. tostring(token - 1)
     redis.call('HSET', KEYS[1], 'owner', ARGV[1], 'token', token)
+
+    if ARGV[12] ~= '' then
+      redis.call('HSET', KEYS[1], 'id', ARGV[12])
+    end
+
     redis.call('PEXPIRE', KEYS[1], ARGV[2])
 
     if ARGV[4] == '1' then
@@ -44,12 +61,16 @@ const acquireLeaseScript = `
       redis.call('HDEL', ARGV[7], 'evictedAt')
     end
 
-    return { 1, token }
+    if resumed then
+      return { 1, token, token - 1, ARGV[12] }
+    end
+
+    return { 1, token, -1, ARGV[12] }
   end
 
   if current[1] == ARGV[1] then
     redis.call('PEXPIRE', KEYS[1], ARGV[2])
-    return { 1, tonumber(current[2]) }
+    return { 1, tonumber(current[2]), -1, current[3] or '' }
   end
 
   return { 0, current[1], redis.call('PTTL', KEYS[1]) }
@@ -63,14 +84,39 @@ const acquireLeaseScript = `
 // The renewal carries what changed in the objects since the one before, for the index of the objects: from ARGV[4],
 // five values per object, i.e. its index in KEYS, its hash, its state, the size of its database and its open
 // WebSockets, the last two empty when they are not known. They are written for the leases which were renewed only.
+//
+// ARGV[4] has the token of each lease, separated by commas, or nothing: with them, a lease is extended only while its
+// token is the one given, so that the renewal of an activation which arrives after the owner released the lease and
+// acquired it again does not extend the new one. ARGV[5] has their IDs the same way, see acquireLeaseScript.
 const renewLeasesScript = `
   local renewed = {}
   local moved = {}
   local held = {}
   local count = #KEYS / 2
+  local tokens = nil
+  local ids = nil
+
+  if ARGV[4] ~= '' then
+    tokens = {}
+
+    for token in string.gmatch(ARGV[4], '[^,]+') do
+      tokens[#tokens + 1] = token
+    end
+  end
+
+  -- The ID of each lease, "-" for one without
+  if ARGV[5] ~= '' then
+    ids = {}
+
+    for id in string.gmatch(ARGV[5], '[^,]+') do
+      ids[#ids + 1] = id
+    end
+  end
 
   for i = 1, count do
-    if redis.call('HGET', KEYS[i], 'owner') == ARGV[1] then
+    local lease = redis.call('HMGET', KEYS[i], 'owner', 'token', 'id')
+
+    if lease[1] == ARGV[1] and (tokens == nil or lease[2] == tokens[i]) and (ids == nil or ids[i] == '-' or lease[3] == ids[i]) then
       local destination = KEYS[count + i]
 
       if redis.call('SCARD', destination) == 0 or redis.call('SISMEMBER', destination, ARGV[3]) == 1 then
@@ -83,7 +129,7 @@ const renewLeasesScript = `
     end
   end
 
-  for i = 4, #ARGV, 5 do
+  for i = 6, #ARGV, 5 do
     if held[tonumber(ARGV[i])] then
       local info = ARGV[i + 1]
       redis.call('HSET', info, 'state', ARGV[i + 2])
@@ -104,9 +150,20 @@ const renewLeasesScript = `
 // With the index of the objects (ARGV[2] is "1"), the object leaves the index of those in memory (ARGV[3]), and its
 // hash (ARGV[4]) says that it is idle since now (ARGV[6]), with the size of its database (ARGV[7]) when it is known.
 // ARGV[5] is the ID of the object.
+//
+// With a token (ARGV[8]), the lease is released only while it is the one of that token: the release of an activation
+// which arrives after the owner acquired the lease again leaves the new one alone. With ARGV[9], who released, i.e.
+// the owner and its process, it is left in KEYS[2] with the token, for ARGV[10] milliseconds: see acquireLeaseScript.
+// With the ID of the lease (ARGV[11]), only while it is that lease.
 const releaseLeaseScript = `
-  if redis.call('HGET', KEYS[1], 'owner') == ARGV[1] then
+  local lease = redis.call('HMGET', KEYS[1], 'owner', 'token', 'id')
+
+  if lease[1] == ARGV[1] and (ARGV[8] == '' or lease[2] == ARGV[8]) and (ARGV[11] == '' or lease[3] == ARGV[11]) then
     redis.call('DEL', KEYS[1])
+
+    if ARGV[9] ~= '' then
+      redis.call('SET', KEYS[2], ARGV[9] .. '\\n' .. lease[2], 'PX', ARGV[10])
+    end
 
     if ARGV[2] == '1' then
       redis.call('ZREM', ARGV[3], ARGV[5])
@@ -291,7 +348,8 @@ const rebindDestinationScript = `
   redis.call('SADD', KEYS[5], ARGV[4])
   -- Never fails the move, which is made: a load which is not a number is left to the next heartbeat
   redis.pcall('HINCRBY', KEYS[2], 'load', 1)
-  return { 'rebound', tonumber(redis.call('HGET', KEYS[3], 'token')) or 0 }
+  local lease = redis.call('HMGET', KEYS[3], 'token', 'id')
+  return { 'rebound', tonumber(lease[1]) or 0, lease[2] or '' }
 `
 
 // Counts an object which was just placed on a member (KEYS[1] is its record) in its load.
@@ -591,6 +649,13 @@ function parseUtilization (value) {
 // The process running this thread, as { pid, started }, the start time in milliseconds: it tells a restart of the Watt
 // instance from the restart of one of its threads, see DurableObjectHost.start(). The threads of a process compute its
 // start time within milliseconds of each other, see sameIncarnation()
+// How long the registry remembers who released a lease: past it, the owner which comes back activates in full
+const releasedLifetime = 3600000
+
+function releasedBy (owner, incarnation) {
+  return `${owner}\n${incarnation}`
+}
+
 export function processIncarnation () {
   return { pid: process.pid, started: Math.round(Date.now() - process.uptime() * 1000) }
 }
@@ -631,9 +696,9 @@ export class ValkeyRegistry {
     this.#redis = redis ?? ValkeyRegistry.connect(url, commandTimeout, logger)
     this.#logger = logger
 
-    this.#redis.defineCommand('doAcquireLease', { numberOfKeys: 3, lua: acquireLeaseScript })
+    this.#redis.defineCommand('doAcquireLease', { numberOfKeys: 4, lua: acquireLeaseScript })
     this.#redis.defineCommand('doRenewLeases', { lua: renewLeasesScript })
-    this.#redis.defineCommand('doReleaseLease', { numberOfKeys: 1, lua: releaseLeaseScript })
+    this.#redis.defineCommand('doReleaseLease', { numberOfKeys: 2, lua: releaseLeaseScript })
     this.#redis.defineCommand('doRepairObject', { numberOfKeys: 1, lua: repairObjectScript })
     this.#redis.defineCommand('doIndexObject', { numberOfKeys: 1, lua: indexObjectScript })
     this.#redis.defineCommand('doRaiseFence', { numberOfKeys: 2, lua: raiseFenceScript })
@@ -764,21 +829,32 @@ export class ValkeyRegistry {
   // Returns { token } when the lease is acquired (or already held by the owner), { owner, expiresAt } when another owner
   // holds it, and { misrouted: true } when the object is placed on another member than the owner's. name is the name
   // of the object, when the owner knows it, for the index of the objects.
-  async acquireLease (objectKey, owner, ttl, memberId = ownerMember(owner), { name = null } = {}) {
-    const index = []
+  //
+  // With incarnation, the process of the owner, the result also has resumes, the token of the lease before, when the
+  // one which released it is this owner in this process and nobody acquired the lease since: see LocalRegistry.
+  //
+  // With lease, an ID for the lease it would acquire, the result has the ID of the lease which is held now, as
+  // LocalRegistry.acquireLease().
+  async acquireLease (objectKey, owner, ttl, memberId = ownerMember(owner), { name = null, incarnation = null, lease: id = null } = {}) {
+    const index = ['0', '', '', '', '', '', '']
 
     if (this.#objectsIndex) {
       const { keyId, id } = splitObjectKey(objectKey)
-      index.push('1', this.#namesKey(keyId), this.#activeKey(keyId), this.#infoKey(objectKey), id, name ?? '', Date.now())
+      index.splice(0, index.length, '1', this.#namesKey(keyId), this.#activeKey(keyId), this.#infoKey(objectKey), id, name ?? '', Date.now())
     }
 
-    const [acquired, value, pttl] = await this.#redis.doAcquireLease(this.#leaseKey(objectKey), this.#fenceKey(objectKey), this.#destinationKey(objectKey), owner, ttl, memberId, ...index)
+    const [acquired, value, extra, held] = await this.#redis.doAcquireLease(this.#leaseKey(objectKey), this.#fenceKey(objectKey), this.#destinationKey(objectKey), this.#releasedKey(objectKey), owner, ttl, memberId, ...index, incarnation === null ? '' : releasedBy(owner, incarnation), id ?? '')
 
     if (acquired === -1) {
       return { misrouted: true }
     }
 
-    return acquired === 1 ? { token: value } : { owner: value, expiresAt: Date.now() + Math.max(pttl, 0) }
+    if (acquired !== 1) {
+      return { owner: value, expiresAt: Date.now() + Math.max(extra, 0) }
+    }
+
+    const lease = extra >= 0 ? { token: value, resumes: extra } : { token: value }
+    return id === null ? lease : { ...lease, lease: held === '' ? null : held }
   }
 
   // Extends the leases of the owner. Returns { renewed, moved }: the keys of the objects whose lease was extended, and
@@ -787,7 +863,10 @@ export class ValkeyRegistry {
   // updates is what changed in some of the objects since the renewal before, for the index of the objects, as
   // { objectKey, state, storageBytes, webSockets }, where the last two are null when they are not known. They are
   // written with the leases, for those which were renewed.
-  async renewLeases (owner, ttl, objectKeys, memberId = ownerMember(owner), updates = []) {
+  //
+  // tokens, one for each of objectKeys, extends each lease only while its token is the one given.
+  // leases, their IDs, null for one without, only while its ID is the one given.
+  async renewLeases (owner, ttl, objectKeys, memberId = ownerMember(owner), updates = [], tokens = null, leases = null) {
     if (objectKeys.length === 0) {
       return { renewed: new Set(), moved: new Set() }
     }
@@ -807,7 +886,7 @@ export class ValkeyRegistry {
       }
     }
 
-    const [renewed, moved] = await this.#redis.doRenewLeases(keys.length, ...keys, owner, ttl, memberId, ...changes)
+    const [renewed, moved] = await this.#redis.doRenewLeases(keys.length, ...keys, owner, ttl, memberId, tokens === null ? '' : tokens.join(','), leases === null ? '' : leases.map(id => id ?? '-').join(','), ...changes)
     return { renewed: new Set(renewed.map(index => objectKeys[index - 1])), moved: new Set(moved.map(index => objectKeys[index - 1])) }
   }
 
@@ -820,14 +899,19 @@ export class ValkeyRegistry {
 
   // storageBytes is the size of the database of the object when it left memory, when the owner knows it, for the
   // index of the objects
-  async releaseLease (objectKey, owner, { storageBytes = null } = {}) {
-    if (!this.#objectsIndex) {
-      await this.#redis.doReleaseLease(this.#leaseKey(objectKey), owner)
-      return
+  //
+  // With token, the lease is released only while it is the one of that token. With incarnation, the process of the
+  // owner, the registry remembers who released, for acquireLease().
+  // With lease, its ID, only while it is that lease.
+  async releaseLease (objectKey, owner, { storageBytes = null, token = null, incarnation = null, lease: id = null } = {}) {
+    const index = ['0', '', '', '', '', '']
+
+    if (this.#objectsIndex) {
+      const { keyId, id } = splitObjectKey(objectKey)
+      index.splice(0, index.length, '1', this.#activeKey(keyId), this.#infoKey(objectKey), id, Date.now(), storageBytes ?? '')
     }
 
-    const { keyId, id } = splitObjectKey(objectKey)
-    await this.#redis.doReleaseLease(this.#leaseKey(objectKey), owner, '1', this.#activeKey(keyId), this.#infoKey(objectKey), id, Date.now(), storageBytes ?? '')
+    await this.#redis.doReleaseLease(this.#leaseKey(objectKey), this.#releasedKey(objectKey), owner, ...index, token ?? '', incarnation === null ? '' : releasedBy(owner, incarnation), releasedLifetime, id ?? '')
   }
 
   // Whether this registry writes the index of the objects, see docs/design/objects-index.md
@@ -1442,8 +1526,9 @@ export class ValkeyRegistry {
   // active: it identifies the activation which the source has to stop.
   async rebindDestination (objectKey, from, to) {
     const keyId = objectKey.split('/')[1]
-    const [outcome, token = 0] = await this.#redis.doRebindDestination(this.#destinationKey(objectKey), this.#memberKey(to), this.#leaseKey(objectKey), this.#ownedKey(from), this.#ownedKey(to), from, to, keyId, objectKey)
-    return { outcome, token: token || null }
+    const [outcome, token = 0, lease = ''] = await this.#redis.doRebindDestination(this.#destinationKey(objectKey), this.#memberKey(to), this.#leaseKey(objectKey), this.#ownedKey(from), this.#ownedKey(to), from, to, keyId, objectKey)
+    // With the ID of the lease, which tells it from another lease with the same token: see acquireLease()
+    return { outcome, token: token || null, lease: lease || null }
   }
 
   // The keys of the objects placed on a member, from its owned set, see indexDestinationScript. The set is complete once
@@ -2123,6 +2208,11 @@ export class ValkeyRegistry {
 
   #movedKey (objectKey) {
     return `${this.#prefix}:do:moved:${objectKey}`
+  }
+
+  // Who released the lease of an object last, see releaseLeaseScript
+  #releasedKey (objectKey) {
+    return `${this.#prefix}:do:released:${objectKey}`
   }
 
   #fenceKey (objectKey) {

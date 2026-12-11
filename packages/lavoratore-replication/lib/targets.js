@@ -363,18 +363,37 @@ export class PostgresTarget {
     })
   }
 
-  // The generation of a replica and the assignment its record names, read together, as { generation, assignment }:
+  // The generation of a replica, the assignment its record names and the ID of that record, read together, as
+  // { generation, assignment, record }:
   // for a follower which cleans up, which deletes an entry when a later generation registered and the record does not
   // name it. Read one after the other, the assignment could be the one before a publication and the generation the one
   // after the takeover which followed it.
   async inspectFollowers (prefix) {
     const [row] = await this.#sql`
-      SELECT generations.generation, followers.assignment
+      SELECT generations.generation, followers.assignment, followers.id
       FROM ${this.#table('generations')} AS generations
       LEFT JOIN ${this.#table('followers')} AS followers ON followers.prefix = generations.prefix
       WHERE generations.prefix = ${prefix}
     `
-    return row ? { generation: BigInt(row.generation), assignment: row.assignment } : { generation: null, assignment: null }
+    // record is the ID of the record of the followers of the replica, null when it has none
+    return row ? { generation: BigInt(row.generation), assignment: row.assignment, record: row.id } : { generation: null, assignment: null, record: null }
+  }
+
+  // The same, with the tags of the deletions of the namespace of the replica, as { generation, assignment, record,
+  // tags }: for a follower which is asked to accept an assignment. One statement, so one state of the replica: the
+  // deletion of a namespace commits its tag with the deletion of the records of its replicas, and read one after the
+  // other, the record could be the one of before the deletion and the tags those of after it. The follower would
+  // then take an assignment of the deleted object for one which knows the deletion, and keep its entry.
+  async inspectFollowed (prefix, namespace) {
+    const [row] = await this.#sql`
+      SELECT generations.generation, followers.assignment, followers.id, deletions.tags
+      FROM (
+        SELECT COALESCE(array_agg(tag ORDER BY tag), '{}') AS tags FROM ${this.#table('deletions')} WHERE prefix = ${namespace}
+      ) AS deletions
+      LEFT JOIN ${this.#table('generations')} AS generations ON generations.prefix = ${prefix}
+      LEFT JOIN ${this.#table('followers')} AS followers ON followers.prefix = generations.prefix
+    `
+    return { generation: row.generation === null ? null : BigInt(row.generation), assignment: row.assignment, record: row.id, tags: row.tags }
   }
 
   // The record of the followers of a replica, as { id, revision, generation, assignment, followers }, or null when
@@ -512,10 +531,13 @@ export class PostgresTarget {
     })
   }
 
-  createClient (prefix) {
+  // generation fences the client from the start, for an owner which keeps the generation the replica has: see
+  // Replicator. The others register theirs.
+  createClient (prefix, { generation = null } = {}) {
     const client = new PgReplicaClient({
       sql: this.#sql,
       prefix,
+      generation,
       schema: this.#schema,
       tablePrefix: this.#tablePrefix,
       createTables: false
@@ -952,8 +974,8 @@ export class S3Target {
     }
   }
 
-  createClient (prefix) {
-    return new S3ReplicaClient({ bucket: this.#bucket, prefix: joinKey(this.#prefix, prefix), client: this.#client })
+  createClient (prefix, { generation = null } = {}) {
+    return new S3ReplicaClient({ bucket: this.#bucket, prefix: joinKey(this.#prefix, prefix), client: this.#client, generation })
   }
 
   // The deletion is recorded with a marker object, checked first and written with If-None-Match once the replicas are

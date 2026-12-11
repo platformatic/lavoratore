@@ -98,7 +98,7 @@ export async function performMove ({ registry, objectKey, to, from: expected = n
     }
   }
 
-  const { outcome, token } = await registry.rebindDestination(objectKey, from.memberId, to)
+  const { outcome, token, lease = null } = await registry.rebindDestination(objectKey, from.memberId, to)
 
   if (outcome !== 'rebound') {
     await release(reservation)
@@ -115,14 +115,15 @@ export async function performMove ({ registry, objectKey, to, from: expected = n
     }
   }
 
-  // The eviction names the activation to stop, with the token of its lease: delivered late, after the object moved
-  // back to the previous member and was activated there again, it changes nothing. Without a lease, there is nothing
-  // to stop, since the previous member cannot activate the object anymore.
+  // The eviction names the activation to stop, with the token of its lease and its ID: delivered late, after the
+  // object moved back to the previous member and was activated there again, it changes nothing, also when a registry
+  // which lost data gave the token again. Without a lease, there is nothing to stop, since the previous member
+  // cannot activate the object anymore.
   let evicted = false
 
   if (token !== null) {
     try {
-      ;({ evicted } = await evict(from, token))
+      ;({ evicted } = await evict(from, token, lease))
     } catch (err) {
       logger.warn({ err: ensureLoggableError(err), objectKey, member: from.memberId }, 'Cannot stop a moved Durable Object on its previous member: it stops when its lease renewal is refused.')
     }
@@ -566,7 +567,7 @@ export class Mover {
       reason: 'command',
       cooldown: this.#cooldown,
       logger: this.#logger,
-      evict: (from, token) => this.#cluster.evict(from, objectKey, token),
+      evict: (from, token, lease) => this.#cluster.evict(from, objectKey, token, lease),
       activate: (target, reservation) => this.#cluster.prepare(target, objectKey, reservation),
       reserve: (target, { bytes, wait, waiter, attempt }) => this.#cluster.reserveRestore(target, objectKey, bytes, wait, waiter, attempt),
       cancel: (target, id) => this.#cluster.cancelReservation(target, id)

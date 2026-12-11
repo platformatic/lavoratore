@@ -76,8 +76,8 @@ export class DurableObjectRouter {
   }
 
   // The steps of a move, delivered to the thread owning the object in this member (see DurableObjectHost.moveObject())
-  evict (application, objectKey, token) {
-    return this.#call(application, idOf(objectKey), false, gateway => gateway.evict(objectKey, token))
+  evict (application, objectKey, token, lease = null) {
+    return this.#call(application, idOf(objectKey), false, gateway => gateway.evict(objectKey, token, lease))
   }
 
   prepare (application, objectKey, reservation = null, load = null) {
