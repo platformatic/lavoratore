@@ -48,7 +48,7 @@ The script which gives a new lease adds the entry, and the one which releases th
 | `name` | With the first lease which has it |
 | `activatedAt` | With each new lease |
 | `evictedAt` | With the release of the lease; removed with a new lease |
-| `state` | `active` with a new lease, `hibernated` when the object is evicted while its WebSockets stay open, `idle` with the release of the lease |
+| `state` | `active` with a new lease, `hibernated` when the object is evicted while its WebSockets stay open, `dormant` when it is evicted while its owner keeps the lease without them (it then leaves the index of the objects in memory, and comes back to it with the renewal after it wakes), `idle` with the release of the lease |
 | `storageBytes` | With a new lease and with its release, and in between with the renewal of the leases, when it changed |
 | `webSockets` | With the renewal of the leases, when it changed, and `0` with the release |
 

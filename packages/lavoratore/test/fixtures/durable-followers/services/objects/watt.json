@@ -29,7 +29,9 @@
           "policy": "{PLT_TESTS_REBALANCE_POLICY}"
         }
       },
-      "idleTimeout": "{PLT_TESTS_IDLE_TIMEOUT}"
+      "idleTimeout": "{PLT_TESTS_IDLE_TIMEOUT}",
+      "dormantTimeout": "{PLT_TESTS_DORMANT_TIMEOUT}",
+      "maxDormantObjects": "{PLT_TESTS_MAX_DORMANT_OBJECTS}"
     }
   }
 }

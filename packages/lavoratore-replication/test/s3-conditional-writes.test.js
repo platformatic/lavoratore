@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
+import * as targets from '../lib/targets.js'
 import { createTarget, kConditionalWritesUnsupported } from '../lib/targets.js'
 
 // Single PUTs and multipart completions can enforce different preconditions.
@@ -93,6 +94,24 @@ function keysOf (store) {
   return [...store.objects.keys()].map(key => key.replace(/^bucket\//, ''))
 }
 
+test('the module of the targets exports its targets, and no helper of theirs', () => {
+  deepStrictEqual(Object.keys(targets).sort(), [
+    'PostgresTarget',
+    'S3Target',
+    'createTarget',
+    'defaultTablePrefix',
+    'findStored',
+    'kConditionalWritesUnsupported',
+    'kGenerationSuperseded',
+    'parseReplicaUrl',
+    'readUpTo',
+    'superseded',
+    'tombstoneGeneration'
+  ])
+  strictEqual(typeof targets.PostgresTarget, 'function')
+  strictEqual(targets.initialized, undefined)
+})
+
 test('an S3 store which enforces conditional writes is accepted, and probed once', async t => {
   const store = await startStore(t)
   const target = createTarget(store.url)
@@ -163,6 +182,19 @@ for (const [header, multipart] of [
     deepStrictEqual(keysOf(store), [])
   })
 }
+
+test('a client of a store which was initialized asks nothing to be initialized itself', async t => {
+  const store = await startStore(t)
+  const target = createTarget(store.url)
+  t.after(() => target.close())
+
+  await target.init()
+  const asked = store.requests.length
+
+  await target.createClient('app/ns/id').init()
+  await target.createClient('app/ns/id', { generation: 1 }).init()
+  strictEqual(store.requests.length, asked)
+})
 
 test('a reader writes nothing, and the store is probed by its first write', async t => {
   const store = await startStore(t, { ifNoneMatch: false, ifMatch: false })

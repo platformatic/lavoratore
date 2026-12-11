@@ -18,7 +18,7 @@ import { ClusterNode } from '../lib/durable/cluster.js'
 import { defaultSecret } from '../lib/durable/ids.js'
 import { LocalRegistry } from '../lib/durable/registry.js'
 import { ValkeyRegistry } from '../lib/durable/valkey.js'
-import { createCluster, getJSON, valkeyUrl as clusterValkeyUrl, waitFor } from './cluster.js'
+import { createCluster, getJSON, sendCommand, valkeyUrl as clusterValkeyUrl, waitFor } from './cluster.js'
 import { connectWebSocket, createRuntime } from './helper.js'
 import { ObjectStorage } from '../lib/durable/storage.js'
 
@@ -438,6 +438,146 @@ test('a database refuses the token it has as its fence when the lease is a new o
   throws(() => new ObjectStorage({ path, token: 7, fresh: true, objectKey: 'app/ns/id' }), err => err.code === 'PLT_LAVORATORE_DO_OWNERSHIP_LOST' && err.fence === 7)
   throws(() => new ObjectStorage({ path, token: 6, objectKey: 'app/ns/id' }), err => err.code === 'PLT_LAVORATORE_DO_OWNERSHIP_LOST' && err.fence === 7)
   new ObjectStorage({ path, token: 8, fresh: true, objectKey: 'app/ns/id' }).close()
+})
+
+test('a database which has the token of a lease which was kept as its fence is opened without a write, and one with a lower fence is written', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'lavoratore-wake-reuse-'))
+  const path = join(folder, 'object.sqlite')
+
+  new ObjectStorage({ path, token: 7, fresh: true, objectKey: 'app/ns/id' }).close()
+
+  // Another connection sees the commits of the others as a change of the version of the data
+  const observer = new DatabaseSync(path)
+  t.after(async () => {
+    observer.close()
+    await rm(folder, { recursive: true, force: true, maxRetries: 10 })
+  })
+
+  // An update which sets the fence to the value it has fails: the write this test is about, whatever else changes
+  observer.exec(`
+    CREATE TRIGGER fence_rewritten BEFORE UPDATE ON _plt_meta
+    WHEN NEW.key = 'fence' AND NEW.value = OLD.value
+    BEGIN
+      SELECT RAISE(ABORT, 'The fence was written again with the value it had');
+    END
+  `)
+
+  const version = () => observer.prepare('PRAGMA data_version').get().data_version
+  const fence = () => observer.prepare("SELECT value FROM _plt_meta WHERE key = 'fence'").get().value
+  const before = version()
+
+  // The lease which was kept: the fence is the token already
+  const kept = new ObjectStorage({ path, token: 7, objectKey: 'app/ns/id' })
+  strictEqual(kept.kv.get('value'), undefined)
+  kept.close()
+  strictEqual(version(), before)
+  strictEqual(fence(), 7)
+
+  // A new lease with that token is refused as before, and writes nothing either
+  throws(() => new ObjectStorage({ path, token: 7, fresh: true, objectKey: 'app/ns/id' }), err => err.code === 'PLT_LAVORATORE_DO_OWNERSHIP_LOST' && err.fence === 7)
+  strictEqual(version(), before)
+
+  // A higher token is recorded, kept or new: the writes of the lease of before are refused from then
+  new ObjectStorage({ path, token: 8, objectKey: 'app/ns/id' }).close()
+  notStrictEqual(version(), before)
+  strictEqual(fence(), 8)
+
+  const raised = version()
+  new ObjectStorage({ path, token: 9, fresh: true, objectKey: 'app/ns/id' }).close()
+  notStrictEqual(version(), raised)
+  strictEqual(fence(), 9)
+
+  // And the database under the kept lease still writes
+  const writer = new ObjectStorage({ path, token: 9, objectKey: 'app/ns/id' })
+  writer.kv.put('value', 'written')
+  writer.flush()
+  writer.close()
+  strictEqual(observer.prepare('SELECT count(*) AS count FROM _cf_KV').get().count, 1)
+})
+
+test('a transaction which only creates what is there already is not a commit to replicate, and every other one is', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'lavoratore-wake-reuse-'))
+  const path = join(folder, 'object.sqlite')
+  let commits = 0
+  const storage = new ObjectStorage({ path, token: 7, fresh: true, objectKey: 'app/ns/id', hooks: { onCommit: () => commits++ } })
+
+  // Another connection sees a change of the database as a change of the version of its data: what is true, whatever
+  // the storage tells
+  const observer = new DatabaseSync(path)
+  t.after(async () => {
+    storage.close()
+    observer.close()
+    await rm(folder, { recursive: true, force: true, maxRetries: 10 })
+  })
+
+  const version = () => observer.prepare('PRAGMA data_version').get().data_version
+
+  // Runs the statements as one transaction, and tells whether it was counted and whether the database changed
+  const run = (...statements) => {
+    const before = { commits, version: version() }
+
+    for (const statement of statements) {
+      if (typeof statement === 'function') {
+        statement()
+      } else {
+        storage.sql.exec(statement)
+      }
+    }
+
+    storage.flush()
+    return { counted: commits - before.commits, changed: version() !== before.version }
+  }
+
+  const table = 'CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY, data TEXT NOT NULL)'
+  const index = 'CREATE INDEX IF NOT EXISTS entries_data ON entries (data)'
+
+  // Created: a commit
+  deepStrictEqual(run(table), { counted: 1, changed: true })
+  deepStrictEqual(run(index), { counted: 1, changed: true })
+
+  // There already: nothing is written, and nothing is counted
+  const nothing = [
+    [table],
+    [index],
+    [table, index],
+    [`${table}; ${index}`],
+    ['create table if not exists entries (id INTEGER PRIMARY KEY)'],
+    ['/* as an application writes it */ CREATE  TABLE\n IF NOT EXISTS entries (id INTEGER PRIMARY KEY) -- there'],
+    ['CREATE UNIQUE INDEX IF NOT EXISTS entries_data ON entries (data)'],
+    [table, 'SELECT count(*) FROM entries'],
+    ['CREATE TABLE IF NOT EXISTS entries AS SELECT 1 AS id']
+  ]
+
+  for (const statements of nothing) {
+    deepStrictEqual(run(...statements), { counted: 0, changed: false }, statements.join(' | '))
+  }
+
+  // Everything else is counted, whether it changes the database or not
+  const counted = [
+    [table, "INSERT INTO entries (data) VALUES ('a')"],
+    ["INSERT INTO entries (data) VALUES ('b')", table],
+    [`${table}; INSERT INTO entries (data) VALUES ('c')`],
+    [table, () => storage.kv.put('key', 'value')],
+    [() => storage.kv.put('key', 'other'), table],
+    [table, 'CREATE TABLE IF NOT EXISTS others (id INTEGER PRIMARY KEY)'],
+    [index, 'CREATE INDEX IF NOT EXISTS entries_id ON entries (id)'],
+    [table, 'PRAGMA user_version = 3'],
+    [table, 'DROP TABLE IF EXISTS others'],
+    [table, 'DELETE FROM entries WHERE 0'],
+    ['CREATE VIEW IF NOT EXISTS all_entries AS SELECT * FROM entries'],
+    ['CREATE VIEW IF NOT EXISTS all_entries AS SELECT * FROM entries'],
+    ['CREATE TEMP TABLE IF NOT EXISTS scratch (id INTEGER)'],
+    [() => storage.transactionSync(() => storage.sql.exec(table))],
+    ["WITH added (data) AS (VALUES ('d')) INSERT INTO entries (data) SELECT data FROM added"]
+  ]
+
+  for (const statements of counted) {
+    const result = run(...statements)
+    strictEqual(result.counted, 1, statements.join(' | '))
+  }
+
+  // And never the other way: no transaction changed the database without being counted
+  strictEqual(storage.sql.exec('SELECT count(*) AS count FROM entries').one().count, 4)
 })
 
 test('the renewal of one lease of the local registry extends it under its token only', async t => {
@@ -1057,5 +1197,331 @@ for (const backend of backends) {
     const raised = await redis.hgetall(leaseKey)
     deepStrictEqual({ owner: raised.owner, token: Number(raised.token), id: raised.id }, { owner: kept.owner, token: Number(kept.token) + 1, id: reissued.id })
     strictEqual(Number(await redis.get(fenceKey)), Number(kept.token) + 1)
+  })
+}
+
+// Dormant objects: an object which is evicted keeps its lease for a while, and wakes under it without asking the
+// registry or the replica anything. See docs/design/dormant-objects.md.
+for (const backend of backends) {
+  const { name, skip } = backend
+
+  test(`an object which wakes under the lease its owner kept reads nothing from the replica (${name})`, { skip }, async t => {
+    let unreachable = false
+
+    const context = await setup(t, backend, {
+      createTarget: url => {
+        const target = createTarget(url)
+
+        for (const method of ['readGeneration', 'claimGeneration', 'inspectFollowers', 'isNamespaceDeleted']) {
+          // The targets which keep no record of followers have nothing to inspect
+          if (typeof target[method] !== 'function') {
+            continue
+          }
+
+          const original = target[method].bind(target)
+          target[method] = (...args) => unreachable ? Promise.reject(new Error(`The replica cannot be asked: ${method}`)) : original(...args)
+        }
+
+        return target
+      }
+    })
+
+    const { folder, replicatorFor, open, prefix, url, target } = context
+    const { replicator, path, storage } = await ownedAt41(context)
+
+    // The eviction: the last sync. The lease 41 is kept.
+    storage.close()
+    deepStrictEqual(await replicator.release({ path, activation: '41' }), { clean: true })
+
+    unreachable = true
+    const activation = await replicator.activate({ path, url, prefix, token: 41, kept: true, activation: 'again', steps: true })
+    strictEqual(activation.reused, true)
+    strictEqual(activation.generation, '41')
+    strictEqual(activation.restored, false)
+    deepStrictEqual(activation.steps, {})
+
+    // The database has 41 as its fence, and the lease is the same one
+    const current = open(path, 41)
+    strictEqual(current.kv.get('value'), 'written under 41')
+    current.kv.put('value', 'written after the wake')
+    current.flush()
+    const { txid } = await replicator.sync({ path, activation: 'again' })
+    current.close()
+    deepStrictEqual(await replicator.release({ path, activation: 'again' }), { clean: true })
+
+    // Another member takes the object: it has the write
+    unreachable = false
+    strictEqual(await target.readGeneration(prefix), 41n)
+    const other = join(folder, 'b', 'object.sqlite')
+    const taken = await replicatorFor().activate({ path: other, url, prefix, token: 42 })
+    strictEqual(taken.restored, true)
+    strictEqual(taken.txid, txid)
+    strictEqual(open(other, 42).kv.get('value'), 'written after the wake')
+  })
+
+  test(`a lease which was kept does not keep the generation without the clean release of that lease (${name})`, { skip }, async t => {
+    const context = await setup(t, backend)
+    const { open, prefix, url, target } = context
+    const { replicator, path, storage } = await ownedAt41(context)
+
+    // No release: as after an eviction whose last sync failed
+    storage.close()
+    const unreleased = await replicator.activate({ path, url, prefix, token: 41, kept: true, activation: 'second', steps: true })
+    strictEqual(unreleased.reused, undefined)
+    ok('register' in unreleased.steps)
+
+    // The release of another lease: the token is not the one of the release
+    open(path, 41).close()
+    deepStrictEqual(await replicator.release({ path, activation: 'second' }), { clean: true })
+    const another = await replicator.activate({ path, url, prefix, token: 43, kept: true, activation: 'third', steps: true })
+    strictEqual(another.reused, undefined)
+    ok('claim' in another.steps)
+    strictEqual(await target.readGeneration(prefix), 43n)
+  })
+}
+
+// Through a member, whose requests to Valkey go through a proxy which can hold the answers
+for (const backend of backends) {
+  const skip = backend.skip || (!clusterValkeyUrl ? 'PLT_TESTS_VALKEY_URL is not set' : process.platform !== 'linux' ? 'Linux only' : false)
+
+  async function dormantMember (t, options = {}) {
+    const replicaUrl = await backend.isolate(t, backend.url, `dormant-${randomUUID()}`)
+    const replica = await backend.connect(t, replicaUrl)
+    process.env.PLT_TESTS_REPLICA_URL = replicaUrl
+
+    const { inspect = null, ...settings } = options
+    const proxy = await createPausableProxy(t, clusterValkeyUrl, inspect)
+    const cluster = await createCluster(t, 'durable-replicated')
+    const member = await cluster.start({ idleTimeout: 200, workers: 1, redis: proxy.url, ...settings })
+    const target = createTarget(replicaUrl)
+    await target.init()
+    const redis = new Redis(clusterValkeyUrl)
+
+    t.after(async () => {
+      proxy.resume()
+      await target.close()
+      redis.disconnect()
+    })
+
+    const object = `dormant-${randomUUID()}`
+    strictEqual((await getJSON(member, `/counter/${object}/increment`)).value, 1)
+
+    const [prefix] = await replica.replicas('objects/')
+    const keys = {
+      lease: `${cluster.keyPrefix}:objects:do:lease:${prefix}`,
+      fence: `${cluster.keyPrefix}:objects:do:fence:${prefix}`,
+      info: `${cluster.keyPrefix}:objects:do:info:${prefix}`
+    }
+
+    // Evicted, with its lease: the renewal after the eviction tells the index
+    const dormant = async () => ok(await waitFor(async () => (await redis.hget(keys.info, 'state')) === 'dormant'), 'The object is not dormant')
+    const released = async () => ok(await waitFor(async () => (await redis.exists(keys.lease)) === 0), 'The lease was not released')
+
+    return { cluster, member, proxy, object, prefix, target, redis, keys, dormant, released }
+  }
+
+  test(`a dormant object is called again under the lease its thread kept, while the registry does not answer (${backend.name})`, { skip }, async t => {
+    const { cluster, member, proxy, object, prefix, target, redis, keys, dormant, released } = await dormantMember(t, { dormantTimeout: 8000 })
+
+    await dormant()
+    const lease = await redis.hgetall(keys.lease)
+    const fence = await redis.get(keys.fence)
+    const generation = await target.readGeneration(prefix)
+    strictEqual(lease.token, fence)
+
+    // Nothing of Valkey answers from here: neither the placement, nor a lease, nor the alarm could be asked
+    proxy.paused = true
+    strictEqual((await getJSON(member, `/counter/${object}/increment`)).value, 2)
+    proxy.resume()
+
+    // The lease is the one of before, and so are the fence and the generation
+    deepStrictEqual({ token: (await redis.hget(keys.lease, 'token')), id: (await redis.hget(keys.lease, 'id')) }, { token: lease.token, id: lease.id })
+    strictEqual(await redis.get(keys.fence), fence)
+    strictEqual(await target.readGeneration(prefix), generation)
+
+    // Dormant again, and woken again
+    await dormant()
+    strictEqual((await getJSON(member, `/counter/${object}/increment`)).value, 3)
+    strictEqual(await redis.get(keys.fence), fence)
+
+    // Past its time the lease is released: the next call takes a new one, and keeps the generation
+    await released()
+    strictEqual((await getJSON(member, `/counter/${object}/increment`)).value, 4)
+    strictEqual(Number(await redis.get(keys.fence)), Number(fence) + 1)
+    strictEqual(await target.readGeneration(prefix), generation)
+
+    // What was written under the lease which was kept is in the replica: another process restores it
+    await member.close()
+    const storage = await mkdtemp(join(tmpdir(), 'lavoratore-cluster-'))
+    t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
+
+    const restarted = await cluster.start({ memberId: member.memberId, port: member.port, storage, workers: 1 })
+    strictEqual((await getJSON(restarted, `/counter/${object}/increment`)).value, 5)
+  })
+
+  test(`a dormant object which is moved is released by its thread, and wakes on its new member (${backend.name})`, { skip }, async t => {
+    const { cluster, member, object, redis, keys, dormant } = await dormantMember(t, { dormantTimeout: 60000 })
+    const other = await cluster.start({ idleTimeout: 200, workers: 1, dormantTimeout: 60000 })
+
+    await dormant()
+    const fence = Number(await redis.get(keys.fence))
+
+    // The member drains: nothing stays dormant on it, and the object is rebound as an idle one
+    const drained = await waitFor(async () => (await sendCommand(member, 'objects', 'plt:lavoratore:drain', {})).status === 'drained', 90000)
+    ok(drained, 'The member did not drain')
+
+    // The lease its thread kept is gone: the object has none, or the one of its new member, which prepared it
+    ok(await waitFor(async () => !((await redis.hget(keys.lease, 'owner')) ?? '').startsWith(`${member.memberId}#`)), 'The lease was not released')
+
+    strictEqual((await getJSON(other, `/counter/${object}/increment`)).value, 2)
+    ok(Number(await redis.get(keys.fence)) > fence)
+  })
+
+  test(`the refusal of a renewal which was sent for a dormant object stops the instance which woke under that lease (${backend.name})`, { skip }, async t => {
+    // What the member sends to Valkey goes through a proxy. Once the object is dormant, Valkey loses its lease right
+    // before the next renewal which names it, so it refuses that renewal, and its answer is held. The object is
+    // called meanwhile: it wakes under the lease it kept. Valkey gets the lease back before the refusal is
+    // delivered: no later renewal is refused, and only that answer can stop the instance.
+    const admin = new Redis(clusterValkeyUrl)
+    t.after(() => admin.disconnect())
+
+    const state = { leaseKey: null, lease: null, held: () => {} }
+
+    const { member, proxy, object, redis, keys, dormant } = await dormantMember(t, {
+      // The instance which wakes is still in memory when the refusal comes
+      idleTimeout: 2000,
+      dormantTimeout: 60000,
+      inspect: async (chunk, proxy) => {
+        if (state.leaseKey === null || state.lease !== null || !chunk.toString('latin1').includes(state.leaseKey)) {
+          return
+        }
+
+        state.lease = await admin.hgetall(state.leaseKey)
+        await admin.del(state.leaseKey)
+        proxy.paused = true
+        state.held()
+      }
+    })
+
+    await dormant()
+    const fence = await redis.get(keys.fence)
+
+    const held = new Promise(resolve => {
+      state.held = resolve
+    })
+
+    state.leaseKey = keys.lease
+    await held
+
+    const woken = await getJSON(member, `/counter/${object}/increment`)
+    strictEqual(woken.value, 2)
+
+    await redis.hset(keys.lease, state.lease)
+    await redis.pexpire(keys.lease, 60000)
+    proxy.resume()
+
+    // The instance is reset for its lease, which it releases: the next call is served by another one, under a new
+    // lease
+    ok(await waitFor(() => member.logs.some(({ line }) => line.includes('Resetting a Durable Object') && line.includes('lease_lost'))), 'The instance which woke was not stopped')
+    const next = await getJSON(member, `/counter/${object}/increment`)
+    strictEqual(next.value, 3)
+    notStrictEqual(next.activation, woken.activation)
+    strictEqual(Number(await redis.get(keys.fence)), Number(fence) + 1)
+  })
+
+  test(`the refusal of a renewal which was sent for an object in memory stops its lease from being kept once the object is dormant (${backend.name})`, { skip }, async t => {
+    // The other order: the renewal is sent while the object has an event in flight, and Valkey, which lost its lease
+    // right before, refuses it. The event ends as soon as the renewal is sent, and the answer is held until the
+    // object is evicted, and dormant, which is less than the member waits for an answer of Valkey: the record which
+    // keeps the lease gets it, and the next call is not served under that lease. Valkey has the lease again by
+    // then, so no later renewal is refused.
+    const admin = new Redis(clusterValkeyUrl)
+    t.after(() => admin.disconnect())
+
+    const state = { leaseKey: null, lease: null, held: () => {} }
+
+    const { member, proxy, object, redis, keys } = await dormantMember(t, {
+      idleTimeout: 20,
+      dormantTimeout: 60000,
+      inspect: async (chunk, proxy) => {
+        if (state.leaseKey === null || state.lease !== null || !chunk.toString('latin1').includes(state.leaseKey)) {
+          return
+        }
+
+        state.lease = await admin.hgetall(state.leaseKey)
+        await admin.del(state.leaseKey)
+        proxy.paused = true
+        state.held()
+      }
+    })
+
+    // The objects of the member as its threads have them, which asks Valkey nothing
+    const here = async () => (await sendCommand(member, 'objects', 'plt:lavoratore:objects', { className: 'Counter' })).objects[0] ?? null
+    const fence = Number(await redis.get(keys.fence))
+
+    const held = new Promise(resolve => {
+      state.held = resolve
+    })
+
+    // An event in flight until the renewal is sent
+    const gated = getJSON(member, `/counter/${object}/gated`)
+    ok(await waitFor(async () => (await here())?.inflight === 1), 'The event is not in flight')
+    state.leaseKey = keys.lease
+    await held
+    deepStrictEqual(await getJSON(member, `/counter/${object}/open`), { opened: true })
+    strictEqual((await gated).value, 2)
+
+    ok(await waitFor(async () => (await here())?.state === 'dormant'), 'The object is not dormant')
+    await redis.hset(keys.lease, state.lease)
+    await redis.pexpire(keys.lease, 60000)
+    proxy.resume()
+
+    // The lease is not kept anymore: the object is on no thread, and its next call takes a new lease
+    ok(await waitFor(async () => (await here()) === null), 'The lease which was refused is still kept')
+    strictEqual((await getJSON(member, `/counter/${object}/increment`)).value, 3)
+    strictEqual(Number(await redis.get(keys.fence)), fence + 1)
+  })
+
+  test(`a dormant object whose time is over is not called under the lease which was kept, released or not yet (${backend.name})`, { skip }, async t => {
+    // The time is shorter than what the renewals take to release the lease, and the object is evicted between two
+    // of the calls below
+    const { member, object, redis, keys } = await dormantMember(t, { idleTimeout: 20, dormantTimeout: 1 })
+    let last = await getJSON(member, `/counter/${object}/read`)
+    let fence = Number(await redis.get(keys.fence))
+
+    // Each activation has a lease of its own
+    for (let wake = 0; wake < 5; wake++) {
+      const woken = await waitFor(async () => {
+        const answer = await getJSON(member, `/counter/${object}/read`)
+        return answer.activation === last.activation ? null : answer
+      })
+
+      ok(woken, 'The object was not evicted')
+      const now = Number(await redis.get(keys.fence))
+      ok(now > fence, `The activation ${wake} went on under the lease of the one before`)
+      last = woken
+      fence = now
+    }
+  })
+
+  test(`past the dormant objects a thread may keep, the lease of the one evicted first is released (${backend.name})`, { skip }, async t => {
+    const { member, redis, keys, cluster, dormant } = await dormantMember(t, { dormantTimeout: 60000, maxDormantObjects: 1 })
+
+    await dormant()
+
+    // The limit is the one of a thread, and the member has two: other objects are called until one is evicted on the
+    // thread of the first
+    const released = await waitFor(async () => {
+      strictEqual((await getJSON(member, `/counter/other-${randomUUID()}/increment`)).value, 1)
+      return (await redis.exists(keys.lease)) === 0
+    })
+
+    ok(released, 'The lease was not released')
+
+    // The others are dormant in its place, one for each thread at most
+    ok(await waitFor(async () => {
+      const leases = await redis.keys(`${cluster.keyPrefix}:objects:do:lease:*`)
+      return leases.length >= 1 && leases.length <= 2 && !leases.includes(keys.lease)
+    }), 'More objects are dormant than the threads may keep')
   })
 }

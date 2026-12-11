@@ -75,6 +75,23 @@ async function setup (t, backend, options = {}) {
 }
 
 for (const backend of backends) {
+  if (backend.name !== 'postgres') {
+    continue
+  }
+
+  // The connections are closed: a request would fail
+  test('a client of a Postgres target which was initialized asks nothing to be initialized itself', { skip: backend.skip }, async t => {
+    const url = await backend.isolate(t, backend.url, randomUUID())
+    const target = createTarget(url)
+    await target.init()
+
+    const client = target.createClient('app/ns/id', { generation: 1 })
+    await target.close()
+    await client.init()
+  })
+}
+
+for (const backend of backends) {
   const { name } = backend
   const skip = backend.skip || (createTarget(backend.url).supportsBatches ? false : 'the replica client of this backend does not write several files at once')
 

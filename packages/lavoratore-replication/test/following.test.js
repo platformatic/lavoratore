@@ -830,6 +830,56 @@ for (const backend of backends) {
     strictEqual(await target.readGeneration(prefix), 2n)
     strictEqual((await target.readFollowers(prefix)).assignment, null)
   })
+
+  test(`an object which wakes under the lease it kept, with the followers turned on meanwhile, gets a follower (${name})`, { skip }, async t => {
+    const { replicatorFor, open, following, held, store, target, prefix, url, published, takeover, values } = await setup(t, backend, { maxReleaseSnapshots: 0 })
+    const replicator = replicatorFor(true)
+    const { path, db } = open('owner')
+
+    // Claimed before the mode was on: the replica has no record of followers
+    await replicator.activate({ path, url, prefix, token: 41, activation: 'first' })
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+    db.exec("INSERT INTO t (v) VALUES ('one')")
+    await replicator.sync({ path, activation: 'first' })
+    strictEqual((await replicator.release({ path, activation: 'first' })).clean, true)
+    strictEqual(await target.readFollowers(prefix), null)
+
+    // Dormant, and woken under the same lease with a follower to get: the activation is in full, under the
+    // generation it has, and the record is there
+    const woken = await replicator.activate({ path, url, prefix, token: 41, kept: true, activation: 'second', followers: following })
+    strictEqual(woken.reused, undefined)
+    strictEqual(await target.readGeneration(prefix), 41n)
+    strictEqual((await target.readFollowers(prefix)).assignment, null)
+
+    // A follower is assigned
+    db.exec("INSERT INTO t (v) VALUES ('two')")
+    await replicator.sync({ path, activation: 'second' })
+    const record = await published()
+    strictEqual(record.generation, 41n)
+
+    // Dormant again: now the release left a record, and the wake under the lease which was kept reads nothing
+    strictEqual((await replicator.release({ path, activation: 'second' })).clean, true)
+    const reused = await replicator.activate({ path, url, prefix, token: 41, kept: true, activation: 'third', followers: following, steps: true })
+    deepStrictEqual({ reused: reused.reused, generation: reused.generation, steps: reused.steps }, { reused: true, generation: '41', steps: {} })
+
+    // A follower is assigned again, and confirms a write the replica does not take
+    db.exec("INSERT INTO t (v) VALUES ('three')")
+    await replicator.sync({ path, activation: 'third' })
+    const assigned = await published()
+    notStrictEqual(assigned.assignment, record.assignment)
+
+    held.uploads = gate()
+    db.exec("INSERT INTO t (v) VALUES ('four')")
+    const { txid } = await replicator.sync({ path, activation: 'third' })
+    strictEqual((await store.entries()).find(entry => entry.assignment === assigned.assignment).files, 1)
+
+    // Another member recovers it from the follower
+    const next = await takeover(42)
+    deepStrictEqual(values(next.path), ['one', 'two', 'three', 'four'])
+    strictEqual(next.result.txid, txid)
+    held.uploads.open()
+    held.uploads = null
+  })
 }
 
 // Where the replica keeps no record of followers, there is nothing of a follower to recover: the mode changes nothing

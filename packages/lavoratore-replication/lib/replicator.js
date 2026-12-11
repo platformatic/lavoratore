@@ -216,7 +216,10 @@ export class Replicator {
   // keep the one the replica has: see #reuse(). activation names the activation: sync() and release() which carry
   // another name are those of another activation, and touch nothing. The owner gives one which is never used twice:
   // a token can be, when the registry lost data. Without it, the token is the name.
-  activate ({ path, url, prefix, token, activation = null, resumes = null, reservation = null, followers = false, application = null, steps: withSteps = false }) {
+  //
+  // kept tells that the owner held the lease of this token since it released the database, i.e. that the object
+  // was dormant: see #reuse().
+  activate ({ path, url, prefix, token, activation = null, resumes = null, kept = false, reservation = null, followers = false, application = null, steps: withSteps = false }) {
     let restore
 
     try {
@@ -256,8 +259,12 @@ export class Replicator {
       const recovers = this.#followers !== null && target.supportsFollowers
       const lease = BigInt(token)
 
-      if (clean !== null && resumes !== null && clean.lease === BigInt(resumes) && clean.url === url && clean.prefix === prefix) {
-        const reused = await this.#reuse({ path, url, prefix, lease, activation: activation ?? String(token), clean, target, timed, recovers, followers, application })
+      // The lease of the clean release is the one the owner still has, or the one the registry says it released
+      const held = kept === true && clean !== null && clean.lease === lease
+      const resumed = clean !== null && resumes !== null && clean.lease === BigInt(resumes)
+
+      if ((held || resumed) && clean.url === url && clean.prefix === prefix) {
+        const reused = await this.#reuse({ path, url, prefix, lease, activation: activation ?? String(token), clean, target, timed, recovers, followers, application, held })
 
         if (reused !== null) {
           for (const [step, milliseconds] of Object.entries(steps)) {
@@ -278,9 +285,12 @@ export class Replicator {
       // wakes from hibernation.
       const activated = await readActivation(path)
       const generation = BigInt(token)
+      // The record of the followers is created with the claim. An owner which wakes under the generation it claimed
+      // claims nothing: when it has a follower to get, i.e. the mode was turned on since, the record is made there.
+      const followed = Boolean(followers) && this.#followers !== null && target.supportsFollowers
       const registered = await timed('claim', () => activated.generation === generation
-        ? target.readGeneration(prefix)
-        : target.claimGeneration(prefix, generation, { followers: Boolean(followers) && this.#followers !== null && target.supportsFollowers }))
+        ? (followed ? target.ensureFollowers(prefix, generation) : target.readGeneration(prefix))
+        : target.claimGeneration(prefix, generation, { followers: followed }))
 
       // Registering first means that no former owner can upload anything the restore below would miss. With S3, it
       // also records the fence which hides the later uploads of former owners, before resolving, and it gives the
@@ -449,6 +459,11 @@ export class Replicator {
   // - the namespace is not deleted.
   // When the generation or the deletions cannot be read, the activation fails, and nothing is opened: the local copy
   // is not served on the word of the registry.
+  //
+  // held: the owner never released the lease, and renewed it since the release. Nothing is read from the replica
+  // then: the object is as one which stayed in memory, whose owner asks nothing before each call either. It learns
+  // that it lost the object as that one does, by the renewal of its lease which is refused, and by its uploads, which
+  // the generation of the next owner refuses. The release tells whether the replica had a record of the followers.
   // What sends the files of the syncs of an object to its follower while they are uploaded, see Following, when the
   // host asked for it and the replica can keep the record of the followers: null otherwise. The generation is the
   // one of the replica, which is what a follower is told as the token of its owner and what fences the record.
@@ -461,13 +476,15 @@ export class Replicator {
     return new Following({ client, target, prefix, generation, followers: this.#followers, application, logger: this.#logger, cancelLockTimeout: this.#cancelLockTimeout, onConfirmed: by => this.#metrics.confirmed(by), onAppended: milliseconds => this.#metrics.appended(milliseconds), onPending: change => this.#metrics.appendsPending(change), ...followers, owner: { ...followers.owner, session: this.#session } })
   }
 
-  async #reuse ({ path, url, prefix, lease, activation, clean, target, timed, recovers = false, followers = false, application = null }) {
+  async #reuse ({ path, url, prefix, lease, activation, clean, target, timed, recovers = false, followers = false, application = null, held = false }) {
     // Where a follower can hold files, the generation is read with what the record of the followers names: a full
     // activation recovers from a follower, and this one does not
-    const [state, deleted] = await Promise.all([
-      timed('generation', async () => recovers ? target.inspectFollowers(prefix) : { generation: await target.readGeneration(prefix), assignment: null, record: null }),
-      timed('deleted', () => target.isNamespaceDeleted(namespacePrefix(prefix)))
-    ])
+    const [state, deleted] = held
+      ? [{ generation: clean.generation, assignment: null, record: clean.followed ? true : null }, false]
+      : await Promise.all([
+        timed('generation', async () => recovers ? target.inspectFollowers(prefix) : { generation: await target.readGeneration(prefix), assignment: null, record: null }),
+        timed('deleted', () => target.isNamespaceDeleted(namespacePrefix(prefix)))
+      ])
 
     if (deleted) {
       throw namespaceDeleted(namespacePrefix(prefix))
@@ -805,7 +822,7 @@ export class Replicator {
       const clean = whole && settled && database.lease !== undefined
 
       if (clean) {
-        this.#rememberClean(path, { lease: database.lease, generation: database.generation, txid, url: database.url, prefix: database.prefix, snapshotTxid: database.snapshotTxid, snapshotAt: database.snapshotAt })
+        this.#rememberClean(path, { lease: database.lease, generation: database.generation, followed: Boolean(database.following), txid, url: database.url, prefix: database.prefix, snapshotTxid: database.snapshotTxid, snapshotAt: database.snapshotAt })
       }
 
       // A snapshot is due: the database changed since the last one, or an earlier sync asked for one which did not

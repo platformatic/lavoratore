@@ -37,6 +37,20 @@ export class Counter extends DurableObject {
     return this.increment()
   }
 
+  // An event in flight until open() is called, which writes at its end
+  async gated () {
+    await new Promise(resolve => {
+      this.gate = resolve
+    })
+
+    return this.increment()
+  }
+
+  open () {
+    this.gate?.()
+    return { opened: this.gate !== undefined }
+  }
+
   // Echoes the messages of a WebSocket with the member owning the object, and records its close. With ?hibernate=1,
   // the socket is hibernatable: the object hibernates when idle, and wakes up with its messages.
   fetch (request) {

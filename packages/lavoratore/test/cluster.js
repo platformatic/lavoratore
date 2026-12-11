@@ -102,7 +102,7 @@ export async function createCluster (t, fixture = 'durable-cluster') {
   })
 
   // Restarting a member with the same options keeps its identity, address and storage
-  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000, drainTimeout = 10000, rebalance = false, rebalanceInterval = 2000, activeObjects = 'idle', policy = 'even', maxRestoreBytes = 0, ttl = 10, promoted = true, deployment = null, context = null } = {}) {
+  async function start ({ memberId = randomUUID(), port, storage, redis = valkeyUrl, workers = 2, idleTimeout = 60000, dormantTimeout = 0, maxDormantObjects = 10000, drainTimeout = 10000, rebalance = false, rebalanceInterval = 2000, activeObjects = 'idle', policy = 'even', maxRestoreBytes = 0, ttl = 10, promoted = true, deployment = null, context = null } = {}) {
     port ??= await getFreePort()
 
     if (!storage) {
@@ -123,6 +123,9 @@ export async function createCluster (t, fixture = 'durable-cluster') {
         PLT_TESTS_DO_STORAGE: storage,
         PLT_TESTS_WORKERS: String(workers),
         PLT_TESTS_IDLE_TIMEOUT: String(idleTimeout),
+        // The tests which evict an object look at the release of its lease: nothing is dormant unless they ask
+        PLT_TESTS_DORMANT_TIMEOUT: String(dormantTimeout),
+        PLT_TESTS_MAX_DORMANT_OBJECTS: String(maxDormantObjects),
         PLT_TESTS_DRAIN_TIMEOUT: String(drainTimeout),
         PLT_TESTS_REBALANCE: String(rebalance),
         PLT_TESTS_REBALANCE_INTERVAL: String(rebalanceInterval),
@@ -236,6 +239,8 @@ export async function runCommand (t, member, cluster, name, args, { fixture = 'd
     PLT_TESTS_DO_PORT: String(member.port),
     PLT_TESTS_DO_STORAGE: member.storage,
     PLT_TESTS_IDLE_TIMEOUT: '60000',
+    PLT_TESTS_DORMANT_TIMEOUT: '0',
+    PLT_TESTS_MAX_DORMANT_OBJECTS: '10000',
     PLT_TESTS_DRAIN_TIMEOUT: '10000',
     PLT_TESTS_REBALANCE: 'false',
     PLT_TESTS_REBALANCE_INTERVAL: '2000',

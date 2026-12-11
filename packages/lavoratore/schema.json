@@ -4049,6 +4049,18 @@
               "minimum": 0,
               "default": 70000
             },
+            "dormantTimeout": {
+              "description": "Milliseconds for which a thread keeps the lease of an object after it evicted it from memory, so that the call which wakes it on that thread skips the acquisition of the lease and the verification of the replica. The object stays on its thread for that long: a move or a drain releases it. 0 releases the lease at the eviction.",
+              "type": "integer",
+              "minimum": 0,
+              "default": 60000
+            },
+            "maxDormantObjects": {
+              "description": "The evicted objects each thread keeps the lease of. Past them, the lease of the one evicted first is released.",
+              "type": "integer",
+              "minimum": 0,
+              "default": 10000
+            },
             "memory": {
               "description": "The Durable Objects each thread keeps in memory. Past them the idle objects used least recently are evicted, as after \"idleTimeout\", and when every object is busy the activation of one more fails as overloaded.",
               "type": "object",

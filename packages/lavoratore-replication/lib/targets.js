@@ -204,6 +204,12 @@ export function createTarget (url) {
   return options.type === 's3' ? new S3Target(options) : new PostgresTarget(options)
 }
 
+// The init() of the clients of a target: a client checks that its replica can be reached, with a request, before its
+// first sync. A target did that as it was initialized, and a client is made for each activation of a database, the
+// ones under a lease which was kept included: its check is one request to the replica for each of them, to learn
+// nothing. What cannot be reached fails the request which needs it.
+async function initialized () {}
+
 // Replicas stored in Postgres, in tables shared by all the objects
 export class PostgresTarget {
   type = 'postgres'
@@ -360,6 +366,25 @@ export class PostgresTarget {
       }
 
       return previous
+    })
+  }
+
+  // The generation registered on the replica, as readGeneration(), for the owner which claimed `generation` and
+  // wakes under it with a follower to get: while that generation is the registered one, the record of the followers
+  // is created if it is not there. An owner which claimed before the mode was on has none, and claims nothing when
+  // it wakes under the same lease.
+  ensureFollowers (prefix, generation) {
+    const table = this.#table('generations')
+
+    return this.#sql.begin(async tx => {
+      const [row] = await tx`SELECT generation FROM ${table} WHERE prefix = ${prefix} FOR UPDATE`
+      const registered = row ? BigInt(row.generation) : null
+
+      if (registered !== null && registered === generation) {
+        await tx`INSERT INTO ${this.#table('followers')} (prefix, id) VALUES (${prefix}, ${randomUUID()}) ON CONFLICT DO NOTHING`
+      }
+
+      return registered
     })
   }
 
@@ -542,6 +567,8 @@ export class PostgresTarget {
       tablePrefix: this.#tablePrefix,
       createTables: false
     })
+
+    client.init = initialized
 
     if (this.#batching !== null) {
       const write = client.writeLtxFile.bind(client)
@@ -975,7 +1002,9 @@ export class S3Target {
   }
 
   createClient (prefix, { generation = null } = {}) {
-    return new S3ReplicaClient({ bucket: this.#bucket, prefix: joinKey(this.#prefix, prefix), client: this.#client, generation })
+    const client = new S3ReplicaClient({ bucket: this.#bucket, prefix: joinKey(this.#prefix, prefix), client: this.#client, generation })
+    client.init = initialized
+    return client
   }
 
   // The deletion is recorded with a marker object, checked first and written with If-None-Match once the replicas are

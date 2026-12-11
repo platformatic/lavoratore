@@ -1,11 +1,15 @@
 import { deepStrictEqual, match, ok, strictEqual } from 'node:assert'
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Redis } from 'iovalkey'
 import { indexUpdatesOf } from '../lib/durable/objects-index.js'
 import { featuresOf, ValkeyRegistry } from '../lib/durable/valkey.js'
 import { createCluster, getJSON, runCommand, sendCommand, valkeyUrl, waitFor } from './cluster.js'
+import { createRuntime } from './helper.js'
 
 const skip = valkeyUrl ? false : 'PLT_TESTS_VALKEY_URL is not set'
 const logger = { warn () {}, debug () {} }
@@ -515,4 +519,74 @@ test('a renewal reads the size of the databases which changed for a bounded time
   // A hibernated object tells the size it had when it left memory, and its WebSockets
   const record = { objectKey: 'app/ns/h', hibernated: true, storageBytes: 100, size: 2 }
   deepStrictEqual(indexUpdatesOf([record], options(0)).updates.map(({ update }) => update), [{ objectKey: 'app/ns/h', state: 'hibernated', storageBytes: 100, webSockets: 2 }])
+
+  // A dormant one has no WebSockets, and says what it is
+  const dormant = { objectKey: 'app/ns/d', hibernated: true, dormant: true, storageBytes: 100, size: 0 }
+  deepStrictEqual(indexUpdatesOf([dormant], options(0)).updates.map(({ update }) => update), [{ objectKey: 'app/ns/d', state: 'dormant', storageBytes: 100, webSockets: 0 }])
+})
+
+test('a dormant object is listed, and is not counted among the objects in memory until it wakes', { skip }, async t => {
+  const registry = createRegistry(t)
+
+  for (let i = 0; i < 2; i++) {
+    await registry.acquireLease(keyOf(i), 'a#0', 60000, 'a', { name: `object-${i}` })
+  }
+
+  const counts = async () => {
+    const all = await registry.listIndex({ keyId: 'ns' })
+    const inMemory = await registry.listIndex({ keyId: 'ns', inMemory: true })
+    return { total: all.total, inMemory: all.inMemory, states: all.objects.map(object => object.state), listed: inMemory.objects.map(object => object.name) }
+  }
+
+  deepStrictEqual(await counts(), { total: 2, inMemory: 2, states: ['active', 'active'], listed: ['object-1', 'object-0'] })
+  const before = (await registry.listIndex({ keyId: 'ns', id: idOf(0) })).objects[0]
+
+  // Evicted, with its lease: the renewal tells
+  await registry.renewLeases('a#0', 60000, [keyOf(0), keyOf(1)], 'a', [{ objectKey: keyOf(0), state: 'dormant', storageBytes: 4096, webSockets: 0 }])
+  deepStrictEqual(await counts(), { total: 2, inMemory: 1, states: ['dormant', 'active'], listed: ['object-1'] })
+  deepStrictEqual((await registry.countIndex(['ns'])).get('ns'), { total: 2, inMemory: 1 })
+
+  // By prefix: found, and not among those in memory
+  const byPrefix = async inMemory => {
+    const page = await registry.listIndex({ keyId: 'ns', prefix: 'object-', inMemory })
+    return { total: page.total, names: page.objects.map(object => object.name) }
+  }
+
+  deepStrictEqual(await byPrefix(false), { total: 2, names: ['object-0', 'object-1'] })
+  deepStrictEqual(await byPrefix(true), { total: 1, names: ['object-1'] })
+
+  // It wakes under that lease, which no acquisition tells: the next renewal does, and it is where it was
+  await registry.renewLeases('a#0', 60000, [keyOf(0), keyOf(1)], 'a', [{ objectKey: keyOf(0), state: 'active', storageBytes: 4096, webSockets: 0 }])
+  deepStrictEqual(await counts(), { total: 2, inMemory: 2, states: ['active', 'active'], listed: ['object-1', 'object-0'] })
+  deepStrictEqual((await registry.listIndex({ keyId: 'ns', id: idOf(0) })).objects[0], { ...before, storageBytes: 4096 })
+
+  // Dormant, then released: idle, as any other
+  await registry.renewLeases('a#0', 60000, [keyOf(0)], 'a', [{ objectKey: keyOf(0), state: 'dormant', storageBytes: 4096, webSockets: 0 }])
+  await registry.releaseLease(keyOf(0), 'a#0', { storageBytes: 4096 })
+  deepStrictEqual(await counts(), { total: 2, inMemory: 1, states: ['idle', 'active'], listed: ['object-1'] })
+})
+
+test('without Valkey, a dormant object is listed with the objects of its class, and is not counted as in memory', async t => {
+  // Out of the folder of the application, which Watt watches
+  const storage = await mkdtemp(join(tmpdir(), 'lavoratore-index-'))
+  process.env.PLT_TESTS_DO_STORAGE = storage
+
+  const { runtime, url } = await createRuntime(t, 'durable')
+  t.after(() => rm(storage, { recursive: true, force: true, maxRetries: 10 }))
+
+  const name = `dormant-${randomUUID()}`
+  strictEqual((await (await fetch(`${url}/counter/${name}/increment`)).json()).value, 1)
+
+  const list = query => runtime.sendCommandToApplication('objects', indexMessage, { className: 'Counter', ...query })
+  const summary = page => ({ total: page.total, inMemory: page.inMemory, states: page.objects.map(object => object.state) })
+  deepStrictEqual(summary(await list({})), { total: 1, inMemory: 1, states: ['active'] })
+
+  // Evicted for being idle: its thread keeps its lease
+  ok(await waitFor(async () => (await list({})).objects[0]?.state === 'dormant'), 'The object is not dormant')
+  deepStrictEqual(summary(await list({})), { total: 1, inMemory: 0, states: ['dormant'] })
+  deepStrictEqual(summary(await list({ prefix: 'dormant-' })), { total: 1, inMemory: 0, states: ['dormant'] })
+  deepStrictEqual(summary(await list({ inMemory: true })), { total: 0, inMemory: 0, states: [] })
+
+  const { classes } = await runtime.sendCommandToApplication('objects', 'plt:lavoratore:classes', {})
+  strictEqual(classes.find(entry => entry.className === 'Counter').inMemory, 0)
 })
