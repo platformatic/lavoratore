@@ -235,7 +235,7 @@ importers:
         version: 2.2.3
       light-my-request:
         specifier: ^7.0.0
-        version: 7.0.0
+        version: 7.0.3
       mnemonist:
         specifier: ^0.40.8
         version: 0.40.8
@@ -1689,8 +1689,8 @@ packages:
   light-my-request@6.8.1:
     resolution: {integrity: sha512-20biUK0HAIPG9BZOK3/4s8uVAkAoi1+qW55lciHZCR0puTWipBgyMPEUjqXDWLjsZeqfO6DGsuwW5eyfsTGtyg==}
 
-  light-my-request@7.0.0:
-    resolution: {integrity: sha512-GRhX+JeUpNQthy0rkNZotq2XSz/JCgYWZvAXOPE6tu/e+15eaed6d2z+C8oIBk5Uoz4JNCvcFhOC+d/B0BpAjw==}
+  light-my-request@7.0.3:
+    resolution: {integrity: sha512-ik11GXR0Vt+Pz3o6BTsRHmrHrb4K4dChKuNtSGVXwMsN7QXuZe4tDtXLwrv2VxJlI26kC662UxD839UAdqiRLw==}
 
   locate-path@6.0.0:
     resolution: {integrity: sha512-iPZK6eYjbxRu3uB4/WZ3EsEIMJFMqAoopl3R+zuq0UjcAm/MO6KCweDgPfP3elTztoKP3KtnVHxTn2NHBSDVUw==}
@@ -2883,7 +2883,7 @@ snapshots:
       '@platformatic/globals': 3.81.0
       '@watchable/unpromise': 1.0.2
       json5: 2.2.3
-      light-my-request: 7.0.0
+      light-my-request: 7.0.3
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -3778,7 +3778,7 @@ snapshots:
       process-warning: 5.1.1
       set-cookie-parser: 3.2.1
 
-  light-my-request@7.0.0:
+  light-my-request@7.0.3:
     dependencies:
       '@fastify/deepmerge': 4.0.0
       cookie: 2.0.1
