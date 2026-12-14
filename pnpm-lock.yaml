@@ -257,7 +257,7 @@ importers:
         version: 3.81.0
       cleaner-spec-reporter:
         specifier: ^3.0.0
-        version: 3.0.1
+        version: 3.0.3
       json-schema-to-typescript:
         specifier: ^16.0.0
         version: 16.0.0
@@ -294,7 +294,7 @@ importers:
         version: 3.81.0
       cleaner-spec-reporter:
         specifier: ^3.0.0
-        version: 3.0.1
+        version: 3.0.3
       iovalkey:
         specifier: ^0.4.0
         version: 0.4.0
@@ -337,7 +337,7 @@ importers:
         version: 2.0.0
       cleaner-spec-reporter:
         specifier: ^3.0.0
-        version: 3.0.1
+        version: 3.0.3
 
 packages:
 
@@ -1264,8 +1264,8 @@ packages:
   cjs-module-lexer@2.3.0:
     resolution: {integrity: sha512-lmNyBzi6iYiqyrExTctfmjd8tInx+dHu9PBomTfH5RXS53c27JMFJgzNv5TyAnm3PgGf+MLy0+Ws41/HlVxdKQ==}
 
-  cleaner-spec-reporter@3.0.1:
-    resolution: {integrity: sha512-rufikKjPug56jOgr17HMv2HyAudEKCSs6USzmq/s218uDjGdWlDCDUi2WxMg4xDS9vf1MO7gPbVyx+o/JRZ39A==}
+  cleaner-spec-reporter@3.0.3:
+    resolution: {integrity: sha512-X8Pn0HbSSv5dLWtwekzm2oKYupy2kszLIUbOaQ69WNrhZuczGXDzYUX972kf8GTXUff8aiWG8+z/OeqTkAxh3w==}
     engines: {node: '>= 24.0.0'}
 
   cliui@8.0.1:
@@ -3341,7 +3341,7 @@ snapshots:
 
   cjs-module-lexer@2.3.0: {}
 
-  cleaner-spec-reporter@3.0.1: {}
+  cleaner-spec-reporter@3.0.3: {}
 
   cliui@8.0.1:
     dependencies:
