@@ -4,3 +4,4 @@ allowBuilds:
   protobufjs: false
 minimumReleaseAgeExclude:
   - '@platformatic/*'
+  - 'undici-thread-interceptor'
