@@ -9,7 +9,7 @@ import { PgReplicaClient } from '@platformatic/sqlite-js-stream-pg'
 import { Replicator } from '../index.js'
 import { noopMetrics } from '../lib/metrics.js'
 import { createTarget, findStored } from '../lib/targets.js'
-import { backends } from './backends.js'
+import { backends, ensureBucket } from './backends.js'
 
 async function setup (t, backend, options = {}) {
   const folder = await mkdtemp(join(tmpdir(), 'lavoratore-batch-'))
@@ -19,6 +19,11 @@ async function setup (t, backend, options = {}) {
   const replicators = []
   // The files of each upload, as the metrics get them
   const batches = []
+
+  // No other test of this file needs the bucket to be there
+  if (backend.name === 's3') {
+    await ensureBucket(url)
+  }
 
   t.after(async () => {
     for (const connection of connections) {
