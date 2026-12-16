@@ -129,14 +129,20 @@ function holdingTarget () {
 
       target.createClient = prefix => {
         const client = createClient(prefix)
-        const openLtxFile = client.openLtxFile.bind(client)
 
-        client.openLtxFile = async options => {
-          if (held && options.size > 512 * 1024) {
-            await held
+        // A restore reads its pages with readLtxFile when the client has it, as the one of S3 does
+        for (const method of ['openLtxFile', 'readLtxFile']) {
+          const read = client[method]?.bind(client)
+
+          if (read) {
+            client[method] = async options => {
+              if (held && options.size > 512 * 1024) {
+                await held
+              }
+
+              return read(options)
+            }
           }
-
-          return openLtxFile(options)
         }
 
         return client

@@ -115,7 +115,8 @@ const maxBatchFlushes = 4
 // Looks in a replica for a file which was written to it. Resolves to its info when it is there with the same bytes,
 // and to null otherwise: for a write whose answer was lost, which is then done, and for which writing again fails for
 // good, as a file which is there already. The size alone does not tell: another owner can have written other
-// transactions under the same numbers.
+// transactions under the same numbers. Nor is it the length of the file: a replica can store a file compressed, as S3
+// does with a small one, and its size is then the one of what is stored. It is never more than the file.
 export async function findStored (client, options, file) {
   const { level, minTXID, maxTXID } = options
 
@@ -124,7 +125,7 @@ export async function findStored (client, options, file) {
     // file is not there
     const { value: info } = await client.ltxFiles({ level, seek: minTXID, useMetadata: false })[Symbol.asyncIterator]().next()
 
-    if (!info || info.minTXID !== minTXID || info.maxTXID !== maxTXID || info.size !== file.byteLength) {
+    if (!info || info.minTXID !== minTXID || info.maxTXID !== maxTXID || info.size > file.byteLength) {
       return null
     }
 

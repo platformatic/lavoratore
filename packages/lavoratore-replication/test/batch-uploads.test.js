@@ -9,7 +9,7 @@ import { PgReplicaClient } from '@platformatic/sqlite-js-stream-pg'
 import { Replicator } from '../index.js'
 import { noopMetrics } from '../lib/metrics.js'
 import { createTarget, findStored } from '../lib/targets.js'
-import { backends } from './backends.js'
+import { backends, ensureBucket } from './backends.js'
 
 async function setup (t, backend, options = {}) {
   const folder = await mkdtemp(join(tmpdir(), 'lavoratore-batch-'))
@@ -19,6 +19,11 @@ async function setup (t, backend, options = {}) {
   const replicators = []
   // The files of each upload, as the metrics get them
   const batches = []
+
+  // No other test of this file needs the bucket to be there
+  if (backend.name === 's3') {
+    await ensureBucket(url)
+  }
 
   t.after(async () => {
     for (const connection of connections) {
@@ -88,6 +93,47 @@ for (const backend of backends) {
     const client = target.createClient('app/ns/id', { generation: 1 })
     await target.close()
     await client.init()
+  })
+}
+
+for (const backend of backends) {
+  const { name } = backend
+
+  test(`a file which was written is found by its bytes, whatever the size of what is stored (${name})`, { skip: backend.skip }, async t => {
+    const { replicatorFor, objects, url } = await setup(t, backend)
+    const replicator = replicatorFor()
+    const [{ path, db, prefix, index }] = await objects(replicator, 1)
+
+    // A small write: S3 stores its file compressed, and lists the size of what it stores
+    db.exec(`INSERT INTO t (v) VALUES ('second of ${index}')`)
+    const { txid } = await replicator.sync({ path })
+
+    const target = createTarget(url)
+    t.after(() => target.close())
+    await target.init()
+    const client = target.createClient(prefix)
+    const options = { level: 0, minTXID: BigInt(txid), maxTXID: BigInt(txid) }
+    const chunks = []
+
+    for await (const chunk of await client.openLtxFile({ ...options, offset: 0, size: 0 })) {
+      chunks.push(chunk)
+    }
+
+    const file = Buffer.concat(chunks)
+    const found = await findStored(client, options, file)
+    strictEqual(found.maxTXID, options.maxTXID)
+
+    if (name === 's3') {
+      ok(found.size < file.byteLength, `${found.size} of ${file.byteLength} bytes`)
+    } else {
+      strictEqual(found.size, file.byteLength)
+    }
+
+    const other = Buffer.from(file)
+    other[other.length - 1] ^= 0xff
+    strictEqual(await findStored(client, options, other), null)
+    // What is stored is never larger than the file: a shorter file is another one, and is not read to find out
+    strictEqual(await findStored(client, options, file.subarray(0, found.size - 1)), null)
   })
 }
 
@@ -222,7 +268,10 @@ for (const backend of backends) {
     }
 
     const file = Buffer.concat(chunks)
-    strictEqual((await findStored(client, options, file)).size, file.byteLength)
+    // The size is the one of what is stored, which is less than the file when S3 holds it compressed
+    const found = await findStored(client, options, file)
+    strictEqual(found.maxTXID, options.maxTXID)
+    ok(found.size > 0 && found.size <= file.byteLength)
     const other = Buffer.from(file)
     other[other.length - 1] ^= 0xff
     strictEqual(await findStored(client, options, other), null)
