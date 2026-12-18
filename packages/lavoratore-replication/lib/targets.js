@@ -1,15 +1,4 @@
-import {
-  AbortMultipartUploadCommand,
-  CompleteMultipartUploadCommand,
-  CreateMultipartUploadCommand,
-  DeleteObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  S3Client,
-  UploadPartCommand
-} from '@aws-sdk/client-s3'
+import { S3Client } from '@platformatic/fast-s3'
 import { randomUUID } from 'node:crypto'
 import { PgReplicaClient } from '@platformatic/sqlite-js-stream-pg'
 import { GenerationObjectName, S3ReplicaClient } from '@platformatic/sqlite-js-stream-s3'
@@ -784,8 +773,7 @@ export class PostgresTarget {
   }
 }
 
-// Replicas stored in S3 or an S3-compatible store, under the prefix of the URL. One AWS SDK client serves all the
-// objects.
+// Replicas stored in S3 or an S3-compatible store, under the prefix of the URL. One client serves all the objects.
 export class S3Target {
   type = 's3'
   // Not yet: the record of the followers belongs in generation.json, which the S3 replica client writes again with
@@ -839,41 +827,41 @@ export class S3Target {
   async #probeConditionalWrites () {
     const key = joinKey(this.#prefix, probesPrefix, randomUUID())
     const location = { Bucket: this.#bucket, Key: key }
-    const expectRefusal = async (command, header) => {
+    const expectRefusal = async (operation, input, header) => {
       try {
-        await this.#client.send(command)
+        await this.#client[operation](input)
       } catch (err) {
         if (statusOf(err) === 412) return
         throw err
       }
 
       const store = this.#endpoint ? `The S3-compatible store at ${this.#endpoint}` : 'The S3 store'
-      const error = new Error(`${store} does not enforce ${header} on ${command.constructor.name.replace(/Command$/, '')} in the bucket "${this.#bucket}": it cannot safely store Durable Object replicas.`)
+      const error = new Error(`${store} does not enforce ${header} on ${operation[0].toUpperCase()}${operation.slice(1)} in the bucket "${this.#bucket}": it cannot safely store Durable Object replicas.`)
       error.code = kConditionalWritesUnsupported
       throw error
     }
 
     // A failed completion may consume the upload, so each condition completes an upload of its own, of one part
     const completion = async (header, condition) => {
-      const { UploadId } = await this.#client.send(new CreateMultipartUploadCommand(location))
+      const { UploadId } = await this.#client.createMultipartUpload(location)
       const upload = { ...location, UploadId }
 
       try {
-        const { ETag } = await this.#client.send(new UploadPartCommand({ ...upload, PartNumber: 1, Body: 'probe' }))
-        await expectRefusal(new CompleteMultipartUploadCommand({ ...upload, MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] }, ...condition }), header)
+        const { ETag } = await this.#client.uploadPart({ ...upload, PartNumber: 1, Body: 'probe' })
+        await expectRefusal('completeMultipartUpload', { ...upload, MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] }, ...condition }, header)
       } finally {
-        await this.#client.send(new AbortMultipartUploadCommand(upload)).catch(() => {})
+        await this.#client.abortMultipartUpload(upload).catch(() => {})
       }
     }
 
     try {
-      await this.#client.send(new PutObjectCommand({ ...location, Body: 'probe', IfNoneMatch: '*' }))
+      await this.#client.putObject({ ...location, Body: 'probe', IfNoneMatch: '*' })
       const conditions = [['If-None-Match', { IfNoneMatch: '*' }], ['If-Match', { IfMatch: unknownETag }]]
 
       // The object exists now, and every check expects a refusal, which leaves it as it is: the checks do not depend on
       // each other, and run together. They are all awaited, so that the probe is removed once none is in flight.
       const checks = await Promise.allSettled([
-        ...conditions.map(([header, condition]) => expectRefusal(new PutObjectCommand({ ...location, Body: 'probe', ...condition }), header)),
+        ...conditions.map(([header, condition]) => expectRefusal('putObject', { ...location, Body: 'probe', ...condition }, header)),
         ...conditions.map(([header, condition]) => completion(header, condition))
       ])
 
@@ -886,7 +874,7 @@ export class S3Target {
       }
     } finally {
       // Best effort: a probe left behind is a few bytes under its own prefix
-      await this.#client.send(new DeleteObjectCommand({ Bucket: this.#bucket, Key: key })).catch(() => {})
+      await this.#client.deleteObject({ Bucket: this.#bucket, Key: key }).catch(() => {})
     }
   }
 
@@ -894,8 +882,8 @@ export class S3Target {
   // ETag of the object.
   async loadCatalog (application) {
     try {
-      const result = await this.#client.send(new GetObjectCommand({ Bucket: this.#bucket, Key: this.#catalogKey(application) }))
-      return { document: JSON.parse(await result.Body.transformToString()), version: result.ETag }
+      const result = await this.#client.getObject({ Bucket: this.#bucket, Key: this.#catalogKey(application) })
+      return { document: await result.Body.json(), version: result.ETag }
     } catch (err) {
       if (statusOf(err) === 404 || err.name === 'NoSuchKey' || err.name === 'NotFound') {
         return { document: null, version: null }
@@ -911,15 +899,13 @@ export class S3Target {
     await this.verifyConditionalWrites()
 
     try {
-      await this.#client.send(
-        new PutObjectCommand({
-          Bucket: this.#bucket,
-          Key: this.#catalogKey(application),
-          Body: JSON.stringify(document),
-          ContentType: 'application/json',
-          ...(version === null ? { IfNoneMatch: '*' } : { IfMatch: version })
-        })
-      )
+      await this.#client.putObject({
+        Bucket: this.#bucket,
+        Key: this.#catalogKey(application),
+        Body: JSON.stringify(document),
+        ContentType: 'application/json',
+        ...(version === null ? { IfNoneMatch: '*' } : { IfMatch: version })
+      })
 
       return true
     } catch (err) {
@@ -934,13 +920,11 @@ export class S3Target {
   // Whether the namespace under the prefix was deleted through the catalog, i.e. it has a deletion marker with a catalog
   // tag
   async isNamespaceDeleted (prefix) {
-    const result = await this.#client.send(
-      new ListObjectsV2Command({
-        Bucket: this.#bucket,
-        Prefix: joinKey(this.#prefix, deletionsPrefix, prefix) + '/' + encodeURIComponent(catalogDeletionTag),
-        MaxKeys: 1
-      })
-    )
+    const result = await this.#client.listObjectsV2({
+      Bucket: this.#bucket,
+      Prefix: joinKey(this.#prefix, deletionsPrefix, prefix) + '/' + encodeURIComponent(catalogDeletionTag),
+      MaxKeys: 1
+    })
 
     return (result.KeyCount ?? result.Contents?.length ?? 0) > 0
   }
@@ -967,15 +951,13 @@ export class S3Target {
       }
 
       try {
-        await this.#client.send(
-          new PutObjectCommand({
-            Bucket: this.#bucket,
-            Key: key,
-            Body: JSON.stringify({ generation: generation.toString(), fences: state?.fences ?? [] }),
-            ContentType: 'application/json',
-            ...(etag === null ? { IfNoneMatch: '*' } : { IfMatch: etag })
-          })
-        )
+        await this.#client.putObject({
+          Bucket: this.#bucket,
+          Key: key,
+          Body: JSON.stringify({ generation: generation.toString(), fences: state?.fences ?? [] }),
+          ContentType: 'application/json',
+          ...(etag === null ? { IfNoneMatch: '*' } : { IfMatch: etag })
+        })
 
         return previous
       } catch (err) {
@@ -991,8 +973,8 @@ export class S3Target {
 
   async #readGenerationObject (prefix) {
     try {
-      const result = await this.#client.send(new GetObjectCommand({ Bucket: this.#bucket, Key: joinKey(this.#prefix, prefix, GenerationObjectName) }))
-      return { state: JSON.parse(await result.Body.transformToString()), etag: result.ETag }
+      const result = await this.#client.getObject({ Bucket: this.#bucket, Key: joinKey(this.#prefix, prefix, GenerationObjectName) })
+      return { state: await result.Body.json(), etag: result.ETag }
     } catch (err) {
       if (statusOf(err) === 404 || err.name === 'NoSuchKey' || err.name === 'NotFound') {
         return { state: null, etag: null }
@@ -1039,19 +1021,17 @@ export class S3Target {
       // deleteAll keeps generation.json, which would make a new object with the same ID fail to register its lower
       // lease token
       await new S3ReplicaClient({ bucket: this.#bucket, prefix: replica, client: this.#client }).deleteAll()
-      await this.#client.send(new DeleteObjectCommand({ Bucket: this.#bucket, Key: joinKey(replica, GenerationObjectName) }))
+      await this.#client.deleteObject({ Bucket: this.#bucket, Key: joinKey(replica, GenerationObjectName) })
     }
 
     try {
-      await this.#client.send(
-        new PutObjectCommand({
-          Bucket: this.#bucket,
-          Key: marker,
-          Body: JSON.stringify({ prefix, tag, deletedAt: new Date().toISOString(), replicas: replicas.length }),
-          ContentType: 'application/json',
-          IfNoneMatch: '*'
-        })
-      )
+      await this.#client.putObject({
+        Bucket: this.#bucket,
+        Key: marker,
+        Body: JSON.stringify({ prefix, tag, deletedAt: new Date().toISOString(), replicas: replicas.length }),
+        ContentType: 'application/json',
+        IfNoneMatch: '*'
+      })
     } catch (err) {
       // Another Watt instance deleted the replicas at the same time, and recorded it first
       if (statusOf(err) === 412 || statusOf(err) === 409) {
@@ -1071,15 +1051,13 @@ export class S3Target {
     const marker = joinKey(this.#prefix, deletionsPrefix, prefix, encodeURIComponent(tag))
 
     try {
-      await this.#client.send(
-        new PutObjectCommand({
-          Bucket: this.#bucket,
-          Key: marker,
-          Body: JSON.stringify({ prefix, tag, deletedAt: new Date().toISOString() }),
-          ContentType: 'application/json',
-          IfNoneMatch: '*'
-        })
-      )
+      await this.#client.putObject({
+        Bucket: this.#bucket,
+        Key: marker,
+        Body: JSON.stringify({ prefix, tag, deletedAt: new Date().toISOString() }),
+        ContentType: 'application/json',
+        IfNoneMatch: '*'
+      })
     } catch (err) {
       if (statusOf(err) !== 412 && statusOf(err) !== 409) {
         throw err
@@ -1098,7 +1076,7 @@ export class S3Target {
   }
 
   close () {
-    this.#client.destroy()
+    return this.#client.destroy()
   }
 
   #catalogKey (application) {
@@ -1107,7 +1085,7 @@ export class S3Target {
 
   async #exists (key) {
     try {
-      await this.#client.send(new HeadObjectCommand({ Bucket: this.#bucket, Key: key }))
+      await this.#client.headObject({ Bucket: this.#bucket, Key: key })
       return true
     } catch (err) {
       if (statusOf(err) === 404 || err.name === 'NotFound' || err.name === 'NoSuchKey') {
@@ -1124,9 +1102,7 @@ export class S3Target {
     let token
 
     do {
-      const result = await this.#client.send(
-        new ListObjectsV2Command({ Bucket: this.#bucket, Prefix: prefix, Delimiter: '/', ContinuationToken: token })
-      )
+      const result = await this.#client.listObjectsV2({ Bucket: this.#bucket, Prefix: prefix, Delimiter: '/', ContinuationToken: token })
 
       for (const { Prefix } of result.CommonPrefixes ?? []) {
         replicas.push(trimSlashes(Prefix))

@@ -1,4 +1,4 @@
-import { CreateBucketCommand, ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3'
+import { S3Client } from '@platformatic/fast-s3'
 import postgres from 'postgres'
 import { parseReplicaUrl } from '../index.js'
 import { createTarget } from '../lib/targets.js'
@@ -98,8 +98,8 @@ export async function ensureBucket (url) {
   const { bucket, region, endpoint, forcePathStyle } = parseReplicaUrl(url)
   const client = new S3Client({ region, endpoint, forcePathStyle })
 
-  const error = await client.send(new CreateBucketCommand({ Bucket: bucket })).then(() => null, err => err)
-  client.destroy()
+  const error = await client.createBucket({ Bucket: bucket }).then(() => null, err => err)
+  await client.destroy()
 
   if (error && error.name !== 'BucketAlreadyOwnedByYou' && error.name !== 'BucketAlreadyExists') {
     throw error
@@ -113,9 +113,9 @@ async function connectS3 (t, url) {
   const { bucket, prefix: root, region, endpoint, forcePathStyle } = parseReplicaUrl(url)
   const client = new S3Client({ region, endpoint, forcePathStyle })
 
-  t.after(() => {
-    target.close()
-    client.destroy()
+  t.after(async () => {
+    await target.close()
+    await client.destroy()
   })
 
   return {
@@ -128,7 +128,7 @@ async function connectS3 (t, url) {
       let token
 
       do {
-        const result = await client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: start + base, ContinuationToken: token }))
+        const result = await client.listObjectsV2({ Bucket: bucket, Prefix: start + base, ContinuationToken: token })
 
         for (const { Key } of result.Contents ?? []) {
           replicas.add(Key.slice(start.length).replace(/\/(ltx\/.*|generation\.json)$/, ''))
