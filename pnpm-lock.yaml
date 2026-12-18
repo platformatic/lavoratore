@@ -304,12 +304,12 @@ importers:
 
   packages/lavoratore-replication:
     dependencies:
-      '@aws-sdk/client-s3':
-        specifier: ^3.1161.0
-        version: 3.1190.0
       '@platformatic/basic':
         specifier: ^3.75.0
         version: 3.82.2
+      '@platformatic/fast-s3':
+        specifier: ^0.2.0
+        version: 0.2.0
       '@platformatic/foundation':
         specifier: ^3.75.0
         version: 3.82.2
@@ -797,6 +797,10 @@ packages:
     engines: {node: '>= 22.18.0'}
     peerDependencies:
       fastify: '>=5.0.0'
+
+  '@platformatic/fast-s3@0.2.0':
+    resolution: {integrity: sha512-Vqw8LAdhnnaf/dFb5fN6/5dFDQnmDaEqm991Txxj05RzdQshhkneMOWylrqdgGaMYrgPjooRiWU45b+uZ3HKRw==}
+    engines: {node: '>=22.19.0'}
 
   '@platformatic/foundation@3.82.2':
     resolution: {integrity: sha512-7RBW4Q4Gkm/nmbdpPQLg8jAF860nNZnY7HIalCSZrTPfT/FwYIldr6hdjDQdHM4V4Zf7cmQcZTqezVSIyUT6dg==}
@@ -2814,6 +2818,11 @@ snapshots:
       undici: 8.14.1
     transitivePeerDependencies:
       - supports-color
+
+  '@platformatic/fast-s3@0.2.0':
+    dependencies:
+      '@aws-sdk/credential-provider-node': 3.973.0
+      undici: 8.14.1
 
   '@platformatic/foundation@3.82.2':
     dependencies:
