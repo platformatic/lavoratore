@@ -335,7 +335,7 @@ See the [Queues](queues.md) page.
 
 ## Cron triggers
 
-Cron triggers defined in `triggers.crons` (or `lavoratore.crons`) are registered in the Watt [scheduler](https://docs.platformatic.dev/docs/guides/scheduler.md) and invoke the Worker `scheduled` handler.
+The [Watt scheduler](https://docs.platformatic.dev/docs/guides/scheduler) invokes the Worker's `scheduled` handler for each cron trigger defined in `triggers.crons` or `lavoratore.crons`.
 
 ## TypeScript
 
