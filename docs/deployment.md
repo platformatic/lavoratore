@@ -27,7 +27,7 @@ durable-counter/
       watt.json
 ```
 
-Lavoratore requires Node.js 24.15 or later. The packages are restricted packages of the `@platformatic` organization: `npm install` needs an account with access to them, locally and in the image build.
+Lavoratore requires Node.js 24.15 or later. Use the same version of all three Lavoratore packages.
 
 `package.json`:
 
@@ -37,9 +37,9 @@ Lavoratore requires Node.js 24.15 or later. The packages are restricted packages
   "private": true,
   "type": "module",
   "dependencies": {
-    "@platformatic/lavoratore": "^0.4.0",
-    "@platformatic/lavoratore-caposquadra": "^0.4.0",
-    "@platformatic/lavoratore-replication": "^0.4.0",
+    "@platformatic/lavoratore": "0.18.0",
+    "@platformatic/lavoratore-caposquadra": "0.18.0",
+    "@platformatic/lavoratore-replication": "0.18.0",
     "@platformatic/runtime": "^3.79.0",
     "wattpm": "^3.79.0"
   },
@@ -72,7 +72,6 @@ Lavoratore requires Node.js 24.15 or later. The packages are restricted packages
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.18.0.json",
   "module": "@platformatic/lavoratore",
   "lavoratore": {
     "durableObjects": {
@@ -101,11 +100,11 @@ Lavoratore requires Node.js 24.15 or later. The packages are restricted packages
 `services/caposquadra/watt.json` and `services/replication/watt.json` only name their module:
 
 ```json
-{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-caposquadra/0.18.0.json", "module": "@platformatic/lavoratore-caposquadra" }
+{ "module": "@platformatic/lavoratore-caposquadra" }
 ```
 
 ```json
-{ "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-replication/0.18.0.json", "module": "@platformatic/lavoratore-replication" }
+{ "module": "@platformatic/lavoratore-replication" }
 ```
 
 Each of the three applications has a `package.json` with `"type": "module"`. The Worker is copied as it is: Lavoratore reads `main`, the Durable Object bindings and the `exports` or the `migrations` from `wrangler.jsonc`, and ignores the fields it does not use, such as `account_id`. Two things differ from Wrangler:
@@ -144,7 +143,7 @@ PLT_INSTANCE_ID=local-1 PORT=3042 PLT_DO_PORT=3043 PLT_METRICS_PORT=9090 npx wat
 FROM node:24-slim
 WORKDIR /app
 COPY ./ ./
-RUN --mount=type=secret,id=npmrc,target=/root/.npmrc npm install --omit=dev --no-audit --no-fund
+RUN npm install --omit=dev --no-audit --no-fund
 EXPOSE 3042 3043 9090
 ENV PORT=3042 PLT_DO_PORT=3043 PLT_METRICS_PORT=9090 PLT_LOG_LEVEL=info PLT_WORKERS=2 \
     PLT_DO_STORAGE_PATH=/tmp/durable-objects \
@@ -153,10 +152,10 @@ ENV PORT=3042 PLT_DO_PORT=3043 PLT_METRICS_PORT=9090 PLT_LOG_LEVEL=info PLT_WORK
 CMD ["npx", "wattpm", "start"]
 ```
 
-With a `.dockerignore` listing `node_modules` and `.lavoratore`. The npmrc secret gives the build the npm token for the restricted packages without copying it into the image:
+Add `node_modules`, `.lavoratore`, `.env` and `.npmrc` to `.dockerignore` before building the image.
 
 ```sh
-docker build --secret id=npmrc,src=$HOME/.npmrc -t registry.example.com/durable-counter:v1 .
+docker build -t registry.example.com/durable-counter:v1 .
 ```
 
 Set `PLT_DO_SECRET`, and the credentials of Valkey and Postgres, from a Secret of the Deployment rather than in the image. To identify deployments by an ID of your own instead of their configuration fingerprint, bake `PLT_DEPLOYMENT_ID` into the image (see the [example](durable-objects.md#example-deployment-id-baked-into-the-image)). The deployment pipeline establishes their order by running the apply command before each rollout.
@@ -259,7 +258,7 @@ The Dockerfile starts watt-extra:
 FROM node:24-slim
 WORKDIR /app
 COPY ./ ./
-RUN --mount=type=secret,id=npmrc,target=/root/.npmrc npm install --omit=dev --no-audit --no-fund
+RUN npm install --omit=dev --no-audit --no-fund
 EXPOSE 3042 3043 9090
 ENV PORT=3042 PLT_DO_PORT=3043 PLT_METRICS_PORT=9090 PLT_LOG_LEVEL=info PLT_WORKERS=2 \
     PLT_DO_STORAGE_PATH=/tmp/durable-objects \

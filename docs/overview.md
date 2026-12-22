@@ -22,9 +22,11 @@ The Worker runs inside the Watt worker thread, on Node.js. Incoming requests are
 
 ## Getting Started
 
+For a new project, follow the [quick start](../README.md#quick-start). The steps below assume you already have a Watt project.
+
 Create or copy a Worker inside the `applications`, `services`, or `web` folder. If you are not using [`autoload`](https://docs.platformatic.dev/docs/reference/runtime/configuration#autoload), you also need to explicitly add the new application.
 
-Applications having `wrangler` as a dependency are automatically detected. Otherwise, set `"module": "@platformatic/lavoratore"` (or the `$schema` below) in the application configuration file.
+Applications having `wrangler` as a dependency are automatically detected. Otherwise, set `"module": "@platformatic/lavoratore"` in the application configuration file.
 
 You are all set: start your runtime as usual via `wattpm dev` or `wattpm start`.
 
@@ -40,7 +42,7 @@ Create a `watt.json` in the root folder of your application with the following c
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.18.0.json",
+  "module": "@platformatic/lavoratore",
   "lavoratore": {
     "environment": "staging"
   }

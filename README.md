@@ -1,30 +1,52 @@
-# @platformatic/lavoratore
+# Lavoratore
 
-Platformatic capability for running Workers inside Watt. It is compatible with the handler interface and the Wrangler configuration of [Cloudflare Workers](https://developers.cloudflare.com/workers/).
+Lavoratore runs [Cloudflare Workers](https://developers.cloudflare.com/workers/) and Durable Objects on Node.js inside [Platformatic Watt](https://docs.platformatic.dev/). It understands the Workers handler interface and can read your existing Wrangler configuration.
 
-Workers using the `export default { fetch, scheduled }` interface, or a class extending `WorkerEntrypoint`, run inside the Watt thread on Node.js. The entrypoint, variables, cron triggers and service bindings can be set in the application configuration file or in an optional Wrangler configuration file. Service bindings are mapped to other Watt applications and support [Cap'n Web](https://github.com/cloudflare/capnweb) RPC between Workers. Workers can create dynamic Workers at runtime via the Worker Loader binding, and accept and open WebSockets.
+> **Run only trusted code.** Workers, including dynamically loaded Workers, have access to Node.js APIs such as the file system and network. Lavoratore does not sandbox them.
 
-Durable Objects are supported, with SQLite storage, alarms, migrations or the Wrangler `exports`, and WebSockets with the Hibernation API, on a single Watt instance or across several with Valkey, and can be replicated to Postgres or S3. The limits of Cloudflare's SQLite-backed Durable Objects are enforced by default. See [Durable Objects](docs/durable-objects.md).
+## Quick start
 
-R2 bindings are supported, backed by S3 or S3-compatible buckets, with ranges, conditional requests, checksums and multipart uploads. See [R2](docs/r2.md).
+With Node.js 24.15 or later, start in an empty directory.
 
-Workers KV namespaces are supported, stored in SQLite on a single Watt instance, or in Postgres or Valkey (optionally with large values in S3) across several, with a per-thread read cache invalidated on every write, by client side caching with Valkey. See [Workers KV](docs/kv.md).
-
-Queues are supported, with batching, retries, delays and dead letter queues, stored by Durable Objects so they inherit their placement, replication and failover. See [Queues](docs/queues.md).
-
-## Install
-
-Lavoratore requires Node.js 24.15 or later.
-
-```bash
-npm install @platformatic/lavoratore
+```sh
+npm init -y
+npm pkg set type=module
+npm install wattpm @platformatic/lavoratore
 ```
 
-The packages are private: installing them needs an npm account, or token, with access to the `@platformatic` organization.
+Create `worker.js`.
 
-## Configuration
+```js
+export default {
+  fetch () {
+    return new Response('Hello from Lavoratore!')
+  }
+}
+```
 
-See the [overview](docs/overview.md), [Durable Objects](docs/durable-objects.md), [Workers KV](docs/kv.md), [R2](docs/r2.md), [Queues](docs/queues.md) and the [configuration reference](docs/configuration.md). [Running a Worker project on Kubernetes](docs/deployment.md) shows how to set up a project with Durable Objects on several pods, with and without ICC.
+Add a `watt.json` in the same directory.
+
+```json
+{
+  "module": "@platformatic/lavoratore",
+  "server": { "port": 3042 },
+  "lavoratore": { "main": "worker.js" }
+}
+```
+
+Run `npx wattpm start` and open [http://127.0.0.1:3042](http://127.0.0.1:3042). You should see `Hello from Lavoratore!`.
+
+Already have a Worker? See [how to use your Wrangler configuration](docs/overview.md#wrangler-configuration).
+
+## Supported features
+
+- [Workers](docs/overview.md) can export `fetch` and `scheduled` handlers or extend `WorkerEntrypoint`. Lavoratore supports cron triggers, WebSockets, dynamic Workers and service bindings with [Cap'n Web](https://github.com/cloudflare/capnweb) RPC.
+- [Durable Objects](docs/durable-objects.md) use SQLite and support alarms, migrations, Wrangler `exports` and WebSocket hibernation. Run them on one Watt instance or coordinate several instances with Valkey. Replicate their data to Postgres or S3.
+- [R2](docs/r2.md) uses S3-compatible buckets and supports ranges, conditional requests, checksums and multipart uploads.
+- [Workers KV](docs/kv.md) uses SQLite on a single instance or Postgres or Valkey across instances. Large values can go in S3.
+- [Queues](docs/queues.md) use Durable Objects for storage and support batching, retries, delays and dead letter queues.
+
+See the [configuration reference](docs/configuration.md) for all options. The [Kubernetes guide](docs/deployment.md) walks through deploying a Worker with Durable Objects across multiple pods, with or without Platformatic Intelligent Command Center (ICC).
 
 ## Development
 
@@ -40,17 +62,25 @@ pnpm test
 pnpm lint
 ```
 
-The multi-instance tests run when `PLT_TESTS_VALKEY_URL` points to a Valkey server, on Linux. The S3 replication and R2 tests run when `PLT_TESTS_S3_URL` points to an S3-compatible store, i.e. `s3://lavoratore-tests/replicas?endpoint=http://127.0.0.1:9000`, with the credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+To run the integration tests locally, set the variables for the services you have available. Use dedicated test databases and buckets.
+
+- `PLT_TESTS_VALKEY_URL` points to Valkey for the multi-instance tests on Linux.
+- `PLT_TESTS_POSTGRES_URL` points to Postgres for the Postgres-backed tests.
+- `PLT_TESTS_S3_URL` points to an S3-compatible store for the replication and R2 tests. For example, use `s3://lavoratore-tests/replicas?endpoint=http://127.0.0.1:9000&region=us-east-1` with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+
+See the [CI workflow](.github/workflows/ci.yml) for the Docker commands. When submitting a pull request, include a test for any new behavior or bug fix and update the relevant documentation.
+
+To report a security issue privately, follow the [security policy](SECURITY.md).
 
 ## Release
 
-The packages are published on npm as restricted packages of the `@platformatic` organization, all with the same
+The three packages are published publicly on npm under `@platformatic`, all with the same
 version, by the [Publish release](.github/workflows/publish.yml) workflow. Run it from the Actions tab on `main`,
 with the version to release (a version number, or `patch`, `minor` or `major`) and whether it is a prerelease. It:
 
 1. Checks that the `CI` workflow passed on the commit being released.
 2. Runs [`scripts/bump-version.js`](scripts/bump-version.js), which bumps the root `package.json` and every package to
-   the new version, updates the `$schema` URLs in the READMEs and the docs, regenerates the schemas and the types, and
+   the new version, updates the deployment example, regenerates the schemas and the types, and
    commits `chore: Bumped vX.Y.Z.`. The commit is pushed to the branch.
 3. Stages the packages on npm with `pnpm -r stage publish`, with the `latest` tag, or `next` for prereleases. Staged
    versions go live once a maintainer approves them on npm. `workspace:*` dependencies are published as the exact
@@ -65,4 +95,4 @@ The workflow runs in the `main` environment and authenticates to npm with
 
 ## License
 
-Apache 2.0
+[Apache 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.

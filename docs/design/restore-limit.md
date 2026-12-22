@@ -1,6 +1,6 @@
 # Limiting the bytes restored at once on a member
 
-Design note for PRD-2298. Status: implemented. The differences from the proposal are listed at the end.
+Status: implemented. The differences from the proposal are listed at the end.
 
 ## Problem
 

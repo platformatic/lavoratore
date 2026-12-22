@@ -1,6 +1,6 @@
 # Confirming writes on follower pods
 
-Design note for PRD-2209 and PRD-2210. Status: implemented in part, see [what is implemented](#what-is-implemented).
+Status: implemented in part, see [what is implemented](#what-is-implemented).
 It describes the mechanism the two issues name, the one of celld.
 
 ## Problem
@@ -10,12 +10,11 @@ gate holds the result until then. Every turn which writes pays a round trip to t
 
 - celld measured about 90 ms per write waiting for a bucket, and about 25 ms confirming on other nodes first.
 - On one machine, with a Postgres replica next to it, a Lavoratore pod answers 342 writes a second with 16 in flight,
-  and 1,880 without the replica (lavoratore-benchmark, `docs/latency.md`, 2026-12-01). OpenOrange, which confirms on
+  and 1,880 without the replica (measured on 2026-12-01). OpenOrange, which confirms on
   the disk of its engine and uploads to the bucket afterwards, answers 532.
 
-The two issues ask for the same thing in two parts: confirm a write once it is saved somewhere else than the owner
-(PRD-2209), and make the next owner collect what was confirmed that way before it restores the object (PRD-2210).
-The second is what makes the first safe, so they are one design.
+The owner can confirm a write once another pod has saved it. To make that safe, the next owner must recover
+any confirmed writes that have yet to reach the replica before it restores the object.
 
 ## What the code does today
 
@@ -515,17 +514,17 @@ A file crosses two threads on each side, the worker which holds the session and 
 the network once. A listener of the replication application, with its own port, would remove two of them: not
 needed to start.
 
-## Acceptance of the issues
+## Acceptance criteria
 
-| Issue | Acceptance | Here |
+| Phase | Requirement | How it works |
 |---|---|---|
-| PRD-2209 | No confirmed write is lost when the owner pod and its volume are lost | The follower has it, and the next owner uploads it |
-| PRD-2209 | A single pod falls back to waiting for the replica | No follower, no record: the upload confirms |
-| PRD-2209 | Opt-in, the default waits for the replica | `confirmation`, `replica` by default |
-| PRD-2209 | The gate opens when one of the followers has saved | The same with one follower. With two, when both have: see the first choice |
-| PRD-2210 | Kill the owner right after a confirmed write which did not reach the replica: the new owner serves it | Takeover, step 2 |
-| PRD-2210 | A stale owner cannot complete another confirmation after it was fenced | The seal closes its assignment, and it cannot start another: `assign` checks its generation |
-| PRD-2210 | A recovery which cannot reach a follower keeps retrying, and does not start the object without its data | Always: only an operator gives up |
+| Confirmation | No confirmed write is lost when the owner pod and its volume are lost | The follower has it, and the next owner uploads it |
+| Confirmation | A single pod falls back to waiting for the replica | No follower, no record: the upload confirms |
+| Confirmation | Opt-in, the default waits for the replica | `confirmation`, `replica` by default |
+| Confirmation | The gate opens when one of the followers has saved | The same with one follower. With two, when both have: see the first choice |
+| Recovery | Kill the owner right after a confirmed write which did not reach the replica: the new owner serves it | Takeover, step 2 |
+| Recovery | A stale owner cannot complete another confirmation after it was fenced | The seal closes its assignment, and it cannot start another: `assign` checks its generation |
+| Recovery | A recovery which cannot reach a follower keeps retrying, and does not start the object without its data | Always: only an operator gives up |
 
 ## Tests
 

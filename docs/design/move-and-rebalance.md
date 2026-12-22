@@ -3,8 +3,8 @@
 Status: implemented and released. In Lavoratore: the moves, the drain, the index and the rebalancer, the staged
 deployments and their promotion ordered by the approvals of ICC in 0.6.0 (#78, #79, #85, #86, #88), and the answers
 of every application to the commands of ICC in 0.7.0 (#89). In watt-extra, the forwarding of the commands of ICC
-(platformatic/watt-extra#311), and in ICC the ordering and the retirement of the versions (platformatic/icc-3#1167;
-see `docs/durable-objects.md` of ICC). Added since, and not described below: the `plt:lavoratore:objects` message,
+(platformatic/watt-extra#311), and in ICC the ordering and retirement of versions.
+Added since, and not described below: the `plt:lavoratore:objects` message,
 which lists the objects of a member (0.8.0, #92), and the idle timeout of an object activated by a move (0.9.0,
 #93). What is left is in [Open work](#open-work). The user documentation is in
 [Durable Objects](../durable-objects.md#moving-objects).
@@ -350,8 +350,7 @@ deadline.
 For a scale-down, ICC's scaler can choose pods of the active deployment with the fewest objects and give them up to
 20 seconds to drain before asking Machinist to remove those pods. If a chosen pod stays, ICC resumes it. When ICC
 cannot steer removal, it lowers the replica count and the pods drain during shutdown.
-See [ICC's scale-down behavior](https://github.com/platformatic/icc-3/pull/1170) and
-[how Machinist requests removal](https://github.com/platformatic/machinist/pull/89).
+See [how Machinist requests removal](https://github.com/platformatic/machinist/pull/89).
 
 Without ICC, the pipeline applies before rollout and plain rolling updates use the shutdown drain;
 `minReadySeconds` gives evacuation more overlap. Applying first avoids moves among old pods while B has no
@@ -388,7 +387,7 @@ a class deleted by B and re-declared by A is created empty, as on Cloudflare.
 
 - **Automated end-to-end tests against a cluster**: replacement and scale-up after an approval, lost promotion
   messages, and replacement pods during a retirement. So far a new version, scale-up and scale-down were run by
-  hand on the local cluster of lavoratore-demo.
+  hand on a local cluster.
 - **CPU load estimates.** The load policy undercounts work after an event's first `await`. It can also miss a busy
   member whose CPU load comes from many objects that each fall below the threshold for a move.
   See [the remaining load-policy work](rebalance-by-load.md#not-done).

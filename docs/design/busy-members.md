@@ -1,6 +1,6 @@
 # Telling the busy members by their event loop
 
-Design note for PRD-2299. Status: implemented. The differences from the proposal are listed at the end.
+Status: implemented. The differences from the proposal are listed at the end.
 
 ## Problem
 

@@ -4,6 +4,7 @@
   "description": "Coordinator members, alarm schedulers and rebalancer of Platformatic Lavoratore Durable Objects",
   "main": "index.js",
   "files": [
+    "NOTICE",
     "index.js",
     "schema.json",
     "lib"
@@ -47,6 +48,6 @@
     "node": ">=24.15.0"
   },
   "publishConfig": {
-    "access": "restricted"
+    "access": "public"
   }
 }
