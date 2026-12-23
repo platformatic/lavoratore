@@ -11,14 +11,14 @@ Durable Objects are supported, with SQLite storage, alarms, migrations or the Wr
 Lavoratore requires Node.js 24.15 or later.
 
 ```bash
-npm install @platformatic/lavoratore
+npm install wattpm @platformatic/lavoratore
 ```
 
-The packages are private: installing them needs an npm account, or token, with access to the `@platformatic` organization.
+> **Run only trusted code.** Workers, including dynamically loaded Workers, have access to Node.js APIs such as the file system and network. Lavoratore does not sandbox them.
 
 ## Usage
 
-Write a Worker:
+In a project with `"type": "module"` in `package.json`, create `src/index.js`.
 
 ```js
 export default {
@@ -32,11 +32,12 @@ export default {
 }
 ```
 
-and add a `watt.json` to the root folder of the application:
+Add `watt.json` in the project root.
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore/0.18.0.json",
+  "module": "@platformatic/lavoratore",
+  "server": { "port": 3042 },
   "lavoratore": {
     "main": "src/index.js",
     "vars": { "GREETING": "world" },
@@ -45,7 +46,9 @@ and add a `watt.json` to the root folder of the application:
 }
 ```
 
-Applications having `wrangler` as a dependency are detected automatically, and their Wrangler configuration file is used. Start the runtime as usual with `wattpm dev` or `wattpm start`.
+Run `npx wattpm start` and open [http://127.0.0.1:3042](http://127.0.0.1:3042). The Worker returns `{"hello":"world"}`.
+
+Watt automatically detects applications that depend on `wrangler` and uses their [Wrangler configuration](https://github.com/platformatic/lavoratore/blob/main/docs/overview.md#wrangler-configuration).
 
 ## Documentation
 

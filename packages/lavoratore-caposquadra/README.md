@@ -10,7 +10,7 @@ It runs as its own Watt application, with no HTTP server and the `management` gr
 
 ```json
 {
-  "$schema": "https://schemas.platformatic.dev/@platformatic/lavoratore-caposquadra/0.18.0.json",
+  "module": "@platformatic/lavoratore-caposquadra",
   "caposquadra": { "commandTimeout": 2000 }
 }
 ```

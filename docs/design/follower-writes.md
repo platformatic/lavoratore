@@ -1,21 +1,21 @@
 # Confirming writes on follower pods
 
-Design note for PRD-2209 and PRD-2210. Status: implemented in part, see [what is implemented](#what-is-implemented).
-It describes the mechanism the two issues name, the one of celld.
+With experimental follower confirmation enabled, Lavoratore can confirm a write as soon as a follower pod
+saves it, while the upload to Postgres continues in the background. See [what is implemented](#what-is-implemented)
+for the current limits.
 
 ## Problem
 
-A replicated object confirms a write only after its changes are uploaded to the replica, Postgres or S3: the output
-gate holds the result until then. Every turn which writes pays a round trip to the replica.
+By default, a replicated object waits for Postgres or S3 to confirm each upload before returning the result.
+Every turn that writes data pays for a round trip to the replica.
 
 - celld measured about 90 ms per write waiting for a bucket, and about 25 ms confirming on other nodes first.
 - On one machine, with a Postgres replica next to it, a Lavoratore pod answers 342 writes a second with 16 in flight,
-  and 1,880 without the replica (lavoratore-benchmark, `docs/latency.md`, 2026-12-01). OpenOrange, which confirms on
+  and 1,880 without the replica (measured on 2026-12-01). OpenOrange, which confirms on
   the disk of its engine and uploads to the bucket afterwards, answers 532.
 
-The two issues ask for the same thing in two parts: confirm a write once it is saved somewhere else than the owner
-(PRD-2209), and make the next owner collect what was confirmed that way before it restores the object (PRD-2210).
-The second is what makes the first safe, so they are one design.
+The owner can confirm a write once another pod has saved it. To make that safe, the next owner must recover
+any confirmed writes that have yet to reach the replica before it restores the object.
 
 ## What the code does today
 
@@ -97,25 +97,24 @@ Not yet:
 
 ## The first version
 
-One follower, no automatic way to give up on a follower, and the replica confirms whenever there is no follower.
-That is enough for the acceptance of the two issues and to measure the gain. Two followers, and what changing them
-takes, come after: the rules below are written so that they fit.
+The first version uses one follower. If none is available when the object starts, writes wait for the replica.
+If a follower disappears while it may still hold confirmed writes, only an operator can abandon it.
+The design below also considers how recovery would work with two followers.
 
 ## Three choices which keep it simple
 
 ### Every recorded follower must save, one is enough to recover
 
-The issue says "opens the output gate when one of them has saved them". With two followers that means a confirmed
-write can be on either, so a takeover must hear from both, and one follower which is gone blocks the object.
+Suppose the owner confirms a write as soon as either of two followers saves it. Each follower could hold
+writes the other missed. A new owner would have to contact both before restoring the object, so losing
+either follower would block recovery.
 
-Here a write is confirmed when all the followers recorded for the object saved it. Then any one of them has every
-confirmed write:
+If the owner waits for both followers to save the write, either one can supply every confirmed write
+that has yet to reach the replica.
 
 - A takeover needs one follower, whichever answers.
 - Sealing that one follower is enough to stop the previous owner: it can no longer get all its followers to save.
-- The cost, with two, is that a write waits for the slower of two pods in the same network, not the faster.
-
-With one follower, the first version, the two rules are the same.
+- The cost is that follower confirmation waits for the slower pod.
 
 ### The record of the followers is part of the generation of the replica
 
@@ -515,17 +514,17 @@ A file crosses two threads on each side, the worker which holds the session and 
 the network once. A listener of the replication application, with its own port, would remove two of them: not
 needed to start.
 
-## Acceptance of the issues
+## Acceptance criteria
 
-| Issue | Acceptance | Here |
+| Phase | Requirement | How it works |
 |---|---|---|
-| PRD-2209 | No confirmed write is lost when the owner pod and its volume are lost | The follower has it, and the next owner uploads it |
-| PRD-2209 | A single pod falls back to waiting for the replica | No follower, no record: the upload confirms |
-| PRD-2209 | Opt-in, the default waits for the replica | `confirmation`, `replica` by default |
-| PRD-2209 | The gate opens when one of the followers has saved | The same with one follower. With two, when both have: see the first choice |
-| PRD-2210 | Kill the owner right after a confirmed write which did not reach the replica: the new owner serves it | Takeover, step 2 |
-| PRD-2210 | A stale owner cannot complete another confirmation after it was fenced | The seal closes its assignment, and it cannot start another: `assign` checks its generation |
-| PRD-2210 | A recovery which cannot reach a follower keeps retrying, and does not start the object without its data | Always: only an operator gives up |
+| Confirmation | No confirmed write is lost when the owner pod and its volume are lost | The follower has it, and the next owner uploads it |
+| Confirmation | A single pod falls back to waiting for the replica | No follower, no record: the upload confirms |
+| Confirmation | Opt-in, the default waits for the replica | `confirmation`, `replica` by default |
+| Confirmation | A follower can confirm a write before the upload finishes | The gate opens when the follower saves the write or Postgres confirms the upload, whichever happens first |
+| Recovery | Kill the owner right after a confirmed write which did not reach the replica: the new owner serves it | Takeover, step 2 |
+| Recovery | A stale owner cannot complete another confirmation after it was fenced | The seal closes its assignment, and it cannot start another: `assign` checks its generation |
+| Recovery | A recovery which cannot reach a follower keeps retrying, and does not start the object without its data | Always: only an operator gives up |
 
 ## Tests
 
@@ -608,7 +607,6 @@ no object can wait for a pod which is gone. It was not chosen because:
 - A confirmed write is then as durable as Valkey until it is uploaded: with the default settings of Valkey, its crash
   alone can lose confirmed writes, where followers do not depend on it for the data.
 - The changes go through the memory of Valkey, so only small writes can be confirmed that way.
-- It is not the mechanism of the issues.
 
 ## Before building: measure
 
@@ -623,7 +621,7 @@ back to waiting. If that happens with Postgres, the next gain is uploading sever
 
 ## Open questions
 
-1. **Two followers**: all must save, or one, as the issue says. It matters from the second version.
+1. **Two followers**. Is it worth waiting for both followers to save a write so that recovery can proceed with either one?
 2. **The disk of the follower**: without a volume it protects from the loss of the owner alone, the common case, and
    every loss of both needs an operator. Is that the right default for Kubernetes, or should the mode ask for
    volumes?

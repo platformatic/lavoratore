@@ -5,6 +5,7 @@
   "main": "index.js",
   "types": "index.d.ts",
   "files": [
+    "NOTICE",
     "index.js",
     "index.d.ts",
     "config.d.ts",
@@ -84,6 +85,6 @@
     "node": ">=24.15.0"
   },
   "publishConfig": {
-    "access": "restricted"
+    "access": "public"
   }
 }

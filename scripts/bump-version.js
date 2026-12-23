@@ -32,19 +32,6 @@ async function writeVersion (path, version) {
   await writeFile(path, JSON.stringify(packageJson, null, 2) + '\n')
 }
 
-// Points the $schema URLs of the documentation to the new version
-async function updateSchemaUrls (path, version) {
-  const contents = await readFile(path, 'utf8')
-  const updated = contents.replace(
-    /(https:\/\/schemas\.platformatic\.dev\/@platformatic\/lavoratore(?:-[a-z]+)?\/)[^/"]+(\.json)/g,
-    `$1${version}$2`
-  )
-
-  if (updated !== contents) {
-    await writeFile(path, updated)
-  }
-}
-
 const [, , requested, username = process.env.GITHUB_ACTOR] = process.argv
 
 if (!requested) {
@@ -68,16 +55,11 @@ await writeVersion(resolve(root, 'package.json'), version)
 
 for (const dir of packages) {
   await writeVersion(resolve(dir, 'package.json'), version)
-  await updateSchemaUrls(resolve(dir, 'README.md'), version).catch(err => {
-    if (err.code !== 'ENOENT') throw err
-  })
 }
 
-for (const doc of await readdir(resolve(root, 'docs'))) {
-  if (doc.endsWith('.md')) {
-    await updateSchemaUrls(resolve(root, 'docs', doc), version)
-  }
-}
+const deployment = resolve(root, 'docs/deployment.md')
+const example = await readFile(deployment, 'utf8')
+await writeFile(deployment, example.replace(/("@platformatic\/lavoratore(?:-[a-z]+)?": )"[^"]+"/g, `$1"${version}"`))
 
 run('pnpm', ['-r', 'build'])
 

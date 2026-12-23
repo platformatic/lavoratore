@@ -1,6 +1,6 @@
 # The objects in memory
 
-Design note for PRD-2218. Status: implemented.
+Status: implemented.
 
 ## Problem
 
@@ -8,8 +8,7 @@ Nothing bounds the Durable Objects a Watt instance keeps in memory. Each object 
 for `idleTimeout`, so an instance which receives events for many objects within that time keeps them all, runs out
 of memory, and is stopped with every object it holds.
 
-Measured with [lavoratore-benchmark](https://github.com/platformatic/lavoratore-benchmark), one pod with a memory
-limit, objects activated until the pod fails, none leaving memory:
+We activated objects on a single pod until it ran out of memory. All objects stayed in memory for the duration of the test.
 
 | Object | Memory per object | 2 GB pod | 4 GB pod |
 |---|---|---|---|

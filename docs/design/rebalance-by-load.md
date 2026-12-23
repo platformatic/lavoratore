@@ -1,8 +1,7 @@
 # Rebalancing by load
 
 Status: implemented on the branch `feat/rebalance-by-load`, as the `load` policy of the rebalancer
-(`placement.rebalance.policy`). The default policy stays `even`. Tracked as
-[PRD-2290](https://linear.app/platformatic/issue/PRD-2290). The user documentation is in
+(`placement.rebalance.policy`). The default policy stays `even`. See
 [Durable Objects](../durable-objects.md#rebalancing-by-load).
 
 ## Problem
