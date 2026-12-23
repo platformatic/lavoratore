@@ -536,6 +536,36 @@ test('Valkey members follow the draining marker, across stale flags, record expi
   strictEqual(await first.getDrainResult('d'), null)
 })
 
+test('Valkey does not write the draining marker in the record of a member which expired', { skip }, async t => {
+  const keyPrefix = `lavoratore-test-${randomUUID()}`
+  const redis = new Redis(url)
+  t.after(() => redis.quit())
+  const record = `${keyPrefix}:app:member:d`
+  const owner = createRegistry(t, { keyPrefix })
+  const thread = createRegistry(t, { keyPrefix })
+  owner.member({ memberId: 'd', address: 'ws://d', ttl: 60, getLoad: () => 0 })
+  await owner.heartbeat()
+
+  // A thread without the Member of the record, as with lavoratore-caposquadra, drains after the record expired
+  await redis.del(record)
+  await thread.setMemberDraining('d', true)
+  strictEqual(await redis.exists(record), 0)
+  strictEqual(await thread.getMember('d'), null)
+
+  // The thread which writes the record drains after it expired too: its next heartbeat writes the marker with the record
+  await owner.setMemberDraining('d', true)
+  strictEqual(await redis.exists(record), 0)
+  await owner.heartbeat()
+  strictEqual((await owner.getMember('d')).draining, true)
+  ok(await redis.ttl(record) > 0)
+
+  // In a record which is there the marker is written at once, and the record keeps its expiry
+  await owner.setMemberDraining('d', false)
+  await thread.setMemberDraining('d', true)
+  deepStrictEqual(await redis.hget(record, 'draining'), '1')
+  ok(await redis.ttl(record) > 0)
+})
+
 test('the record of a member has the features of its application and the utilization it publishes, which the moves read', { skip }, async t => {
   const keyPrefix = `lavoratore-test-${randomUUID()}`
   const utilization = { a: 0.9, b: 0.2, c: null }
