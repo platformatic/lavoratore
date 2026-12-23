@@ -509,6 +509,20 @@ const setUtilizationScript = `
   return 1
 `
 
+// Marks a member (KEYS[1]) as draining, with its marker (ARGV[1]), only while its record is there, as
+// setUtilizationScript: written in a record which expired, the marker would create it again, without an expiry, and the
+// member would be listed forever. That happens when a thread starts its drain after the heartbeats of the member
+// stopped, i.e. at shutdown, when lavoratore-caposquadra, which writes the record, stops before a thread held by a
+// request in flight. Returns 1 when the marker is written.
+const setDrainingScript = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then
+    return 0
+  end
+
+  redis.call('HSET', KEYS[1], 'drainingAt', ARGV[1], 'draining', '1')
+  return 1
+`
+
 const syncDrainingScript = `
   local epoch = redis.call('HGET', KEYS[1], 'drainingAt')
 
@@ -723,6 +737,7 @@ export class ValkeyRegistry {
     this.#redis.defineCommand('doIndexDestination', { numberOfKeys: 1, lua: indexDestinationScript })
     this.#redis.defineCommand('doPruneOwned', { numberOfKeys: 1, lua: pruneOwnedScript })
     this.#redis.defineCommand('doRenewClaim', { numberOfKeys: 1, lua: renewClaimScript })
+    this.#redis.defineCommand('doSetDraining', { numberOfKeys: 1, lua: setDrainingScript })
     this.#redis.defineCommand('doSyncDraining', { numberOfKeys: 2, lua: syncDrainingScript })
     this.#redis.defineCommand('doSetUtilization', { numberOfKeys: 1, lua: setUtilizationScript })
 
@@ -1944,13 +1959,17 @@ export class ValkeyRegistry {
   //
   // The marker and the flag are written, and removed, together: a heartbeat racing with the transition makes the flag
   // follow the marker, see heartbeat(), and never writes a stale one.
+  //
+  // They are written only in a record which is there, see setDrainingScript: a member whose record expired is not live,
+  // so it receives no objects anyway. The Member of this thread still knows the drain, and writes the marker with the
+  // record if its heartbeats write it again.
   async setMemberDraining (memberId, draining) {
     const key = this.#memberKey(memberId)
     const own = this.#member?.memberId === memberId
 
     if (draining) {
       const epoch = String(Date.now())
-      await this.#redis.hset(key, 'drainingAt', epoch, 'draining', '1')
+      await this.#redis.doSetDraining(key, epoch)
 
       if (own) {
         this.#drainEpoch = epoch
