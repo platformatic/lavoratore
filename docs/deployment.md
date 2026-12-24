@@ -37,9 +37,9 @@ Lavoratore requires Node.js 24.15 or later. Use the same version of all three La
   "private": true,
   "type": "module",
   "dependencies": {
-    "@platformatic/lavoratore": "0.19.0",
-    "@platformatic/lavoratore-caposquadra": "0.19.0",
-    "@platformatic/lavoratore-replication": "0.19.0",
+    "@platformatic/lavoratore": "0.20.0",
+    "@platformatic/lavoratore-caposquadra": "0.20.0",
+    "@platformatic/lavoratore-replication": "0.20.0",
     "@platformatic/runtime": "^3.79.0",
     "wattpm": "^3.79.0"
   },
