@@ -33,7 +33,7 @@
   "homepage": "https://github.com/platformatic/lavoratore#readme",
   "dependencies": {
     "@platformatic/basic": "^3.75.0",
-    "@platformatic/fast-s3": "^0.2.0",
+    "@platformatic/fast-s3": "^0.5.0",
     "@platformatic/foundation": "^3.75.0",
     "@platformatic/globals": "^3.75.0",
     "@platformatic/sqlite-js-stream": "^0.12.0",
