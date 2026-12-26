@@ -205,19 +205,19 @@ importers:
         version: 2.2.5
       '@platformatic/basic':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/coordinator':
         specifier: ^0.6.0
         version: 0.6.0(fastify@5.12.7)
       '@platformatic/foundation':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/generators':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/globals':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/sqlite-js-stream':
         specifier: ^0.12.0
         version: 0.12.0(@platformatic/sqlite-js-stream-paged-vfs@0.12.0)
@@ -251,10 +251,10 @@ importers:
         version: link:../lavoratore-replication
       '@platformatic/node':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/runtime':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       cleaner-spec-reporter:
         specifier: ^3.0.0
         version: 3.0.3
@@ -275,13 +275,13 @@ importers:
     dependencies:
       '@platformatic/basic':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/foundation':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/globals':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/lavoratore':
         specifier: workspace:*
         version: link:../lavoratore
@@ -291,7 +291,7 @@ importers:
         version: link:../lavoratore-replication
       '@platformatic/runtime':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       cleaner-spec-reporter:
         specifier: ^3.0.0
         version: 3.0.3
@@ -306,16 +306,16 @@ importers:
     dependencies:
       '@platformatic/basic':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/fast-s3':
-        specifier: ^0.2.0
-        version: 0.2.0
+        specifier: ^0.5.0
+        version: 0.5.0
       '@platformatic/foundation':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/globals':
         specifier: ^3.75.0
-        version: 3.83.0
+        version: 3.84.0
       '@platformatic/sqlite-js-stream':
         specifier: ^0.12.0
         version: 0.12.0(@platformatic/sqlite-js-stream-paged-vfs@0.12.0)
@@ -615,12 +615,6 @@ packages:
     peerDependencies:
       '@opentelemetry/api': '>=1.10.0 <1.11.0'
 
-  '@opentelemetry/core@3.1.2':
-    resolution: {integrity: sha512-Vbur9GXZq8dev/3urTac9519yJjQohCOyWBl1F2wF8oLvBmHo13QYL5VmBJUaU2GVyoGzYwv/tupCv/34s79OQ==}
-    engines: {node: '>=22.15.0'}
-    peerDependencies:
-      '@opentelemetry/api': '>=1.10.0 <1.11.0'
-
   '@opentelemetry/core@3.2.0':
     resolution: {integrity: sha512-Hh6syhhRVNkgHAnFbW8Hcw/To9OfPkPhJpM6YHLloVZA9qNpnhTozadMFZf0yk6rEea05vymb4zWHnZfYEi+Qg==}
     engines: {node: '>=22.15.0'}
@@ -777,12 +771,6 @@ packages:
     peerDependencies:
       '@opentelemetry/api': '>=1.10.0 <1.11.0'
 
-  '@opentelemetry/resources@3.1.2':
-    resolution: {integrity: sha512-/ac9vd4ociBgZmFSJp/p6E5FR3FAf2/q0wHpybVZnw7o6Xm4HVNh83HUxvq8LzDftqREtMO8bkyl3bou6Hayiw==}
-    engines: {node: '>=22.15.0'}
-    peerDependencies:
-      '@opentelemetry/api': '>=1.10.0 <1.11.0'
-
   '@opentelemetry/resources@3.2.0':
     resolution: {integrity: sha512-eMWIdtAd3Yu41Tk+a4dUJT8lq9jkfNZcvDPyml2cuwKDUUNUdlHeuGwX/TnEH7dxpfagHgideFrLK2D0ly+rEg==}
     engines: {node: '>=22.15.0'}
@@ -797,12 +785,6 @@ packages:
 
   '@opentelemetry/sdk-logs@3.1.1':
     resolution: {integrity: sha512-Z2V826tjNXRaCP7EtaJGzNuk16o8rq8OWnYBS60tfCkGyUv3Eugrz3GIj7AiXb5MAyeeOR2PJ9EC8WjeGeAgbg==}
-    engines: {node: '>=22.15.0'}
-    peerDependencies:
-      '@opentelemetry/api': '>=1.10.0 <1.11.0'
-
-  '@opentelemetry/sdk-logs@3.1.2':
-    resolution: {integrity: sha512-7v4vYf/zjc/FH42IhkDoc+cEkAGkkH+40TqOwPoA7zmWxYHFTXe4ForjdiI4jHT84SKoeIOhHLOh2HRVMhs2Ug==}
     engines: {node: '>=22.15.0'}
     peerDependencies:
       '@opentelemetry/api': '>=1.10.0 <1.11.0'
@@ -850,8 +832,8 @@ packages:
   '@pinojs/redact@0.4.0':
     resolution: {integrity: sha512-k2ENnmBugE/rzQfEcdWHcCY+/FM3VLzH9cYEsbdsoqrvzAKRhUZeRNhAZvB8OitQJ1TBed3yqWtdjzS6wJKBwg==}
 
-  '@platformatic/basic@3.83.0':
-    resolution: {integrity: sha512-Sy6vIV2+0B+fXQJFFY4gHdJCRcQb7cbvl94Z401okXFF/QVM15mPqeFk7GilCKB4GuP6hh6VSz042adxpbGj/Q==}
+  '@platformatic/basic@3.84.0':
+    resolution: {integrity: sha512-XKBYGM07VZGEO1oEtrzMAofJy01q/mvWrBBBLfK3sndIR2xyhEbNbtZzWrOfHx+YM0aojQJ+g1+C0c416iFTHg==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/coordinator@0.6.0':
@@ -864,31 +846,35 @@ packages:
     resolution: {integrity: sha512-Vqw8LAdhnnaf/dFb5fN6/5dFDQnmDaEqm991Txxj05RzdQshhkneMOWylrqdgGaMYrgPjooRiWU45b+uZ3HKRw==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/foundation@3.83.0':
-    resolution: {integrity: sha512-cIOfNZ4FlZGYASOXcF+F3oNHiYgIO1ekgNeKJS1cq0fB4fL3uvgMNnFDGTbLibfqMpUQMzF/N21KeZJmSWgZ7w==}
+  '@platformatic/fast-s3@0.5.0':
+    resolution: {integrity: sha512-7SZ60Uvwl9JpXbQK4CpY8G3t0xzRUQ04Rbzw2LYv7L8qwIv6oaNzJv/GNFCqj9IVTkDiGOG7x0wRFbxgq20byA==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/generators@3.83.0':
-    resolution: {integrity: sha512-lSAETIjFy/cO7xKhSDUnkU6rRePNqQIa6qp288YEzx4Ka06ru+HssgyeMG09H7+WZuw4jmS+u70YIrk6UP7fEw==}
+  '@platformatic/foundation@3.84.0':
+    resolution: {integrity: sha512-X7eyItbKD85p9IO2BD95rvZlXe+rxZmLLnsZJuwX1YdSHLe8jyCJxuLtQFqkZNKA0FZfsqWTRCaHgJKy13IHKw==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/globals@3.83.0':
-    resolution: {integrity: sha512-vB9lobeyCjrWhJDgnId3/40sbRLFNSIJBf8TqsFgdOGW08HrCjDLaKH0MxOdbeUXUbo7dNKVsyoydoUuuVRVSA==}
+  '@platformatic/generators@3.84.0':
+    resolution: {integrity: sha512-ebSk6uEyEnfbRc43HeA36bqwTtR1jfRN6a4qrq3HuUhRdPAqQtJwSNQfGEmvfakfHG72HS6HehBU75mzjChqzw==}
+    engines: {node: '>=22.19.0'}
+
+  '@platformatic/globals@3.84.0':
+    resolution: {integrity: sha512-Rhkvv5OSq3omhSGBvnGfzOeI+WJogdosjThSh+qxdj6HUJjvP04wn0U/FpXlm5NZRjTE+QjaaDAEybGqnChYAQ==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/http-metrics@0.3.0':
     resolution: {integrity: sha512-e+wQJDCd9v7yKeV4u30ibAe5uGB14k+jDw1w9FqsM3tDgFY0UEHb24hJR9j2bVa6091e+ppGy3L4LhyUR92M0w==}
 
-  '@platformatic/itc@3.83.0':
-    resolution: {integrity: sha512-uXrYoFu3n8nYQ4gtP3XXIY+T3CYkbpe1UQFM96S2jvno4Qtu5gaYGGQ0dKrnE75YKGEDmh7/DywWzADmKNkp+A==}
+  '@platformatic/itc@3.84.0':
+    resolution: {integrity: sha512-s9DkrMAY7s9EH0DQF4CcZ0DOVNLWb2uqRmOFizF9QgXOWSCpqkfdfwadJAhogeH0soHyu+wHSLplyD668kMkIw==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/metrics@3.83.0':
-    resolution: {integrity: sha512-LKUCuvGhiw9hlUzzCmmydh3xGJ7rL/5Rcxt9nxcu4lA6EsNq+Ap1p9Pc7WiOcDdTtmxazMF1c7mRrtWxU9PMOA==}
+  '@platformatic/metrics@3.84.0':
+    resolution: {integrity: sha512-9UzTfnEK3mtA0FUJzUaY1Q1i+AitdSkGlUi0Bgzo1O/aO4aLt76B+remhEmakFFoGdjEEQyMcEWML6hLntPniA==}
     engines: {node: '>=22.19.0'}
 
-  '@platformatic/node@3.83.0':
-    resolution: {integrity: sha512-X/3VmLqZOuNQKUyJnMH3cS7t4u8UMs+QlHb9LiqzCKYhM9snIYtwhSxju7jX4GHbrKwiVe1+ES2jlV/GZMb/rQ==}
+  '@platformatic/node@3.84.0':
+    resolution: {integrity: sha512-xneUBTR2+wc2vr4SPdf6/nFr0/3uzbbD2ykY0TH4Iv9whohvAnlrdcnZShNH3rVqAvrP1taoTbqkFzeYU8L2Zg==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/prom-client@1.0.0':
@@ -906,8 +892,8 @@ packages:
     peerDependencies:
       '@platformatic/prom-client': ^1.0.0 || ^2.0.0
 
-  '@platformatic/runtime@3.83.0':
-    resolution: {integrity: sha512-R9wkfk/9ID6n+vU7lDJZAxeJlN5OUyh1uPp+hLkxqbWEXv6FZ64dHLk8r1uCjO7iPNuX/+8tE7H0qDUqbSPrNQ==}
+  '@platformatic/runtime@3.84.0':
+    resolution: {integrity: sha512-nqxua+XZEuYR5gOuINgNIA+j9lLFGykCLtxTGLtppaqO2d42QAtMPEqy3ev4e9+l+sNbTSaSVBAsuUUQHRj9Ag==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/sqlite-js-stream-paged-vfs-darwin-arm64@0.12.0':
@@ -971,8 +957,8 @@ packages:
       '@platformatic/sqlite-js-stream-paged-vfs':
         optional: true
 
-  '@platformatic/telemetry@3.83.0':
-    resolution: {integrity: sha512-Pp1+RTzg2W3KSvqkM3RkZVp1unQZCY45CYJbflzbSDyKIa4lOgl/dN+AU3gKyyZ8j0M2UVhAJ9Pztqql4Bhe2w==}
+  '@platformatic/telemetry@3.84.0':
+    resolution: {integrity: sha512-TR9VKE5hK6IKGIkKMLOpmy0Fai0trkaCr8rxsGC9/9FX4nFbbzBxUVkslC07O/NyP9kPYnn/a0eI9Q8mQ95SvA==}
     engines: {node: '>=22.19.0'}
 
   '@platformatic/undici-cache-memory@0.9.0':
@@ -2689,11 +2675,6 @@ snapshots:
       '@opentelemetry/api': 1.10.0
       '@opentelemetry/semantic-conventions': 1.45.0
 
-  '@opentelemetry/core@3.1.2(@opentelemetry/api@1.10.0)':
-    dependencies:
-      '@opentelemetry/api': 1.10.0
-      '@opentelemetry/semantic-conventions': 1.45.0
-
   '@opentelemetry/core@3.2.0(@opentelemetry/api@1.10.0)':
     dependencies:
       '@opentelemetry/api': 1.10.0
@@ -2889,12 +2870,6 @@ snapshots:
       '@opentelemetry/core': 3.1.1(@opentelemetry/api@1.10.0)
       '@opentelemetry/semantic-conventions': 1.45.0
 
-  '@opentelemetry/resources@3.1.2(@opentelemetry/api@1.10.0)':
-    dependencies:
-      '@opentelemetry/api': 1.10.0
-      '@opentelemetry/core': 3.1.2(@opentelemetry/api@1.10.0)
-      '@opentelemetry/semantic-conventions': 1.45.0
-
   '@opentelemetry/resources@3.2.0(@opentelemetry/api@1.10.0)':
     dependencies:
       '@opentelemetry/api': 1.10.0
@@ -2913,13 +2888,6 @@ snapshots:
       '@opentelemetry/api': 1.10.0
       '@opentelemetry/core': 3.1.1(@opentelemetry/api@1.10.0)
       '@opentelemetry/resources': 3.1.1(@opentelemetry/api@1.10.0)
-      '@opentelemetry/semantic-conventions': 1.45.0
-
-  '@opentelemetry/sdk-logs@3.1.2(@opentelemetry/api@1.10.0)':
-    dependencies:
-      '@opentelemetry/api': 1.10.0
-      '@opentelemetry/core': 3.1.2(@opentelemetry/api@1.10.0)
-      '@opentelemetry/resources': 3.1.2(@opentelemetry/api@1.10.0)
       '@opentelemetry/semantic-conventions': 1.45.0
 
   '@opentelemetry/sdk-logs@3.2.0(@opentelemetry/api@1.10.0)':
@@ -2989,14 +2957,14 @@ snapshots:
 
   '@pinojs/redact@0.4.0': {}
 
-  '@platformatic/basic@3.83.0':
+  '@platformatic/basic@3.84.0':
     dependencies:
       '@fastify/error': 5.0.0
-      '@platformatic/foundation': 3.83.0
-      '@platformatic/globals': 3.83.0
-      '@platformatic/itc': 3.83.0
-      '@platformatic/metrics': 3.83.0
-      '@platformatic/telemetry': 3.83.0
+      '@platformatic/foundation': 3.84.0
+      '@platformatic/globals': 3.84.0
+      '@platformatic/itc': 3.84.0
+      '@platformatic/metrics': 3.84.0
+      '@platformatic/telemetry': 3.84.0
       execa: 10.2.1
       fast-json-patch: 3.1.1
       pino: 10.4.0
@@ -3025,7 +2993,12 @@ snapshots:
       '@aws-sdk/credential-provider-node': 3.973.0
       undici: 8.14.1
 
-  '@platformatic/foundation@3.83.0':
+  '@platformatic/fast-s3@0.5.0':
+    dependencies:
+      '@aws-sdk/credential-provider-node': 3.973.2
+      undici: 8.14.1
+
+  '@platformatic/foundation@3.84.0':
     dependencies:
       '@fastify/deepmerge': 4.0.0
       '@fastify/error': 5.0.0
@@ -3046,10 +3019,10 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@platformatic/generators@3.83.0':
+  '@platformatic/generators@3.84.0':
     dependencies:
       '@fastify/error': 5.0.0
-      '@platformatic/foundation': 3.83.0
+      '@platformatic/foundation': 3.84.0
       change-case-all: 2.1.0
       execa: 10.2.1
       fastify: 5.12.7
@@ -3058,7 +3031,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@platformatic/globals@3.83.0':
+  '@platformatic/globals@3.84.0':
     dependencies:
       '@opentelemetry/api': 1.10.0
       '@platformatic/prom-client': 2.0.0
@@ -3068,26 +3041,26 @@ snapshots:
     dependencies:
       '@platformatic/prom-client': 1.0.0
 
-  '@platformatic/itc@3.83.0':
+  '@platformatic/itc@3.84.0':
     dependencies:
       '@fastify/error': 5.0.0
       '@opentelemetry/api': 1.10.0
-      '@platformatic/globals': 3.83.0
+      '@platformatic/globals': 3.84.0
       '@watchable/unpromise': 1.0.2
 
-  '@platformatic/metrics@3.83.0':
+  '@platformatic/metrics@3.84.0':
     dependencies:
-      '@platformatic/globals': 3.83.0
+      '@platformatic/globals': 3.84.0
       '@platformatic/http-metrics': 0.3.0
       '@platformatic/prom-client': 2.0.0
       '@platformatic/promotel': 0.3.0(@platformatic/prom-client@2.0.0)
 
-  '@platformatic/node@3.83.0':
+  '@platformatic/node@3.84.0':
     dependencies:
-      '@platformatic/basic': 3.83.0
-      '@platformatic/foundation': 3.83.0
-      '@platformatic/generators': 3.83.0
-      '@platformatic/globals': 3.83.0
+      '@platformatic/basic': 3.84.0
+      '@platformatic/foundation': 3.84.0
+      '@platformatic/generators': 3.84.0
+      '@platformatic/globals': 3.84.0
       '@watchable/unpromise': 1.0.2
       json5: 2.2.3
       light-my-request: 6.8.4
@@ -3111,7 +3084,7 @@ snapshots:
       protobufjs: 8.8.1
       undici: 7.30.1
 
-  '@platformatic/runtime@3.83.0':
+  '@platformatic/runtime@3.84.0':
     dependencies:
       '@fastify/accepts': 5.0.7
       '@fastify/basic-auth': 6.3.1
@@ -3119,14 +3092,14 @@ snapshots:
       '@fastify/websocket': 11.3.4
       '@opentelemetry/api': 1.10.0
       '@opentelemetry/exporter-metrics-otlp-proto': 0.303.0(@opentelemetry/api@1.10.0)
-      '@platformatic/basic': 3.83.0
-      '@platformatic/foundation': 3.83.0
-      '@platformatic/generators': 3.83.0
-      '@platformatic/globals': 3.83.0
-      '@platformatic/itc': 3.83.0
-      '@platformatic/metrics': 3.83.0
+      '@platformatic/basic': 3.84.0
+      '@platformatic/foundation': 3.84.0
+      '@platformatic/generators': 3.84.0
+      '@platformatic/globals': 3.84.0
+      '@platformatic/itc': 3.84.0
+      '@platformatic/metrics': 3.84.0
       '@platformatic/prom-client': 2.0.0
-      '@platformatic/telemetry': 3.83.0
+      '@platformatic/telemetry': 3.84.0
       '@platformatic/undici-cache-memory': 0.9.0
       '@watchable/unpromise': 1.0.2
       change-case-all: 2.1.0
@@ -3202,7 +3175,7 @@ snapshots:
     optionalDependencies:
       '@platformatic/sqlite-js-stream-paged-vfs': 0.12.0
 
-  '@platformatic/telemetry@3.83.0':
+  '@platformatic/telemetry@3.84.0':
     dependencies:
       '@fastify/swagger': 9.9.2
       '@opentelemetry/api': 1.10.0
@@ -3218,8 +3191,8 @@ snapshots:
       '@opentelemetry/sdk-node': 0.303.0(@opentelemetry/api@1.10.0)
       '@opentelemetry/sdk-trace': 3.2.0(@opentelemetry/api@1.10.0)
       '@opentelemetry/semantic-conventions': 1.45.0
-      '@platformatic/foundation': 3.83.0
-      '@platformatic/globals': 3.83.0
+      '@platformatic/foundation': 3.84.0
+      '@platformatic/globals': 3.84.0
       fast-uri: 4.2.3
       fastify-plugin: 6.0.1
     transitivePeerDependencies:
@@ -4125,8 +4098,8 @@ snapshots:
       '@opentelemetry/exporter-logs-otlp-proto': 0.301.2(@opentelemetry/api@1.10.0)
       '@opentelemetry/otlp-exporter-base': 0.301.2(@opentelemetry/api@1.10.0)
       '@opentelemetry/otlp-grpc-exporter-base': 0.301.2(@opentelemetry/api@1.10.0)
-      '@opentelemetry/resources': 3.1.2(@opentelemetry/api@1.10.0)
-      '@opentelemetry/sdk-logs': 3.1.2(@opentelemetry/api@1.10.0)
+      '@opentelemetry/resources': 3.2.0(@opentelemetry/api@1.10.0)
+      '@opentelemetry/sdk-logs': 3.2.0(@opentelemetry/api@1.10.0)
       pino: 10.4.0
       pino-abstract-transport: 3.0.0
 
