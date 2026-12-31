@@ -263,7 +263,7 @@ importers:
         version: 17.0.2
       tstyche:
         specifier: ^8.0.0
-        version: 8.0.0(typescript@7.1.2)
+        version: 8.1.2(typescript@7.1.2)
       typescript:
         specifier: ~7.1.0
         version: 7.1.2
@@ -2093,8 +2093,8 @@ packages:
   tslib@2.8.1:
     resolution: {integrity: sha512-oJFu94HQb+KVduSUQL7wnpmqnfmLsOA/nAh6b6EH0wCEoK0/mPeXU6c3wKDV83MkOuHPRHtSXKKU99IBazS/2w==}
 
-  tstyche@8.0.0:
-    resolution: {integrity: sha512-4h222mHLRoged6T32DfzG80zPbZ+amUpxKONpakktWwQwvwYqzCdw9p7QH+l4rmAZtJUKPksVI9i7ypBJITxyA==}
+  tstyche@8.1.2:
+    resolution: {integrity: sha512-nR0LMMQOGXzWBx3ehfimPOROPr3YUtZm1yIsJg9nK/48k4TlL0V+NW/Dt2GxHAA2D1hg5uZJL9JCeYI4+JbMhw==}
     engines: {node: '>=24'}
     hasBin: true
     peerDependencies:
@@ -4293,7 +4293,7 @@ snapshots:
 
   tslib@2.8.1: {}
 
-  tstyche@8.0.0(typescript@7.1.2):
+  tstyche@8.1.2(typescript@7.1.2):
     optionalDependencies:
       typescript: 7.1.2
 
