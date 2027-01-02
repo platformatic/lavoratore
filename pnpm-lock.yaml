@@ -259,8 +259,8 @@ importers:
         specifier: ^3.0.0
         version: 3.0.3
       json-schema-to-typescript:
-        specifier: ^17.0.0
-        version: 17.0.2
+        specifier: ^18.0.0
+        version: 18.5.0
       tstyche:
         specifier: ^8.0.0
         version: 8.0.0(typescript@7.1.2)
@@ -340,12 +340,6 @@ importers:
         version: 3.0.3
 
 packages:
-
-  '@apidevtools/json-schema-ref-parser@16.1.9':
-    resolution: {integrity: sha512-C+MRFb0b7k140L2oOHA1Ki2BZM8c97ka8dzG3IQdTgmWMkg+NPDAWIrIwmKABJx9p+8MnkU2qliDHKxwo9fu0w==}
-    engines: {node: '>=22.19.0'}
-    peerDependencies:
-      '@types/json-schema': ^7.0.15
 
   '@aws-sdk/checksums@3.1003.0':
     resolution: {integrity: sha512-W8qHobioYECJiH7Z6VvkFhkvpFKvN0Uup4MMYvSdWypZvHyd2bmeRwjpI/UWPHOUbYgU6RzoW39pr5YTkloj5Q==}
@@ -1037,9 +1031,6 @@ packages:
   '@types/json-schema@7.0.15':
     resolution: {integrity: sha512-5+fP8P8MFNC+AyZCDxrB2pkZFPGzqQWUzpSeuuVLvm8VMcorNYavBqoFcxK8bQz4Qsbn4oUEEem4wDLfcysGHA==}
 
-  '@types/lodash@4.17.27':
-    resolution: {integrity: sha512-VenMRv/eKNrspX9v3H4dbmjsrnCOYdYBG3kxXKk3dG6X+urBGcj2Prww3xw1U5K4FV/mE4h5GbWd0szEKf+9ew==}
-
   '@types/luxon@3.7.6':
     resolution: {integrity: sha512-6KSjliQAXK8ZLgFQO4B7iE4Rpf/B3rItzCFuXezBY/XIAGxOdLd7vRNK9/StRPwiS/yJsVbB7HKpW46B8tcEuQ==}
 
@@ -1707,8 +1698,8 @@ packages:
     resolution: {integrity: sha512-HqMnbz0tz2DaEJ3ntsqtx3ezzZyDE7G56A/pPY/NGmrPu76UzsWquOpHFRAf5beTNXoH2LU5cQePVvRli1nchA==}
     engines: {node: '>=20'}
 
-  json-schema-to-typescript@17.0.2:
-    resolution: {integrity: sha512-qFGDQBaOLB+/gcCrtG4NkNHRYlbSZxtQFE80wDQMuqhRn/wI/B7oXGvKAFSbdRdQM3hIlRRiCzXj1wJz4ZHRWg==}
+  json-schema-to-typescript@18.5.0:
+    resolution: {integrity: sha512-u3SzBYiW53FsEO/4iwDmMmIEHTXg0/uX5pE/7roimAB3SavTlrPqRSKrWyB+Hbm1FRnoRYTSeT8dMGBf/1bLaQ==}
     engines: {node: '>=22.19.0'}
     hasBin: true
 
@@ -1902,11 +1893,6 @@ packages:
   prelude-ls@1.2.1:
     resolution: {integrity: sha512-vkcDPrRZo1QZLbn5RLGPpg/WmIQ65qoWWhcGKf/b5eplkkarX0m9z8ppCat4mlOqUsWpyNuYgO3VRyrYHSzX5g==}
     engines: {node: '>= 0.8.0'}
-
-  prettier@3.9.10:
-    resolution: {integrity: sha512-skGHTH1Yb9QvaTC4hWnRTzEYtCpApF0UMBPz+t/0ZPzP8ihefo/btKd+QA7pUE0fEwA1SbS/NmhyEcstdXOIdA==}
-    engines: {node: '>=14'}
-    hasBin: true
 
   pretty-ms@9.3.1:
     resolution: {integrity: sha512-HzMy3Geq23nVALD/M2LliU+F+M+gVNsvkQWWqeBZ8HDiCgzo6YPJ/Omrmtq24EFrIsk0a3EkQGEd7bDOo+IhGA==}
@@ -2211,11 +2197,6 @@ packages:
     engines: {node: '>=18'}
 
 snapshots:
-
-  '@apidevtools/json-schema-ref-parser@16.1.9(@types/json-schema@7.0.15)':
-    dependencies:
-      '@types/json-schema': 7.0.15
-      js-yaml: 5.6.1
 
   '@aws-sdk/checksums@3.1003.0':
     dependencies:
@@ -3269,8 +3250,6 @@ snapshots:
 
   '@types/json-schema@7.0.15': {}
 
-  '@types/lodash@4.17.27': {}
-
   '@types/luxon@3.7.6': {}
 
   '@types/node@26.6.5':
@@ -3914,15 +3893,12 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  json-schema-to-typescript@17.0.2:
+  json-schema-to-typescript@18.5.0:
     dependencies:
-      '@apidevtools/json-schema-ref-parser': 16.1.9(@types/json-schema@7.0.15)
       '@types/json-schema': 7.0.15
-      '@types/lodash': 4.17.27
-      js-yaml: 5.5.0
-      lodash: 4.18.1
+      js-yaml: 5.6.1
       minimist: 1.2.8
-      prettier: 3.9.10
+      picomatch: 4.0.7
       tinyglobby: 0.2.17
 
   json-schema-traverse@0.4.1: {}
@@ -4129,8 +4105,6 @@ snapshots:
   postgres@4.4.0: {}
 
   prelude-ls@1.2.1: {}
-
-  prettier@3.9.10: {}
 
   pretty-ms@9.3.1:
     dependencies:
